@@ -478,15 +478,26 @@ function extractSubquerySelectAst(node: any): any | null {
   return null;
 }
 
+/**
+ * サブクエリを `(SELECT 1列 FROM t)` のように要約する。UNION などの集合演算なら、
+ * 2 本目以降のブランチも演算子付きでつなぐ（先頭のブランチだけにすると、ほかのブランチの表が画面から消える）
+ */
 function summarizeSelect(ast: any): string {
+  const parts = collectUnionBranches(ast).map(
+    (branch, index) => `${index === 0 ? '' : `${branch.unionOp} `}${summarizeSingleSelect(branch.ast)}`,
+  );
+  return `(${parts.join(' ')})`;
+}
+
+function summarizeSingleSelect(ast: any): string {
   const from = toArray<any>(ast.from);
   const first = from[0];
   const cols = toArray<any>(ast.columns).length;
   // FROM がサブクエリなら、その別名で書く。別名が無ければ、画面に出す名前（派生テーブル）で書く
-  if (first?.expr?.ast?.type === 'select') return `(SELECT ${cols}列 FROM ${first.as ?? '派生テーブル'})`;
+  if (first?.expr?.ast?.type === 'select') return `SELECT ${cols}列 FROM ${first.as ?? '派生テーブル'}`;
   // `EXISTS (SELECT 1)` のように FROM の無いサブクエリ。FROM DUAL も FROM が無いのと同じ
-  if (!first || first.type === 'dual') return `(SELECT ${cols}列)`;
-  return `(SELECT ${cols}列 FROM ${first.table ?? '?'})`;
+  if (!first || first.type === 'dual') return `SELECT ${cols}列`;
+  return `SELECT ${cols}列 FROM ${first.table ?? '?'}`;
 }
 
 /**

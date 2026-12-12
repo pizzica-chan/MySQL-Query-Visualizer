@@ -1703,6 +1703,26 @@ body {
   border-bottom: none;
 }
 
+/* UNION のサブクエリ: ブランチごとに JOIN 図と条件を並べる */
+.subquery-detail-branch-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 14px 0;
+}
+
+.subquery-detail-branch-header .union-branch-section-title {
+  margin-bottom: 0;
+}
+
+.subquery-detail-branch-header .subquery-detail-meta {
+  margin-top: 0;
+}
+
+.subquery-detail-union-connector {
+  margin: 10px 12px 0;
+}
+
 .subquery-detail-section-title {
   font-size: 0.78rem;
   font-weight: 700;
