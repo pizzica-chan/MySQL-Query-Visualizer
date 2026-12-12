@@ -200,3 +200,136 @@ describe('UNION のサブクエリの要約', () => {
     );
   });
 });
+
+describe('括弧で囲んだ SELECT の集合演算を、さらに括弧の中に書いた形', () => {
+  function errorOf(sql: string) {
+    const result = parseMySqlQuery(sql);
+    if (result.success) throw new Error(`解析できてしまった: ${sql}`);
+    return result.error;
+  }
+
+  it.each([
+    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+    ['NOT IN と UNION ALL', 'SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'UNION ALL'],
+    ['= ANY', 'SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+    ['比較の右辺', 'SELECT id FROM users WHERE id = ((SELECT a FROM x) UNION (SELECT b FROM y) LIMIT 1)', 'UNION'],
+    ['SELECT 列', 'SELECT a, ((SELECT a FROM x) INTERSECT (SELECT b FROM y) LIMIT 1) AS v FROM t', 'INTERSECT'],
+    ['UPDATE の SET', 'UPDATE users SET v = ((SELECT a FROM x) EXCEPT (SELECT b FROM y) LIMIT 1)', 'EXCEPT'],
+    ['DELETE の WHERE', 'DELETE FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+    ['JOIN の ON', 'SELECT * FROM t JOIN u ON u.a IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+  ])('%s: 構文の誤りではなく、未対応と書き、演算子の語を指す', (_label, sql, keyword) => {
+    const error = errorOf(sql);
+    expect(error.message).toContain(`式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方`);
+    expect(error.message).toContain('には対応していません');
+    expect(error.message).not.toContain('構文を解釈できません');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe(keyword);
+  });
+
+  it.each([
+    ['FROM', 'SELECT * FROM (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
+    ['FROM のカンマの後ろ', 'SELECT * FROM t, (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
+    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN (((SELECT a FROM x) UNION (SELECT b FROM y))) d ON d.a = t.a'],
+  ])('%s の派生テーブルで括弧を重ねたときは、派生テーブルの書き方として案内する', (_label, sql) => {
+    const message = errorOf(sql).message;
+    expect(message).toContain('FROM の派生テーブルで');
+    expect(message).toContain('外側の括弧を 1 組にすると解析できます');
+    // 案内どおりに外側の括弧を 1 組にすると読める
+    expect(parseMySqlQuery(sql.replace('(((', '((').replace(')))', '))')).success).toBe(true);
+  });
+
+  it('サブクエリの中の WHERE では、外側の FROM に引きずられず、式の書き方として案内する', () => {
+    expect(
+      errorOf('SELECT * FROM t WHERE t.a IN (SELECT a FROM u WHERE u.k = (((SELECT a FROM x) UNION (SELECT b FROM y) LIMIT 1)))').message,
+    ).toContain('式の中のサブクエリで');
+  });
+
+  it('同じ文字が文字列の中にあるだけなら、この案内を出さない', () => {
+    expect(errorOf("SELECT id FROM users WHERE note = '((SELECT x) UNION' AND id IN (1 UNION 2)").message).not.toContain('対応していません');
+  });
+
+  it('パーサーが読める形（EXISTS、括弧 1 組の派生テーブル、文の最上位）は、そのまま解析する', () => {
+    for (const sql of [
+      'SELECT id FROM users WHERE EXISTS ((SELECT a FROM x) UNION (SELECT b FROM y))',
+      'SELECT * FROM ((SELECT a FROM x) UNION (SELECT b FROM y)) d',
+      '(SELECT a FROM x) UNION ALL (SELECT b FROM y)',
+    ]) {
+      expect(parseMySqlQuery(sql).success, sql).toBe(true);
+    }
+  });
+});
+
+describe('括弧の無い集合演算を、括弧 2 組以上で囲んだ形', () => {
+  function derivedOf(sql: string) {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(`${sql}\n${result.error.message}`);
+    const derived = result.query.tables.find((table) => table.derivedQuery);
+    if (!derived) throw new Error(`派生テーブルが無い: ${sql}`);
+    return derived;
+  }
+
+  it.each([
+    ['FROM', 'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y)) d'],
+    ['括弧 3 組', 'SELECT * FROM (((SELECT a FROM x UNION SELECT b FROM y))) d'],
+    ['空白を挟んだ括弧と AS', 'SELECT * FROM ( ( SELECT a FROM x UNION SELECT b FROM y ) ) AS d WHERE d.a > 1'],
+    ['JOIN', 'SELECT * FROM t JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a'],
+    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a'],
+    ['カンマ結合と UNION ALL', 'SELECT * FROM t, ((SELECT a FROM x UNION ALL SELECT b FROM y)) d'],
+    ['UPDATE', 'UPDATE t JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a SET t.v = 1'],
+    ['DELETE', 'DELETE t FROM t JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a'],
+  ])('%s: 派生テーブルの 2 本目のブランチの表も読む', (_label, sql) => {
+    const derived = derivedOf(sql);
+    expect(derived.derivedQuery!.unionBranches).toHaveLength(2);
+    expect(derived.derivedQuery!.unionBranches![1]!.query.tables.map((table) => table.table)).toEqual(['y']);
+    // 派生テーブルの範囲は、いちばん外側の括弧から別名まで
+    expect(sql.slice(derived.sourceSpan!.start, derived.sourceSpan!.end)).toMatch(/^\(\s*\(.*\)\s*\)( AS)? d$/);
+  });
+
+  it('後ろの ORDER BY と LIMIT は、集合演算の結果全体に掛かるものとして読む', () => {
+    const derived = derivedOf('SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y) ORDER BY 1 LIMIT 2) d');
+    expect(derived.derivedQuery!.unionBranches).toHaveLength(2);
+    expect(derived.derivedQuery!.unionTail?.limit).toBe('2');
+  });
+
+  it.each([
+    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y))'],
+    ['EXISTS', 'SELECT id FROM users WHERE EXISTS ((SELECT a FROM x UNION SELECT b FROM y))'],
+    ['比較の右辺', 'SELECT id FROM users WHERE id = ((SELECT a FROM x UNION SELECT b FROM y LIMIT 1))'],
+    ['IN と後ろの ORDER BY', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y) ORDER BY 1)'],
+  ])('式の中の %s でも、2 本目のブランチの表を読む', (_label, sql) => {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.where?.label).toContain('UNION SELECT 1列 FROM y');
+  });
+
+  it('WITH の AS の後ろでも、2 本目のブランチの表を読む', () => {
+    const result = parseMySqlQuery('WITH c AS ((SELECT a FROM x UNION SELECT b FROM y)) SELECT * FROM c');
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.ctes?.[0]?.query?.unionBranches?.[1]?.query.tables.map((table) => table.table)).toEqual(['y']);
+  });
+
+  it('関数の引数の括弧（COALESCE((…))）と、文字列の中の括弧は外さない', () => {
+    for (const sql of [
+      'SELECT COALESCE(((SELECT a FROM x UNION SELECT b FROM y LIMIT 1)), 0) FROM t',
+      "SELECT * FROM ((SELECT a FROM x WHERE n = '(' UNION SELECT b FROM y)) d",
+    ]) {
+      expect(parseMySqlQuery(sql).success, sql).toBe(true);
+    }
+  });
+
+  it('サロゲートペアの文字があっても、派生テーブルの範囲がずれない', () => {
+    const sql = "SELECT * FROM ((SELECT '𠮷' AS a FROM x UNION SELECT b FROM y)) d WHERE d.a = '𠮷'";
+    const derived = derivedOf(sql);
+    expect(sql.slice(derived.sourceSpan!.start, derived.sourceSpan!.end)).toBe("((SELECT '𠮷' AS a FROM x UNION SELECT b FROM y)) d");
+  });
+
+  it('内側の集合演算が自分の ORDER BY や LIMIT を持ち、後ろにも続くときは、未対応と書く', () => {
+    const sql = 'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y ORDER BY a LIMIT 5) ORDER BY 1 LIMIT 2) d';
+    const result = parseMySqlQuery(sql);
+    if (result.success) throw new Error('解析できてしまった');
+    expect(result.error.message).toContain('には対応していません');
+    expect(result.error.message).not.toContain('構文を解釈できません');
+    expect(sql.slice(result.error.span!.start, result.error.span!.end)).toBe(
+      '((SELECT a FROM x UNION SELECT b FROM y ORDER BY a LIMIT 5) ORDER BY 1 LIMIT 2)',
+    );
+  });
+});

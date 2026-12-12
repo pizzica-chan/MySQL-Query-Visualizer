@@ -2153,6 +2153,47 @@ export function parseMySqlQuery(sql: string): ParseResult {
         },
       };
     }
+    // SQL パーサーは、式の中のサブクエリ（IN・比較の右辺・SELECT 列など）で、括弧で囲んだ SELECT を
+    // 集合演算でつなぐ形（IN ((SELECT …) UNION (SELECT …))）を読めず、集合演算の語の位置でエラーにする。
+    // MySQL ではサブクエリに括弧付きの集合演算を書ける（MySQL 8.4 リファレンス 15.2.11 の構文と、15.2.15 の
+    // 「サブクエリには UNION を書ける」から判断した。この形そのものの例は、リファレンスでは確かめられない）
+    const branchOperator = parenthesizedBranchOperatorInExpression(maskNonCode(sql), rawSpan.start);
+    if (branchOperator) {
+      const at = lineColumnAt(sql, branchOperator.start);
+      const { keyword, inFromClause } = branchOperator;
+      // FROM の派生テーブルは、括弧が 1 組なら読める（FROM ((SELECT …) UNION (SELECT …)) d）
+      const message_ = inFromClause
+        ? `${at.line} 行 ${at.column} 列: FROM の派生テーブルで、括弧で囲んだ SELECT を「${keyword}」でつないだものを` +
+          'さらに括弧で囲む書き方（例: FROM (((SELECT …) UNION (SELECT …))) d）には対応していません。外側の括弧を 1 組にすると解析できます'
+        : `${at.line} 行 ${at.column} 列: 式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方` +
+          '（例: IN ((SELECT …) UNION (SELECT …))）には対応していません。' +
+          'SELECT ごとに ORDER BY や LIMIT を書いていなければ、各 SELECT の括弧を外すと解析できます';
+      return {
+        success: false,
+        error: {
+          message: message_,
+          detail: message,
+          position: branchOperator.start,
+          span: { start: branchOperator.start, end: branchOperator.end },
+        },
+      };
+    }
+    // 前処理（unwrapRedundantSetOperationParens）は、内側の集合演算が自分の ORDER BY や LIMIT を持つときは括弧を外せない
+    const stackedTail = stackedSetOperationTailAt(maskNonCode(sql), rawSpan.start);
+    if (stackedTail) {
+      const at = lineColumnAt(sql, stackedTail.start);
+      return {
+        success: false,
+        error: {
+          message:
+            `${at.line} 行 ${at.column} 列: ORDER BY や LIMIT を最後に書いた集合演算を括弧で囲み、その後ろにさらに ORDER BY や LIMIT を続ける書き方` +
+            '（例: ((SELECT … UNION SELECT … LIMIT 5) ORDER BY 1)）には対応していません',
+          detail: message,
+          position: stackedTail.start,
+          span: stackedTail,
+        },
+      };
+    }
     // パーサーは 1 文字だけを指すので、語の途中で切れていたら語の終わりまで広げる（「ROW」を「R」とだけ示さない）
     const span = extendSpanToWordEnd(sql, rawSpan);
     const { line, column } = lineColumnAt(sql, span.start);
@@ -2266,6 +2307,93 @@ function likelySyntaxErrorCause(
   return { message, span: { start: index, end: index + 1 } };
 }
 
+/**
+ * 構文エラーの位置 pos が集合演算の語で、その前が式の括弧の中の括弧付きの SELECT（`IN ((SELECT …) UNION`）か。
+ * masked は maskNonCode を通した SQL（文字列とコメントを伏せて、長さを保つ）。
+ * FROM の派生テーブル（`FROM ((SELECT …) UNION …)`）と EXISTS はパーサーが読めるので、ここには来ない
+ */
+function parenthesizedBranchOperatorInExpression(
+  masked: string,
+  pos: number,
+): (SourceSpan & { keyword: string; inFromClause: boolean }) | null {
+  const keyword = /^(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?\b/i.exec(masked.slice(pos));
+  if (!keyword) return null;
+  // 語の直前の閉じ括弧から、対応する開き括弧へ戻る
+  let i = pos - 1;
+  while (i >= 0 && /\s/.test(masked[i]!)) i -= 1;
+  if (masked[i] !== ')') return null;
+  let depth = 0;
+  for (; i >= 0; i -= 1) {
+    if (masked[i] === ')') depth += 1;
+    else if (masked[i] === '(' && --depth === 0) break;
+  }
+  if (i < 0 || !/^\(\s*(?:SELECT\b|\()/i.test(masked.slice(i))) return null;
+  // その開き括弧の前も開き括弧なら、括弧付きの SELECT は式の括弧の中にある
+  let before = i - 1;
+  while (before >= 0 && /\s/.test(masked[before]!)) before -= 1;
+  if (masked[before] !== '(') return null;
+  return {
+    start: pos,
+    end: pos + keyword[0].length,
+    keyword: keyword[0].replace(/\s+/g, ' ').toUpperCase(),
+    inFromClause: parenIsInFromClause(masked, before),
+  };
+}
+
+const CLAUSE_KEYWORD_BEFORE_RE =
+  /\b(FROM|JOIN|STRAIGHT_JOIN|WHERE|ON|USING|SELECT|SET|HAVING|BY|LIMIT|WHEN|THEN|ELSE|VALUES|IN|ANY|SOME|ALL|EXISTS)\s*$/i;
+
+/**
+ * openPos の開き括弧（重ねた括弧は外側まで戻る）が、FROM の表の位置（FROM・JOIN・FROM のカンマの後ろ）にあるか。
+ * 括弧の外側を同じ深さで後ろから読み、最初に見つかった句の語で決める
+ */
+function parenIsInFromClause(masked: string, openPos: number): boolean {
+  let i = openPos;
+  for (let j = i - 1; j >= 0; j -= 1) {
+    if (masked[j] === '(') i = j;
+    else if (!/\s/.test(masked[j]!)) break;
+  }
+  let depth = 0;
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const ch = masked[j]!;
+    if (ch === ')') depth += 1;
+    else if (ch === '(') {
+      if (depth === 0) return false;
+      depth -= 1;
+    } else if (depth === 0 && /[A-Za-z_]/.test(ch) && !/[A-Za-z0-9_$]/.test(masked[j + 1] ?? '')) {
+      const clause = CLAUSE_KEYWORD_BEFORE_RE.exec(masked.slice(0, j + 1));
+      if (clause) return /JOIN|FROM/i.test(clause[1]!);
+    }
+  }
+  return false;
+}
+
+/**
+ * pos を含む `((SELECT … UNION SELECT … LIMIT 5) ORDER BY 1)` の形の、外側の括弧の範囲。
+ * 内側の括弧の中の集合演算が最後に ORDER BY や LIMIT を持ち、内側の括弧の後ろにも ORDER BY や LIMIT が続く形
+ */
+function stackedSetOperationTailAt(masked: string, pos: number): SourceSpan | null {
+  for (let open = 0; open < masked.length; open += 1) {
+    if (masked[open] !== '(') continue;
+    const outerEnd = readBalancedParenEnd(masked, open);
+    if (outerEnd == null || pos < open || pos >= outerEnd) continue;
+    let innerOpen = open + 1;
+    while (innerOpen < outerEnd && /\s/.test(masked[innerOpen]!)) innerOpen += 1;
+    if (masked[innerOpen] !== '(') continue;
+    const innerEnd = readBalancedParenEnd(masked, innerOpen);
+    if (innerEnd == null || !/^\s*(?:ORDER\s+BY|LIMIT)\b/i.test(masked.slice(innerEnd, outerEnd - 1))) continue;
+    let body = masked.slice(innerOpen + 1, innerEnd - 1);
+    for (let previous = ''; previous !== body; ) {
+      previous = body;
+      body = body.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
+    }
+    if (/^\s*SELECT\b/i.test(body) && NESTED_SET_OPERATOR_RE.test(body) && /\b(?:ORDER\s+BY|LIMIT)\b/i.test(body)) {
+      return { start: open, end: outerEnd };
+    }
+  }
+  return null;
+}
+
 const NESTED_SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 const SET_OPERAND_PREFIX_RE = /(?:^|\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?)\s*$/i;
 
@@ -2285,6 +2413,11 @@ function nestedSetOperationCause(masked: string): { message: string; span: Sourc
     if (end == null) continue;
     let inner = masked.slice(i + 1, end - 1);
     if (!/^\s*(?:SELECT\b|\()/i.test(inner)) continue;
+    // 括弧を重ねていれば（((SELECT … UNION SELECT …))）、いちばん内側の中身で決める
+    for (let trimmed = inner.trim(); trimmed.startsWith('(') && readBalancedParenEnd(trimmed, 0) === trimmed.length; ) {
+      trimmed = trimmed.slice(1, -1).trim();
+      inner = trimmed;
+    }
     // 括弧の中の括弧（サブクエリなど）を除いてから、集合演算の語を探す
     for (let previous = ''; previous !== inner; ) {
       previous = inner;

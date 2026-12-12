@@ -236,6 +236,7 @@ export const REMOVED_MODIFIER_HANDLING: Record<string, { shown: boolean; reason:
   IGNORE: { shown: true, reason: '位置を記録し、エラーになった行を飛ばすと作用説明に書く' },
   'USE/FORCE/IGNORE INDEX': { shown: false, reason: '行を探すのに使う索引を指定するだけ' },
   PARTITION: { shown: true, reason: '書き方と位置を記録し、指定したパーティションの行だけを読むと作用説明に書く' },
+  '集合演算を重ねて囲む括弧': { shown: false, reason: '((SELECT … UNION SELECT …)) のように集合演算を重ねて囲んだ括弧で、1 組を残して外しても結果の行は変わらない' },
 };
 
 /** SELECT 直後にだけ現れる修飾子。列名・エイリアスとしては消さない */
@@ -569,11 +570,94 @@ function collectTablePartitions(state: ProcessState): TableModifierInfo[] {
   return modifiers;
 }
 
+const SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
+/** この語の後ろの括弧は、関数の呼び出しの括弧ではない */
+const NON_CALL_WORD_BEFORE_PAREN_RE = /^(?:AS|FROM|JOIN|UNION|INTERSECT|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
+
+/** 括弧の中身（括弧の中の括弧を空白にしたもの）の最上位に、集合演算の語があるか */
+function hasTopLevelSetOperator(inner: string): boolean {
+  let flat = inner;
+  for (let previous = ''; previous !== flat; ) {
+    previous = flat;
+    flat = flat.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
+  }
+  return SET_OPERATOR_RE.test(flat);
+}
+
+/** 括弧の中身の最上位（括弧の中の括弧を除く）に、ORDER BY か LIMIT があるか */
+function hasTopLevelOrderOrLimit(inner: string): boolean {
+  let flat = inner;
+  for (let previous = ''; previous !== flat; ) {
+    previous = flat;
+    flat = flat.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
+  }
+  return /\b(?:ORDER\s+BY|LIMIT)\b/i.test(flat);
+}
+
+/** text の positions の文字を空白にする（長さは変えない） */
+function blankChars(text: string, positions: number[]): string {
+  // 位置は UTF-16 の単位。[...text] で分けるとサロゲートペアの文字で位置がずれるので、slice でつなぐ
+  return positions.reduce((result, position) => `${result.slice(0, position)} ${result.slice(position + 1)}`, text);
+}
+
+/** masked[openPos] の開き括弧が、関数の呼び出しの括弧（`COALESCE(`）ではないか */
+function isNonCallParen(masked: string, openPos: number): boolean {
+  let i = openPos - 1;
+  while (i >= 0 && /\s/.test(masked[i]!)) i -= 1;
+  if (i < 0 || !isWordChar(masked[i]!)) return true;
+  let start = i;
+  while (start > 0 && isWordChar(masked[start - 1]!)) start -= 1;
+  return NON_CALL_WORD_BEFORE_PAREN_RE.test(masked.slice(start, i + 1));
+}
+
+/**
+ * 括弧の無い集合演算を括弧 2 組以上で囲んだ形（`FROM ((SELECT … UNION SELECT …)) d`）の、重ねた括弧を空白にする。
+ * SQL パーサーはこの形を読めず、2 つ目の SELECT で構文エラーにする。集合演算の全体を囲む括弧を重ねても
+ * 結果の行は変わらない（MySQL 8.4 リファレンス 15.2.11: 括弧を重ねた問い合わせの式を書ける）。
+ * 外すのは、括弧 1 組だけを囲む括弧の組の内側（`(( … ))` の内側）。外側が関数の呼び出しの括弧（`COALESCE((…))`）なら、
+ * 内側の括弧が引数を囲んでいて、外すと意味が変わるので外さない。
+ *
+ * 後ろに ORDER BY や LIMIT が続く `((SELECT … UNION SELECT …) ORDER BY 1 LIMIT 2)` は、内側の括弧を外す。
+ * 括弧の無い集合演算の最後の ORDER BY と LIMIT は結果全体に掛かる（MySQL 8.4 リファレンス 15.2.18）ので、
+ * 内側の集合演算が自分の ORDER BY と LIMIT を持たなければ、外しても同じ意味になる。
+ * 空白にするだけなので、文字の位置は変わらない
+ */
+function unwrapRedundantSetOperationParens(state: ProcessState): void {
+  for (let changed = true; changed; ) {
+    changed = false;
+    const masked = maskNonCode(state.sql);
+    for (let open = 0; open < masked.length; open += 1) {
+      if (masked[open] !== '(' || !isNonCallParen(masked, open)) continue;
+      const outerEnd = readBalancedParenEnd(masked, open);
+      if (outerEnd == null) continue;
+      let innerOpen = open + 1;
+      while (innerOpen < outerEnd && /\s/.test(masked[innerOpen]!)) innerOpen += 1;
+      if (masked[innerOpen] !== '(') continue;
+      const innerEnd = readBalancedParenEnd(masked, innerOpen);
+      if (innerEnd == null) continue;
+      const rest = masked.slice(innerEnd, outerEnd - 1);
+      const restIsEmpty = rest.trim() === '';
+      if (!restIsEmpty && !/^\s*(?:ORDER\s+BY|LIMIT)\b/i.test(rest)) continue;
+      // 内側の括弧をさらに重ねていれば、いちばん内側の中身で決める
+      let body = masked.slice(innerOpen + 1, innerEnd - 1).trim();
+      while (body.startsWith('(') && readBalancedParenEnd(body, 0) === body.length) body = body.slice(1, -1).trim();
+      if (!/^SELECT\b/i.test(body) || !hasTopLevelSetOperator(body)) continue;
+      // 内側の集合演算が自分の ORDER BY や LIMIT を持てば、外すと後ろの ORDER BY や LIMIT と重なるので外さない
+      if (!restIsEmpty && hasTopLevelOrderOrLimit(body)) continue;
+      // どちらの場合も内側の括弧を外す。外側の括弧を残すと、派生テーブルの SQL の範囲を外側の括弧から取れる
+      state.sql = blankChars(state.sql, [innerOpen, innerEnd - 1]);
+      changed = true;
+      break;
+    }
+  }
+}
+
 export function preprocessSqlForParser(sql: string): PreprocessResult {
   const state = initState(sql);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
   const lockingClause = stripTrailingLockingClause(state);
   const tableModifiers = collectTablePartitions(state);
+  unwrapRedundantSetOperationParens(state);
   const naturalJoinStarts: number[] = [];
   const straightJoinHintSelectStarts: number[] = [];
   const straightJoinHintOriginalSpans: SourceSpan[] = [];
