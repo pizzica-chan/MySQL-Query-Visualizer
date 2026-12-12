@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { LOCAL_HTML_FILE_NAME } from './local-html';
 
 export const GITHUB_PAGES_BASE = '/MySQL-Query-Visualizer/';
 
@@ -50,8 +51,36 @@ export function validateDistOfflineInvariants(distDir: string): string[] {
     if (js.includes(GITHUB_PAGES_BASE)) {
       errors.push(`app.js に GitHub Pages 向け base パス (${GITHUB_PAGES_BASE}) が含まれています`);
     }
+    errors.push(...validateLocalHtml(distDir, js));
   }
 
+  return errors;
+}
+
+/** ローカル版（ダウンロード用の 1 ファイルの HTML）が、ほかのファイルを読まずに動く形か */
+function validateLocalHtml(distDir: string, appJs: string): string[] {
+  const localPath = join(distDir, LOCAL_HTML_FILE_NAME);
+  if (!existsSync(localPath)) {
+    return [`dist/${LOCAL_HTML_FILE_NAME}（ローカル版）が存在しません`];
+  }
+  const html = readFileSync(localPath, 'utf8');
+  const errors: string[] = [];
+  const label = `dist/${LOCAL_HTML_FILE_NAME}`;
+
+  // 埋め込んだ JS の中の文字列を読み込みの指定と見誤らないよう、JS を除いた HTML で探す
+  const fileRefs = html.split(`<script>${appJs}</script>`).join('').match(/<(?:script|link|img)\b[^>]*\s(?:src|href)="(?!data:)[^"]*"/gi);
+  if (fileRefs) {
+    errors.push(`${label} がほかのファイルを読み込んでいます: ${fileRefs.join(' / ')}`);
+  }
+  if (!/<style>[\s\S]+<\/style>/i.test(html)) {
+    errors.push(`${label} に CSS が埋め込まれていません`);
+  }
+  const scriptIndex = html.indexOf(`<script>${appJs}</script>`);
+  if (scriptIndex < 0) {
+    errors.push(`${label} に、dist/assets/app.js と同じ JS がそのまま埋め込まれていません`);
+  } else if (scriptIndex < html.indexOf('id="root"')) {
+    errors.push(`${label} の JS は #root 要素の後ろに置いてください`);
+  }
   return errors;
 }
 

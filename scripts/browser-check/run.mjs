@@ -3,19 +3,25 @@
  * happy-dom のテストでは確かめられないもの（Tab での字下げと Ctrl+Z、日本語の変換中の Tab、
  * クリップボード、同じタブで共有リンクを開く hashchange、行番号と文字の位置合わせ）を見る。
  *
+ * ローカル版（ダウンロード用の 1 ファイルの HTML）は、ほかのファイルの無いフォルダに置いて file:// で開き、
+ * dist/ を http で配信したときに、ダウンロードのリンクから保存できることも確かめる
+ *
  * 使い方: npm run check:browser（ビルドしてから実行する）
  *   スクリーンショットは一時フォルダに保存し、最後にその場所を表示する
  *   Chrome の場所は自動で探す。見つからなければ環境変数 CHROME_PATH で指定する
  */
-import { mkdtempSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launch, sleep } from './cdp.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const APP_URL = pathToFileURL(join(root, 'dist/index.html')).href;
 const STATE_KEY = 'mysql-query-visualizer:state:v1';
+// src/lib/local-html.ts の LOCAL_HTML_FILE_NAME と同じ
+const LOCAL_HTML_FILE_NAME = 'mysql-query-visualizer.html';
 const outDir = mkdtempSync(join(tmpdir(), 'mqv-screens-'));
 
 const results = [];
@@ -280,6 +286,77 @@ async function layoutChecks(b) {
   await b.screenshot(join(outDir, 'mobile.png'));
 }
 
+async function localHtmlChecks(b) {
+  // ほかのファイルが無いフォルダに置いて開く。assets/ や favicon を読みに行くと、読めずにエラーになる
+  const dir = mkdtempSync(join(tmpdir(), 'mqv-local-'));
+  const localPath = join(dir, LOCAL_HTML_FILE_NAME);
+  copyFileSync(join(root, 'dist', LOCAL_HTML_FILE_NAME), localPath);
+  const errorsBefore = b.errors().length;
+  // file:// のページは保存領域を共有する。前の確認で保存した SQL が復元されないよう、消してから開き直す
+  await b.goto(pathToFileURL(localPath).href);
+  await b.eval(`localStorage.clear()`);
+  await b.goto(pathToFileURL(localPath).href);
+  // layoutChecks の幅 390px のままで、ボタンが画面の外にあることがあるので、座標ではなく要素を押す
+  await b.eval(`document.querySelector('.welcome-state .sample-load-btn').click()`);
+  await sleep(800);
+  check('ローカル版を単独で開いて、サンプルを解析して表示する', await b.eval(`!!document.querySelector('.tab-bar')`));
+  check('ローカル版では、ダウンロードのリンクを出さない', await b.eval(`!document.querySelector('.app-download-btn')`));
+  const errors = b.errors().slice(errorsBefore);
+  check('ローカル版を開いて操作しても、例外と読み込みのエラーが出ない', errors.length === 0, errors.slice(0, 5).join(' | '));
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+
+async function downloadChecks(b) {
+  // 公開しているサイト（Cloudflare）の代わりに、dist/ を 127.0.0.1 で配信する。Cloudflare と同じく、
+  // `.html` の付いた URL は `.html` を除いた URL へ 307 で転送し、拡張子の無い URL には同じ名前の .html を返し、
+  // ファイルの無い URL には index.html を返す（公開しているサイトで確かめた動き）
+  const dist = join(root, 'dist');
+  let redirectedLocalHtml = false;
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
+    if (pathname.endsWith('.html')) {
+      if (pathname === `/${LOCAL_HTML_FILE_NAME}`) redirectedLocalHtml = true;
+      res.writeHead(307, { Location: pathname.endsWith('/index.html') ? pathname.slice(0, -'index.html'.length) : pathname.slice(0, -'.html'.length) }).end();
+      return;
+    }
+    const candidates = [join(dist, pathname), join(dist, `${pathname}.html`), join(dist, pathname, 'index.html')];
+    const found = candidates.find((path) => path.startsWith(dist) && existsSync(path) && extname(path) !== '');
+    const path = found ?? join(dist, 'index.html');
+    res.writeHead(200, { 'Content-Type': MIME[extname(path)] ?? 'application/octet-stream' }).end(readFileSync(path));
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  try {
+    const downloadDir = mkdtempSync(join(tmpdir(), 'mqv-download-'));
+    await b.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
+    await b.goto(`http://127.0.0.1:${server.address().port}/`);
+    const label = await b.eval(`document.querySelector('.app-download-btn')?.textContent ?? null`);
+    check('http で開くと「ローカル版をダウンロード」のリンクを出す', label?.includes('ローカル版をダウンロード'), String(label));
+    // layoutChecks の幅 390px のまま開く。ヘッダーははみ出した分を隠すので、ページの幅ではなく、ボタンの右端で確かめる
+    const overflow = await b.eval(`(() => {
+      const inner = document.querySelector('.app-header-inner');
+      const limit = inner.getBoundingClientRect().right - parseFloat(getComputedStyle(inner).paddingRight);
+      return [...document.querySelectorAll('.app-header-tools > *')]
+        .map((el) => ({ cls: el.className, right: Math.round(el.getBoundingClientRect().right), limit: Math.round(limit) }))
+        .filter((x) => x.right > x.limit + 1);
+    })()`);
+    check('リンクを出しても、幅 390px でヘッダーのボタンがヘッダーの右端からはみ出さない', overflow.length === 0, JSON.stringify(overflow));
+    const underline = await b.eval(`getComputedStyle(document.querySelector('.app-download-btn')).textDecorationLine`);
+    check('ダウンロードのリンクに下線を付けない（ほかのボタンと同じ見た目）', underline === 'none', underline);
+    const heights = await b.eval(`['.app-share-btn', '.app-download-btn'].map((q) => Math.round(document.querySelector(q).getBoundingClientRect().height))`);
+    check('ダウンロードのリンクの高さが「リンクをコピー」のボタンと同じ', heights[0] === heights[1], JSON.stringify(heights));
+    await b.screenshot(join(outDir, 'mobile-download-link.png'));
+    await b.click('.app-download-btn');
+    const saved = join(downloadDir, LOCAL_HTML_FILE_NAME);
+    for (let i = 0; i < 50 && !existsSync(saved); i++) await sleep(100);
+    const same = existsSync(saved) && readFileSync(saved).equals(readFileSync(join(root, 'dist', LOCAL_HTML_FILE_NAME)));
+    check('リンクを押すと、ローカル版の HTML をそのファイル名で保存する', same, existsSync(saved) ? '中身が dist/ と違う' : '保存されていない');
+    check('保存は、拡張子の無い URL への転送を経由しても動く', redirectedLocalHtml);
+  } finally {
+    server.close();
+  }
+}
+
 const b = await launch();
 try {
   await b.send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
@@ -289,6 +366,8 @@ try {
   await joinSpanChecks(b);
   await unionTailChecks(b);
   await layoutChecks(b);
+  await localHtmlChecks(b);
+  await downloadChecks(b);
   check('操作の全体を通して例外とコンソールのエラーが出ない', b.errors().length === 0, b.errors().slice(0, 5).join(' | '));
 } catch (error) {
   check('シナリオを最後まで実行する', false, error.stack);

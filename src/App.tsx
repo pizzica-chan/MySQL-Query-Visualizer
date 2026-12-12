@@ -4,6 +4,7 @@ import { QueryResultDiffPanel } from './components/QueryResultDiffPanel';
 import {
   IconAnalyze,
   IconCompare,
+  IconDownload,
   IconLink,
   IconMonitor,
   IconMoon,
@@ -36,6 +37,7 @@ import {
 } from './lib/parser';
 import { compareQueryResults } from './lib/query-result-diff';
 import { collectSubqueryRefsExcludingUnionBranches, type SubqueryRef } from './lib/query-utils';
+import { canOfferLocalDownload, LOCAL_HTML_FILE_NAME } from './lib/local-html';
 import { handleTabListKeyDown } from './lib/tab-keys';
 import { setThemePreference, type ThemePreference } from './lib/theme';
 import type { ParseError, ParsedQuery, SourceSpan } from './lib/types';
@@ -390,6 +392,17 @@ export default function App() {
                 <IconLink size={14} />
                 リンクをコピー
               </button>
+              {canOfferLocalDownload(window.location.protocol, import.meta.env.DEV) && (
+                <a
+                  className="btn btn--ghost btn--small app-download-btn"
+                  href={`./${LOCAL_HTML_FILE_NAME}`}
+                  download={LOCAL_HTML_FILE_NAME}
+                  title="このツールを 1 つの HTML ファイルとして保存します。保存したファイルをブラウザで開くと、インターネットにつながっていなくても使えます"
+                >
+                  <IconDownload size={14} />
+                  ローカル版をダウンロード
+                </a>
+              )}
               <div className="app-theme-switch" role="group" aria-label="配色">
                 {THEME_OPTIONS.map(({ value, label, icon: ThemeIcon }) => (
                   <button

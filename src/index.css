@@ -2592,10 +2592,22 @@ body {
   gap: 10px;
 }
 
-.app-share-btn {
+/* 幅が狭いとき、ローカル版のダウンロードのリンクの分で横にはみ出さないよう、次の行へ送る */
+.app-header-tools {
+  flex-wrap: wrap;
+}
+
+.app-share-btn,
+.app-download-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* <a> は本文の行の高さ（1.5）を引き継ぎ、隣の <button>（normal）より高くなるので、行の高さをボタンに合わせる */
+.app-download-btn {
+  text-decoration: none;
+  line-height: normal;
 }
 
 .app-share-status {

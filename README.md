@@ -130,11 +130,18 @@ npm run preview   # ビルド成果物の確認（http://localhost:4173）
 ```
 dist/
   index.html      … CSS は <style> にインライン、JS は ./assets/app.js を参照
+  mysql-query-visualizer.html … ローカル版。CSS と JS をすべて埋め込んだ 1 ファイル
   assets/app.js
   assets/app.css  … ビルド生成物（index.html からは参照しない）
 ```
 
 **インライン CSS + classic script（非 module）** のため、`dist/index.html` をブラウザで直接開いても利用できます（`dist/assets/app.js` も同じフォルダに必要）。
+
+### ローカル版（1 ファイル）
+
+公開しているサイトのヘッダーにある「ローカル版をダウンロード」で、`mysql-query-visualizer.html` を保存できます。このファイルは CSS と JS をすべて埋め込んでいるので、ほかのファイルが無くても、ブラウザで開くだけでオフラインで使えます。file:// で開いたとき（ダウンロードしたファイルや `dist/index.html`）と開発サーバー（`npm run dev`）では、このリンクを出しません。
+
+このファイルは、ビルドの最後に `vite.config.ts` が `src/lib/local-html.ts` の処理で作ります。app.js には `$&` や `` $` `` が含まれていて、`String.replace` の置換文字列ではこれらが特別な意味を持ち、JS が壊れます（以前の 1 ファイル版の SyntaxError の原因）。そのため、JS は置換文字列に渡さずに埋め込んでいます。
 
 > `file://` では外部 CSS（`<link href="...">`）と ES module の外部読み込みが CORS でブロックされます。CSS は HTML 内に埋め込み、JS は IIFE の classic script で読み込みます。
 

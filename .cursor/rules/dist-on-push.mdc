@@ -5,7 +5,7 @@ alwaysApply: true
 
 # dist 同梱ルール（push 前）
 
-このリポジトリは **`dist/`（index.html + assets/）** を Git 管理し、ビルド環境のない利用者が `file://` でオフライン利用できるようにしている。  
+このリポジトリは **`dist/`（index.html + assets/ と、1 ファイルのローカル版 mysql-query-visualizer.html）** を Git 管理し、ビルド環境のない利用者が `file://` でオフライン利用できるようにしている。  
 **リモートへ push するときは、必ず `dist/` が最新ソースのビルド結果と一致していること。**
 
 ## エージェントが push を依頼されたとき
@@ -29,7 +29,7 @@ git config core.hooksPath .githooks
 ## チェック内容
 
 - `npm run build` し、`dist/` を再生成
-- `dist/` が **file:// 直開き向け**（`./assets/app.js`・CSS インライン・相対 base）であることを検証
+- `dist/` が **file:// 直開き向け**（`./assets/app.js`・CSS インライン・相対 base）であることと、ローカル版 `mysql-query-visualizer.html` がほかのファイルを読まずに動く形であることを検証
 - 生成結果が **HEAD の `dist/`** と一致しない場合はエラー  
   → `dist/` をコミットしてから再度 push
 
