@@ -325,6 +325,12 @@ describe('UPDATE の SET の左辺に、データベース名付きの列（db.t
     ]);
   });
 
+  it('前の項目の列の名前がバッククォートの中に WHERE・括弧・カンマを含んでも、後ろの項目のデータベース名を戻す', () => {
+    for (const column of ['`where`', '`a(b`', '`a,b`']) {
+      expect(setClausesOf(`UPDATE s.o SET o.${column} = 1, s.o.v = 2`).map((set) => set.schema)).toEqual([undefined, 's']);
+    }
+  });
+
   it('表の名前が set でも、UPDATE の前に WITH があっても、SET の句を見つける', () => {
     expect(setClausesOf('UPDATE s.`set` SET s.`set`.v = 1').map((set) => set.schema)).toEqual(['s']);
     expect(setClausesOf('WITH c AS (SELECT 1 AS a) UPDATE s.o JOIN c ON c.a = s.o.a SET s.o.v = 1').map((set) => set.label)).toEqual([

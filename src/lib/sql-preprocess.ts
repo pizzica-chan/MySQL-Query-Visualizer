@@ -723,10 +723,15 @@ function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
       state.sql = state.sql.slice(0, schemaStart) + ' '.repeat(end - schemaStart) + state.sql.slice(end);
     }
     // 次の項目へ（深さ 0 のカンマ）。深さ 0 の WHERE・ORDER BY・LIMIT で SET の並びが終わる
+    // （バッククォートで囲んだ名前の中の括弧・カンマ・語は数えない）
     let next = -1;
     for (let i = pos, d = 0; i < masked.length; i += 1) {
       const ch = masked[i]!;
-      if (ch === '(') d += 1;
+      if (ch === '`') {
+        const close = masked.indexOf('`', i + 1);
+        if (close < 0) break;
+        i = close;
+      } else if (ch === '(') d += 1;
       else if (ch === ')') d -= 1;
       else if (d === 0 && ch === ',') {
         next = i + 1;

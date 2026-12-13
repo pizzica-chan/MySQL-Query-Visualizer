@@ -48,13 +48,17 @@ function runStatements(setup: string[], statements: Statement[]): { name: string
   const ranges: { start: number; end: number; statement: Statement }[] = [];
   for (const statement of statements) {
     const start = lines.length + 1;
-    lines.push(...`${statement.sql.trim().replace(/;\s*$/, '')};`.split('\n'));
+    // 前後の「;」はクライアントの文の区切りなので外し、文の終わりに 1 つだけ付ける
+    lines.push(...`${statement.sql.trim().replace(/^(?:;\s*)+/, '').replace(/;\s*$/, '')};`.split('\n'));
     ranges.push({ start, end: lines.length, statement });
   }
+  // 最後まで実行したことの印。mysql クライアントを起動できなかったときや途中で止まったときに、エラーが無いことを成功と取り違えない
+  lines.push("SELECT '@@END';");
   const result = docker(
     ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw', '--default-character-set=utf8mb4', '--force', '-N', 's'],
     lines.join('\n'),
   );
+  if (!result.stdout?.includes('@@END')) throw new Error(`mysql クライアントが最後の文まで実行していません: ${result.error ?? result.stderr}`);
   const failures: { name: string; sql: string; error: string }[] = [];
   for (const match of result.stderr.matchAll(/^ERROR (\d+) \(\w+\) at line (\d+): (.*)$/gm)) {
     const line = Number(match[2]);
