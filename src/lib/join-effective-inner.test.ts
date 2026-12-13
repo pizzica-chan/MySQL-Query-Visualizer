@@ -724,6 +724,11 @@ describe('表の参照の見つけ方（日本語の名前・引用符の要る�
     expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p ON p.a = o.a WHERE p.`x or y` = 1'))).toHaveLength(1);
   });
 
+  it('データベース名付きの関数（s.f(1)）とシステム変数（@@s.x）の名前を、同じ名前の別名の表の参照と読まない', () => {
+    expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p s ON s.a = o.a WHERE s.f(1) = 1'))).toEqual([]);
+    expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p s ON s.a = o.a WHERE @@s.x = 1'))).toEqual([]);
+  });
+
   it('引用符で囲んだ名前の関数の引数の中だけで参照するときは、実質 INNER JOIN にしない', () => {
     expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p ON p.a = o.a WHERE `my func`(p.k) = 1'))).toEqual([]);
   });

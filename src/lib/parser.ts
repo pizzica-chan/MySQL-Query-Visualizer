@@ -3,7 +3,19 @@
 // このアプリは MySQL のみなので MySQL 専用ビルドを直接読む（オフライン配布の JS を大幅に軽くする）
 import { Parser } from 'node-sql-parser/build/mysql';
 import { normalizeConditionTree } from './condition-tree-normalize';
-import { NO_JOIN_CONDITION, formatJoinConditionLabel } from './join-condition';
+import {
+  EMPTY_EXPR,
+  concatExpr,
+  joinExpr,
+  mapPlainText,
+  plainExpr,
+  refExpr,
+  trimExpr,
+  x,
+  type ExprPiece,
+  type ExprText,
+} from './expr-text';
+import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
 import { findMisboundLogicalOperator, fixLogicalOperatorPrecedence } from './logical-precedence';
 import {
   displayIdentifier,
@@ -29,6 +41,7 @@ import type {
   ConditionNode,
   CteRef,
   JoinEdge,
+  JoinEdgeExprs,
   JoinType,
   ParseResult,
   ParsedQuery,
@@ -225,9 +238,9 @@ function formatPrefixedLiteral(node: any): string | null {
 }
 
 /** LIKE の ESCAPE 句。右辺に付くので、比較を組み立てるときも忘れず添える */
-function formatEscapeClause(node: any): string {
+function formatEscapeClause(node: any): ExprText {
   const escape = node?.right?.escape;
-  return escape ? ` ESCAPE ${exprToString(escape.value)}` : '';
+  return escape ? x` ESCAPE ${exprToText(escape.value)}` : EMPTY_EXPR;
 }
 
 /**
@@ -240,19 +253,19 @@ function formatEscapeClause(node: any): string {
  */
 const COMMA_SEPARATED_KEYWORD_ARG_FUNCTIONS = new Set(['TIMESTAMPDIFF', 'TIMESTAMPADD', 'GET_FORMAT']);
 
-function formatFunctionArgs(args: any[], functionName = ''): string {
+function formatFunctionArgs(args: any[], functionName = ''): ExprText {
   const commaOnly = COMMA_SEPARATED_KEYWORD_ARG_FUNCTIONS.has(functionName);
-  let out = '';
+  const pieces: ExprPiece[] = [];
   let prevWasKeyword = false;
   args.forEach((arg: any, index: number) => {
     const isKeyword = arg?.type === 'origin';
     // キーワード（LEADING・FROM・DAY など）は、ほかのキーワードと同じく大文字で書く。パーサーは書いたとおりに持つ
-    const text = isKeyword ? exprToString(arg).toUpperCase() : exprToString(arg);
-    if (index > 0) out += !commaOnly && (isKeyword || prevWasKeyword) ? ' ' : ', ';
-    out += text;
+    const text = isKeyword ? mapPlainText(exprToText(arg), (s) => s.toUpperCase()) : exprToText(arg);
+    if (index > 0) pieces.push(!commaOnly && (isKeyword || prevWasKeyword) ? ' ' : ', ');
+    pieces.push(text);
     prevWasKeyword = isKeyword;
   });
-  return out;
+  return concatExpr(...pieces);
 }
 
 /** CAST の変換先データ型。node-sql-parser は配列で返し、桁・精度は別フィールドに入る */
@@ -268,38 +281,43 @@ function formatCastTarget(target: any): string {
  * ウィンドウ枠。`ROWS BETWEEN a AND b` は BETWEEN の二項式、
  * `ROWS UNBOUNDED PRECEDING` は { type: 'rows', expr } の形で来る
  */
-function formatWindowFrame(frame: any): string {
-  if (!frame) return '';
+function formatWindowFrame(frame: any): ExprText {
+  if (!frame) return EMPTY_EXPR;
   if (frame.type !== 'binary_expr' && typeof frame.type === 'string' && frame.expr) {
-    return `${frame.type} ${exprToString(frame.expr)}`;
+    return x`${frame.type} ${exprToText(frame.expr)}`;
   }
-  return exprToString(frame);
+  return exprToText(frame);
+}
+
+/** ORDER BY の 1 項目（式と ASC / DESC） */
+function formatOrderItem(o: any): ExprText {
+  return x`${exprToText(o?.expr ?? o)}${o?.type ? ` ${o.type}` : ''}`;
 }
 
 /** 分析関数の OVER 句。落とすと同じ関数呼び出しに見えてしまう */
-function formatOverClause(over: any): string {
+function formatOverClause(over: any): ExprText {
   const named = over?.as_window_specification;
   // `OVER w`（WINDOW 句で定義した名前の参照）は文字列で来る
-  if (typeof named === 'string') return named ? ` OVER ${named}` : '';
+  if (typeof named === 'string') return plainExpr(named ? ` OVER ${named}` : '');
   const spec = named?.window_specification;
-  if (!spec) return named?.name ? ` OVER ${named.name}` : '';
+  if (!spec) return plainExpr(named?.name ? ` OVER ${named.name}` : '');
 
-  const parts: string[] = [];
+  const parts: ExprText[] = [];
   const partitionBy = toArray<any>(spec.partitionby)
-    .map((p: any) => exprToString(p?.expr ?? p))
-    .filter(Boolean);
-  if (partitionBy.length > 0) parts.push(`PARTITION BY ${partitionBy.join(', ')}`);
+    .map((p: any) => exprToText(p?.expr ?? p))
+    .filter((e) => e.text);
+  if (partitionBy.length > 0) parts.push(x`PARTITION BY ${joinExpr(partitionBy, ', ')}`);
 
   const orderBy = toArray<any>(spec.orderby)
-    .map((o: any) => `${exprToString(o?.expr ?? o)}${o?.type ? ` ${o.type}` : ''}`)
-    .filter((text) => text.trim().length > 0);
-  if (orderBy.length > 0) parts.push(`ORDER BY ${orderBy.join(', ')}`);
+    .map(formatOrderItem)
+    .filter((e) => e.text.trim().length > 0);
+  if (orderBy.length > 0) parts.push(x`ORDER BY ${joinExpr(orderBy, ', ')}`);
 
   // 枠（ROWS BETWEEN 1 PRECEDING AND CURRENT ROW など）は集計する行の範囲を決める
   const frame = formatWindowFrame(spec.window_frame_clause);
-  if (frame) parts.push(frame.toUpperCase());
+  if (frame.text) parts.push(mapPlainText(frame, (s) => s.toUpperCase()));
 
-  return ` OVER (${parts.join(' ')})`;
+  return x` OVER (${joinExpr(parts, ' ')})`;
 }
 
 /** 式に付く COLLATE と、CONVERT(x USING charset) の USING。表示から外すと別の比較・変換が同じ式に見える */
@@ -313,43 +331,53 @@ function formatExprSuffix(node: any): string {
 }
 
 function exprToString(node: any): string {
-  if (!node) return '';
-  return `${exprToStringCore(node)}${formatExprSuffix(node)}`;
+  return exprToText(node).text;
 }
 
-function exprToStringCore(node: any): string {
+/** 式の表示の文字列と、その中の表の参照の位置（expr-text.ts） */
+function exprToText(node: any): ExprText {
+  if (!node) return EMPTY_EXPR;
+  return concatExpr(exprToTextCore(node), formatExprSuffix(node));
+}
+
+/**
+ * 列の参照の表の部分（`db.t.c` の t）。データベース名は参照に含めず、参照の schema に持たせる
+ */
+function columnQualifierExpr(node: any): ExprText {
+  const table = formatIdentifier(node.table);
+  const schema = node.db ? formatIdentifier(node.db) : undefined;
+  return refExpr(displayIdentifier(table), table, schema || undefined);
+}
+
+function exprToTextCore(node: any): ExprText {
   // 元 SQL の括弧を落とすと (a + b) * 2 が a + b * 2 になり、表示が別の意味になる
-  const wrap = (text: string): string => (node.parentheses ? `(${text})` : text);
+  const wrap = (expr: ExprText): ExprText => (node.parentheses ? x`(${expr})` : expr);
 
   switch (node.type) {
     case 'column_ref': {
-      const parts: string[] = [];
+      const parts: ExprPiece[] = [];
       // `sch.tab.k` の schema。落とすと、FROM の `sch.tab` と別の表に見える
       if (node.db && node.table) parts.push(displayIdentifier(formatIdentifier(node.db)));
-      if (node.table) parts.push(displayIdentifier(formatIdentifier(node.table)));
+      if (node.table) parts.push(columnQualifierExpr(node));
       if (node.column) parts.push(displayIdentifier(formatIdentifier(node.column)));
-      return parts.join('.') || '*';
+      return parts.length > 0 ? joinExpr(parts, '.') : plainExpr('*');
     }
     case 'number':
-      return String(node.value);
+      return plainExpr(String(node.value));
     case 'bool':
       // パーサーは true / false を JavaScript の真偽値で持つ。ほかのキーワードと同じく大文字で書く
-      return String(node.value).toUpperCase();
+      return plainExpr(String(node.value).toUpperCase());
     case 'string':
     case 'single_quote_string':
     case 'double_quote_string':
-      return formatQuotedLiteral(node);
+      return plainExpr(formatQuotedLiteral(node));
     case 'null':
-      return 'NULL';
+      return plainExpr('NULL');
     case 'star':
-      return node.table ? `${node.table}.*` : '*';
+      return node.table ? x`${refExpr(String(node.table), String(node.table))}.*` : plainExpr('*');
     case 'expr_list':
       // 行の値 `(a, b) = (1, 2)` の括弧。IN の値の並びには parentheses が付かないので、括弧は二重にならない
-      return wrap(
-        toArray(node.value)
-          .map((a: any) => exprToString(a))
-          .join(', '),
-      );
+      return wrap(joinExpr(toArray(node.value).map((a: any) => exprToText(a)), ', '));
     case 'hex_string':
     case 'full_hex_string':
     case 'bit_string':
@@ -358,16 +386,16 @@ function exprToStringCore(node: any): string {
     case 'time':
     case 'timestamp':
     case 'datetime':
-      return formatPrefixedLiteral(node) ?? String(node.value);
+      return plainExpr(formatPrefixedLiteral(node) ?? String(node.value));
     case 'var': {
-      // @v / @@session.sql_mode。そのままだと AST の JSON が表示に出る
+      // @v / @@session.sql_mode。そのままだと AST の JSON が表示に出る。session は表の参照ではない
       const members = toArray<any>(node.members).map((m: any) => `.${formatIdentifier(m)}`).join('');
-      return `${node.prefix ?? '@'}${formatIdentifier(node.name)}${members}`;
+      return plainExpr(`${node.prefix ?? '@'}${formatIdentifier(node.name)}${members}`);
     }
     case 'fulltext_search': {
-      const columns = toArray<any>(node.columns).map((c: any) => exprToString(c)).join(', ');
+      const columns = joinExpr(toArray<any>(node.columns).map((c: any) => exprToText(c)), ', ');
       const mode = node.mode?.value ? ` ${String(node.mode.value).toUpperCase()}` : '';
-      return `MATCH (${columns}) AGAINST (${exprToString(node.expr)}${mode})`;
+      return x`MATCH (${columns}) AGAINST (${exprToText(node.expr)}${mode})`;
     }
     case 'binary_expr': {
       const betweenBounds =
@@ -376,28 +404,27 @@ function exprToStringCore(node: any): string {
           : [];
       if (betweenBounds.length === 2) {
         return wrap(
-          `${exprToString(node.left)} ${node.operator} ${exprToString(betweenBounds[0])} AND ${exprToString(betweenBounds[1])}`,
+          x`${exprToText(node.left)} ${node.operator} ${exprToText(betweenBounds[0])} AND ${exprToText(betweenBounds[1])}`,
         );
       }
       // ESCAPE を落とすと LIKE の意味が変わって見える
-      return wrap(
-        `${exprToString(node.left)} ${node.operator} ${exprToString(node.right)}${formatEscapeClause(node)}`,
-      );
+      return wrap(x`${exprToText(node.left)} ${node.operator} ${exprToText(node.right)}${formatEscapeClause(node)}`);
     }
     case 'unary_expr':
-      return wrap(`${node.operator} ${exprToString(node.expr)}`);
+      return wrap(x`${node.operator} ${exprToText(node.expr)}`);
     case 'extract':
-      return `EXTRACT(${node.args?.field ?? ''} FROM ${exprToString(node.args?.source)})`;
+      return x`EXTRACT(${node.args?.field ?? ''} FROM ${exprToText(node.args?.source)})`;
     case 'interval':
-      return `INTERVAL ${exprToString(node.expr)} ${String(node.unit ?? '').toUpperCase()}`.trim();
+      return trimExpr(x`INTERVAL ${exprToText(node.expr)} ${String(node.unit ?? '').toUpperCase()}`);
     case 'function': {
       const placeholder = literalPlaceholders.get(readFunctionName(node.name));
-      if (placeholder !== undefined && extractFunctionArgs(node).length === 0) return placeholder;
+      if (placeholder !== undefined && extractFunctionArgs(node).length === 0) return plainExpr(placeholder);
+      // `db.f(x)` の db はデータベース名で、表の参照ではない
       const fnName = resolveFunctionName(node.name);
       const args = formatFunctionArgs(extractFunctionArgs(node), fnName);
       // `a > ALL (SELECT …)` や `EXISTS (SELECT …)`。サブクエリの要約は括弧付きなので、関数の括弧を重ねない
-      if (/^(?:ALL|ANY|SOME|EXISTS)$/.test(fnName) && /^\(SELECT .*\)$/.test(args)) return `${fnName} ${args}`;
-      return `${fnName}(${args})${formatOverClause(node.over)}`;
+      if (/^(?:ALL|ANY|SOME|EXISTS)$/.test(fnName) && /^\(SELECT .*\)$/.test(args.text)) return x`${fnName} ${args}`;
+      return x`${fnName}(${args})${formatOverClause(node.over)}`;
     }
     case 'aggr_func': {
       let rawArgs = node.args?.expr ?? node.args?.value ?? node.args;
@@ -412,46 +439,44 @@ function exprToStringCore(node: any): string {
         distinctPrefix = 'DISTINCT ';
         rawArgs = extractFunctionArgs(rawArgs);
       }
-      const args = toArray<any>(rawArgs)
-        .map((a: any) => exprToString(a))
-        .join(', ');
+      const args = joinExpr(toArray<any>(rawArgs).map((a: any) => exprToText(a)), ', ');
       // GROUP_CONCAT の ORDER BY / SEPARATOR は結果の並びと区切りを決める。落とすと別物に見える
       const orderBy = toArray<any>(node.args?.orderby)
-        .map((o: any) => `${exprToString(o?.expr ?? o)}${o?.type ? ` ${o.type}` : ''}`)
-        .filter((text) => text.trim().length > 0);
-      const orderPart = orderBy.length > 0 ? ` ORDER BY ${orderBy.join(', ')}` : '';
+        .map(formatOrderItem)
+        .filter((e) => e.text.trim().length > 0);
+      const orderPart = orderBy.length > 0 ? x` ORDER BY ${joinExpr(orderBy, ', ')}` : EMPTY_EXPR;
       const separator = node.args?.separator
-        ? ` SEPARATOR ${exprToString(node.args.separator.value ?? node.args.separator)}`
-        : '';
-      return `${node.name}(${distinctPrefix}${args}${orderPart}${separator})${formatOverClause(node.over)}`;
+        ? x` SEPARATOR ${exprToText(node.args.separator.value ?? node.args.separator)}`
+        : EMPTY_EXPR;
+      return x`${node.name}(${distinctPrefix}${args}${orderPart}${separator})${formatOverClause(node.over)}`;
     }
     case 'case': {
       // ELSE は args の末尾に type:'else' の要素として入る。条件のフィールド名は cond。
       // 単純 CASE（CASE 式 WHEN 値 …）は対象式が node.expr に来る
-      const operand = node.expr ? ` ${exprToString(node.expr)}` : '';
+      const operand = node.expr ? x` ${exprToText(node.expr)}` : EMPTY_EXPR;
       const branches = toArray<any>(node.args).map((arg: any) => {
-        if (arg?.type === 'else') return `ELSE ${exprToString(arg.result)}`;
-        const cond = exprToString(arg?.cond ?? arg?.condition);
-        return `WHEN ${cond} THEN ${exprToString(arg?.result)}`;
+        if (arg?.type === 'else') return x`ELSE ${exprToText(arg.result)}`;
+        const cond = exprToText(arg?.cond ?? arg?.condition);
+        return x`WHEN ${cond} THEN ${exprToText(arg?.result)}`;
       });
-      return `CASE${operand} ${branches.join(' ')} END`;
+      return x`CASE${operand} ${joinExpr(branches, ' ')} END`;
     }
     case 'cast': {
-      return `CAST(${exprToString(node.expr)} AS ${formatCastTarget(node.target)})`;
+      return x`CAST(${exprToText(node.expr)} AS ${formatCastTarget(node.target)})`;
     }
     case 'datatype':
       // `CONVERT(a, CHAR(3))` の変換先の型。素通しすると AST の JSON が表示に出る
-      return formatCastTarget(node);
+      return plainExpr(formatCastTarget(node));
     case 'assign':
       // `@x := a`。素通しすると AST の JSON が表示に出る
-      return `${exprToString(node.left)} ${node.symbol ?? ':='} ${exprToString(node.right)}`;
+      return x`${exprToText(node.left)} ${node.symbol ?? ':='} ${exprToText(node.right)}`;
     case 'subquery': {
       const inner = node.subquery?.ast ?? node.subquery ?? node.ast;
       if (inner?.type === 'select') {
         noteEmbeddedSubquery(inner);
-        return summarizeSelect(inner);
+        return plainExpr(summarizeSelect(inner));
       }
-      return '(subquery)';
+      return plainExpr('(subquery)');
     }
     default: {
       // `SET col = (SELECT …)` や SELECT 列のスカラーサブクエリは、
@@ -459,11 +484,11 @@ function exprToStringCore(node: any): string {
       const inner = extractSubquerySelectAst(node);
       if (inner) {
         noteEmbeddedSubquery(inner);
-        return summarizeSelect(inner);
+        return plainExpr(summarizeSelect(inner));
       }
-      if (node.value !== undefined) return String(node.value);
-      if (node.raw) return node.raw;
-      return JSON.stringify(node);
+      if (node.value !== undefined) return plainExpr(String(node.value));
+      if (node.raw) return plainExpr(node.raw);
+      return plainExpr(JSON.stringify(node));
     }
   }
 }
@@ -501,10 +526,10 @@ function summarizeSingleSelect(ast: any): string {
   const first = from[0];
   const cols = toArray<any>(ast.columns).length;
   // FROM がサブクエリなら、その別名で書く。別名が無ければ、画面に出す名前（派生テーブル）で書く
-  if (first?.expr?.ast?.type === 'select') return `SELECT ${cols}列 FROM ${first.as ?? '派生テーブル'}`;
+  if (first?.expr?.ast?.type === 'select') return `SELECT ${cols}列 FROM ${first.as ? displayIdentifier(first.as) : '派生テーブル'}`;
   // `EXISTS (SELECT 1)` のように FROM の無いサブクエリ。FROM DUAL も FROM が無いのと同じ
   if (!first || first.type === 'dual') return `SELECT ${cols}列`;
-  return `SELECT ${cols}列 FROM ${first.table ?? '?'}`;
+  return `SELECT ${cols}列 FROM ${first.table ? displayIdentifier(String(first.table)) : '?'}`;
 }
 
 /**
@@ -726,35 +751,56 @@ function applyCtesToQuery(query: ParsedQuery, ctes: CteRef[]): ParsedQuery {
   };
 }
 
+type ConditionDraft = Omit<ConditionNode, 'label' | 'left' | 'right' | 'exprs'> & {
+  label: ExprPiece;
+  left?: ExprPiece;
+  right?: ExprPiece;
+};
+
+/** 条件のノード。label・left・right の文字列と一緒に、表の参照の位置（exprs）を持たせる */
+function conditionNode(draft: ConditionDraft): ConditionNode {
+  const { label, left, right, ...rest } = draft;
+  const labelExpr = concatExpr(label);
+  const leftExpr = left === undefined ? undefined : concatExpr(left);
+  const rightExpr = right === undefined ? undefined : concatExpr(right);
+  return {
+    ...rest,
+    label: labelExpr.text,
+    ...(leftExpr ? { left: leftExpr.text } : {}),
+    ...(rightExpr ? { right: rightExpr.text } : {}),
+    exprs: { label: labelExpr, ...(leftExpr ? { left: leftExpr } : {}), ...(rightExpr ? { right: rightExpr } : {}) },
+  };
+}
+
 function parseComparison(node: any): ConditionNode {
-  const left = exprToString(node.left);
-  const right = exprToString(node.right);
+  const left = exprToText(node.left);
+  const right = exprToText(node.right);
   return withConditionSpan(
-    {
+    conditionNode({
       id: nextId('cond'),
       type: 'comparison',
-      label: `${left} ${node.operator} ${right}${formatEscapeClause(node)}`,
+      label: x`${left} ${node.operator} ${right}${formatEscapeClause(node)}`,
       operator: node.operator,
       left,
       right,
-    },
+    }),
     node,
   );
 }
 
 function parseComparisonWithSubquery(node: any): ConditionNode {
-  const left = exprToString(node.left);
+  const left = exprToText(node.left);
   const subAst = extractSubquerySelectAst(node.right);
   if (subAst) {
     return withConditionSpan(
-      {
+      conditionNode({
         id: nextId('cond'),
         type: 'subquery',
-        label: `${left} ${node.operator} ${summarizeSelect(subAst)}`,
+        label: x`${left} ${node.operator} ${summarizeSelect(subAst)}`,
         operator: node.operator,
         left,
         nestedQuery: buildNestedSelect(subAst),
-      },
+      }),
       node,
     );
   }
@@ -794,80 +840,80 @@ function parseConditionTree(node: any): ConditionNode | undefined {
         if (left) children.push(left);
         if (right) children.push(right);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: op === 'AND' ? 'and' : 'or',
             label: op,
             operator: op,
             children,
-          },
+          }),
           node,
         );
       }
 
       if (op === 'IS') {
-        const left = exprToString(node.left);
-        const right = exprToString(node.right);
+        const left = exprToText(node.left);
+        const right = exprToText(node.right);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'is_null',
-            label: `${left} IS ${right}`,
+            label: x`${left} IS ${right}`,
             left,
             right,
-          },
+          }),
           node,
         );
       }
 
       if (op === 'IN' || op === 'NOT IN') {
-        const left = exprToString(node.left);
+        const left = exprToText(node.left);
         const subAst = extractSubquerySelectAst(node.right);
         if (subAst) {
           return withConditionSpan(
-            {
+            conditionNode({
               id: nextId('cond'),
               type: 'in',
-              label: `${left} ${node.operator} ${summarizeSelect(subAst)}`,
+              label: x`${left} ${node.operator} ${summarizeSelect(subAst)}`,
               operator: node.operator,
               left,
               nestedQuery: buildNestedSelect(subAst),
-            },
+            }),
             node,
           );
         }
         const values =
           node.right?.type === 'expr_list'
-            ? toArray<any>(node.right.value).map((a: any) => exprToString(a)).join(', ')
-            : exprToString(node.right);
+            ? joinExpr(toArray<any>(node.right.value).map((a: any) => exprToText(a)), ', ')
+            : exprToText(node.right);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'in',
-            label: `${left} ${node.operator} (${values})`,
+            label: x`${left} ${node.operator} (${values})`,
             operator: node.operator,
             left,
             right: values,
-          },
+          }),
           node,
         );
       }
 
       if (op === 'BETWEEN' || op === 'NOT BETWEEN') {
-        const left = exprToString(node.left);
+        const left = exprToText(node.left);
         const [low, high] =
           node.right?.type === 'expr_list'
-            ? toArray<any>(node.right.value).map((a: any) => exprToString(a))
-            : [exprToString(node.right), ''];
+            ? toArray<any>(node.right.value).map((a: any) => exprToText(a))
+            : [exprToText(node.right), EMPTY_EXPR];
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'between',
-            label: `${left} ${node.operator} ${low} AND ${high}`,
+            label: x`${left} ${node.operator} ${low} AND ${high}`,
             operator: node.operator,
             left,
-            right: `${low} AND ${high}`,
-          },
+            right: x`${low} AND ${high}`,
+          }),
           node,
         );
       }
@@ -878,12 +924,12 @@ function parseConditionTree(node: any): ConditionNode | undefined {
     case 'subquery': {
       const subAst = extractSubquerySelectAst(node);
       return withConditionSpan(
-        {
+        conditionNode({
           id: nextId('cond'),
           type: 'subquery',
           label: summarizeSelect(subAst ?? node),
           nestedQuery: subAst ? buildNestedSelect(subAst) : undefined,
-        },
+        }),
         node,
       );
     }
@@ -894,12 +940,12 @@ function parseConditionTree(node: any): ConditionNode | undefined {
       if (op === 'NOT EXISTS' || op === 'EXISTS') {
         const subAst = extractSubquerySelectAst(node.expr);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'exists',
             label: subAst ? `${op} ${summarizeSelect(subAst)}` : `${op} (subquery)`,
             nestedQuery: subAst ? buildNestedSelect(subAst) : undefined,
-          },
+          }),
           node.loc ? node : { loc: notExistsLoc(node) },
         );
       }
@@ -907,22 +953,22 @@ function parseConditionTree(node: any): ConditionNode | undefined {
       if (op === 'NOT') {
         const child = parseConditionTree(node.expr);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'not',
             label: 'NOT',
             operator: 'NOT',
             children: child ? [child] : [],
-          },
+          }),
           node,
         );
       }
       return withConditionSpan(
-        {
+        conditionNode({
           id: nextId('cond'),
           type: 'raw',
-          label: exprToString(node),
-        },
+          label: exprToText(node),
+        }),
         node,
       );
     }
@@ -934,28 +980,28 @@ function parseConditionTree(node: any): ConditionNode | undefined {
       if (name === 'NOT') {
         const child = args[0] ? parseConditionTree(args[0]) : undefined;
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'not',
             label: 'NOT',
             operator: 'NOT',
             children: child ? [child] : [],
-          },
+          }),
           node,
         );
       }
 
       if (name === 'IN') {
-        const left = exprToString(args[0]);
-        const values = args.slice(1).map((a: any) => exprToString(a)).join(', ');
+        const left = exprToText(args[0]);
+        const values = joinExpr(args.slice(1).map((a: any) => exprToText(a)), ', ');
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'in',
-            label: `${left} IN (${values})`,
+            label: x`${left} IN (${values})`,
             left,
             right: values,
-          },
+          }),
           node,
         );
       }
@@ -963,49 +1009,49 @@ function parseConditionTree(node: any): ConditionNode | undefined {
       if (name === 'EXISTS') {
         const subAst = extractSubquerySelectAst(args[0]);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'exists',
             label: subAst ? `EXISTS ${summarizeSelect(subAst)}` : 'EXISTS (subquery)',
             nestedQuery: subAst ? buildNestedSelect(subAst) : undefined,
-          },
+          }),
           node,
         );
       }
 
       if (name === 'BETWEEN') {
-        const expr = exprToString(args[0]);
-        const low = exprToString(args[1]);
-        const high = exprToString(args[2]);
+        const expr = exprToText(args[0]);
+        const low = exprToText(args[1]);
+        const high = exprToText(args[2]);
         return withConditionSpan(
-          {
+          conditionNode({
             id: nextId('cond'),
             type: 'between',
-            label: `${expr} BETWEEN ${low} AND ${high}`,
+            label: x`${expr} BETWEEN ${low} AND ${high}`,
             left: expr,
-            right: `${low} AND ${high}`,
-          },
+            right: x`${low} AND ${high}`,
+          }),
           node,
         );
       }
 
       return withConditionSpan(
-        {
+        conditionNode({
           id: nextId('cond'),
           type: 'function',
-          label: exprToString(node),
-        },
+          label: exprToText(node),
+        }),
         node,
       );
     }
 
     default:
       return withConditionSpan(
-        {
+        conditionNode({
           id: nextId('cond'),
           type: 'raw',
-          label: exprToString(node),
-        },
+          label: exprToText(node),
+        }),
         node,
       );
   }
@@ -1028,15 +1074,17 @@ function parseColumns(columns: any[]): SelectColumn[] {
   return columns.map((col) => {
     if (col === '*' || col.expr?.type === 'star') {
       const sourceSpan = toSourceSpan(col.expr?.loc ?? col.loc);
+      const star = col.expr?.table ? x`${refExpr(String(col.expr.table), String(col.expr.table))}.*` : plainExpr('*');
       return {
-        expression: col.expr?.table ? `${col.expr.table}.*` : '*',
+        expression: star.text,
         sourceSpan,
+        exprs: { expression: star },
       };
     }
-    const expr = col.expr ? exprToString(col.expr) : exprToString(col);
+    const expr = col.expr ? exprToText(col.expr) : exprToText(col);
     const alias = col.as ?? col.alias;
     const sourceSpan = columnEntrySourceSpan(col);
-    return { expression: expr, alias: alias || undefined, sourceSpan };
+    return { expression: expr.text, alias: alias || undefined, sourceSpan, exprs: { expression: expr } };
   });
 }
 
@@ -1204,30 +1252,33 @@ function buildTableRef(entry: any, index: number): TableRef {
   };
 }
 
-function parseJoinCondition(on: any): {
+interface ParsedJoinCondition {
   condition: string;
   parts?: { left: string; operator: string; right: string };
   conditionRoot?: ConditionNode;
-} {
+  exprs?: JoinEdgeExprs;
+}
+
+function parseJoinCondition(on: any): ParsedJoinCondition {
   if (!on) return { condition: NO_JOIN_CONDITION };
 
   let conditionRoot = parseConditionTree(on);
   if (conditionRoot) conditionRoot = enrichConditionTree(conditionRoot);
-  const condition = conditionRoot ? formatJoinConditionLabel(conditionRoot) : exprToString(on);
+  const conditionExpr = conditionRoot ? formatJoinConditionExpr(conditionRoot) : exprToText(on);
+  const condition = conditionExpr.text;
 
   if (on.type === 'binary_expr' && on.operator === '=') {
+    const left = exprToText(on.left);
+    const right = exprToText(on.right);
     return {
       condition,
       conditionRoot,
-      parts: {
-        left: exprToString(on.left),
-        operator: '=',
-        right: exprToString(on.right),
-      },
+      parts: { left: left.text, operator: '=', right: right.text },
+      exprs: { condition: conditionExpr, left, right },
     };
   }
 
-  return { condition, conditionRoot };
+  return { condition, conditionRoot, exprs: { condition: conditionExpr } };
 }
 
 function tableJoinQualifier(table: TableRef): string {
@@ -1253,27 +1304,24 @@ function buildUsingComparison(
   source: TableRef,
   target: TableRef,
 ): ConditionNode {
-  const left = `${tableJoinQualifier(source)}.${column}`;
-  const right = `${tableJoinQualifier(target)}.${column}`;
-  return {
+  const qualified = (table: TableRef) => x`${refExpr(tableJoinQualifier(table), tableJoinQualifier(table))}.${column}`;
+  const left = qualified(source);
+  const right = qualified(target);
+  return conditionNode({
     id: nextId('cond'),
     type: 'comparison',
-    label: `${left} = ${right}`,
+    label: x`${left} = ${right}`,
     operator: '=',
     left,
     right,
-  };
+  });
 }
 
 function parseUsingJoinCondition(
   using: unknown[],
   source: TableRef,
   target: TableRef,
-): {
-  condition: string;
-  parts?: { left: string; operator: string; right: string };
-  conditionRoot?: ConditionNode;
-} {
+): ParsedJoinCondition {
   const columns = using.map(parseUsingColumnName).filter(Boolean);
   if (columns.length === 0) return { condition: NO_JOIN_CONDITION };
 
@@ -1300,6 +1348,10 @@ function parseUsingJoinCondition(
     condition: formatUsingClause(columns),
     conditionRoot,
     parts,
+    exprs: {
+      condition: plainExpr(formatUsingClause(columns)),
+      ...(parts ? { left: first.exprs?.left, right: first.exprs?.right } : {}),
+    },
   };
 }
 
@@ -1307,7 +1359,7 @@ function parseJoinConditionFromEntry(
   entry: any,
   source: TableRef,
   target: TableRef,
-): ReturnType<typeof parseJoinCondition> {
+): ParsedJoinCondition {
   const using = toArray(entry?.using);
   if (using.length > 0) {
     return parseUsingJoinCondition(using, source, target);
@@ -1336,7 +1388,7 @@ function parseFromClause(from: any[]): { tables: TableRef[]; joins: JoinEdge[] }
     const prevTable = tables[index - 1]!;
     const prevEntry = from[index - 1];
     const isNatural = isNaturalJoinEntry(entry, tableRef, prevEntry, prevTable);
-    let { condition, parts, conditionRoot } = parseJoinConditionFromEntry(entry, prevTable, tableRef);
+    let { condition, parts, conditionRoot, exprs } = parseJoinConditionFromEntry(entry, prevTable, tableRef);
 
     // NATURAL JOIN は同じ名前の列で結ぶので、ON も USING も書けない（MySQL 8.4 Reference Manual「JOIN Clause」の joined_table）
     if (isNatural && (entry.on || entry.using)) {
@@ -1344,6 +1396,7 @@ function parseFromClause(from: any[]): { tables: TableRef[]; joins: JoinEdge[] }
     }
     if (isNatural && condition === NO_JOIN_CONDITION) {
       condition = 'NATURAL JOIN';
+      exprs = undefined;
     }
 
     // LEFT JOIN と RIGHT JOIN には ON か USING が要る（MySQL 8.4 Reference Manual「JOIN Clause」の joined_table の構文）。
@@ -1371,6 +1424,7 @@ function parseFromClause(from: any[]): { tables: TableRef[]; joins: JoinEdge[] }
       conditionRoot,
       isNatural: isNatural || undefined,
       sourceSpan: toSourceSpan(entry.on?.loc ?? entry.loc),
+      ...(exprs ? { exprs } : {}),
     });
   });
 
@@ -1400,17 +1454,16 @@ function buildSelectParsedCore(ast: any): ParsedQuery {
 
   const groupEntries = toArray<any>(ast.groupby?.columns ?? ast.groupby);
   const groupSpans = groupEntries.some((g: any) => !g?.loc) ? clauseItemSpans(ast, 'GROUP', groupEntries.length) : [];
-  const groupBy: SqlFragment[] = groupEntries.map((g: any, index: number) => ({
-    text: exprToString(g),
-    sourceSpan: toSourceSpan(g.loc) ?? groupSpans[index],
-  }));
+  const groupBy: SqlFragment[] = groupEntries.map((g: any, index: number) => {
+    const expr = exprToText(g);
+    return { text: expr.text, sourceSpan: toSourceSpan(g.loc) ?? groupSpans[index], exprs: { text: expr } };
+  });
 
   const orderEntries = toArray<any>(ast.orderby);
   const orderSpans = orderEntries.some((o: any) => !o?.expr?.loc) ? clauseItemSpans(ast, 'ORDER', orderEntries.length) : [];
-  const orderBy: SqlFragment[] = orderEntries.map((o: any, index: number) => ({
-    text: `${exprToString(o.expr)}${o.type ? ` ${o.type}` : ''}`,
-    sourceSpan: orderByEntrySourceSpan(o, processedSqlForNatural) ?? orderSpans[index],
-  }));
+  const orderBy: SqlFragment[] = orderEntries.map((o: any, index: number) =>
+    orderFragment(o, orderByEntrySourceSpan(o, processedSqlForNatural) ?? orderSpans[index]),
+  );
 
   const { limit, offset, limitSpan, offsetSpan, limitCommaOffset } = parseLimitOffset(ast);
   const straightJoinHintSpan = straightJoinHintSpanForAst(ast);
@@ -1523,19 +1576,30 @@ function countSetOperatorsInAst(node: any, seen: Set<unknown> = new Set()): numb
   return count;
 }
 
+/** ORDER BY の 1 項目の断片（式と ASC / DESC） */
+function orderFragment(o: any, sourceSpan: SourceSpan | undefined): SqlFragment {
+  const expr = formatOrderItem(o);
+  return { text: expr.text, sourceSpan, exprs: { text: expr } };
+}
+
 function parseSetClauses(set: any[]): SetClause[] {
   if (!set || set.length === 0) return [];
 
   return set.map((entry) => {
     const column = entry.column ?? '';
     const table = entry.table || undefined;
-    const value = exprToString(entry.value);
-    const qualified = table ? `${table}.${column}` : column;
+    const value = exprToText(entry.value);
+    // 表と列の名前は、式の表示と同じく、引用符の要る名前を引用符で囲む
+    const qualified = table
+      ? x`${refExpr(displayIdentifier(table), table)}.${displayIdentifier(column)}`
+      : plainExpr(displayIdentifier(column));
+    const label = x`${qualified} = ${value}`;
     return {
       column,
       table,
-      value,
-      label: `${qualified} = ${value}`,
+      value: value.text,
+      label: label.text,
+      exprs: { label, value },
     };
   });
 }
@@ -1551,7 +1615,20 @@ function attachSetColumnSchemas(query: ParsedQuery, schemas: readonly SetColumnS
     setClauses: query.setClauses.map((set, index) => {
       const schema = schemas.find((entry) => entry.index === index)?.schema;
       if (!schema || !set.table) return set;
-      return { ...set, schema, label: `${displayIdentifier(schema)}.${set.label}` };
+      const label = set.exprs?.label?.text === set.label ? set.exprs.label : undefined;
+      // 左辺の表の参照（label の先頭）に、データベース名を持たせる
+      const withSchema = label
+        ? concatExpr(`${displayIdentifier(schema)}.`, {
+            ...label,
+            refs: label.refs.map((ref) => (ref.start === 0 ? { ...ref, schema } : ref)),
+          })
+        : undefined;
+      return {
+        ...set,
+        schema,
+        label: `${displayIdentifier(schema)}.${set.label}`,
+        exprs: { ...set.exprs, label: withSchema },
+      };
     }),
   };
 }
@@ -1566,10 +1643,9 @@ function parseUpdateAstCore(ast: any, rawSql: string): ParsedQuery {
   let where = parseConditionTree(ast.where);
   if (where) where = enrichConditionTree(where);
 
-  const orderBy: SqlFragment[] = toArray<any>(ast.orderby).map((o: any) => ({
-    text: `${exprToString(o.expr)}${o.type ? ` ${o.type}` : ''}`,
-    sourceSpan: orderByEntrySourceSpan(o, processedSqlForNatural),
-  }));
+  const orderBy: SqlFragment[] = toArray<any>(ast.orderby).map((o: any) =>
+    orderFragment(o, orderByEntrySourceSpan(o, processedSqlForNatural)),
+  );
 
   const { limit, offset, limitSpan, offsetSpan, limitCommaOffset } = parseLimitOffset(ast);
 
@@ -1730,10 +1806,9 @@ function parseLimitAndOrder(ast: any): {
   offsetSpan?: SourceSpan;
   limitCommaOffset?: boolean;
 } {
-  const orderBy: SqlFragment[] = toArray<any>(ast.orderby).map((o: any) => ({
-    text: `${exprToString(o.expr)}${o.type ? ` ${o.type}` : ''}`,
-    sourceSpan: orderByEntrySourceSpan(o, processedSqlForNatural),
-  }));
+  const orderBy: SqlFragment[] = toArray<any>(ast.orderby).map((o: any) =>
+    orderFragment(o, orderByEntrySourceSpan(o, processedSqlForNatural)),
+  );
 
   return { orderBy, ...parseLimitOffset(ast) };
 }

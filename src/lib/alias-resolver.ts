@@ -1,5 +1,6 @@
+import { exprForText, replaceRefs, type ExprText } from './expr-text';
 import { displayIdentifier, findQualifierReferences } from './sql-lex';
-import type { ConditionNode, JoinEdge, ParsedQuery, SetClause, DeleteTarget, TableRef } from './types';
+import type { ConditionNode, JoinEdge, JoinEdgeExprs, ParsedQuery, SetClause, DeleteTarget, SqlFragment, TableRef } from './types';
 
 export interface AliasResolutionOptions {
   /**
@@ -56,42 +57,49 @@ export function buildAliasMap(
 }
 
 /**
- * `alias.` を実テーブル名へ置換する。
- * 文字列リテラル・コメント内（例: `note = 'u.name'`）は置換しない。
+ * 式の中の別名の参照（`u.id` の u）を実テーブル名へ置き換える。置き換えた式も、表の参照の位置を持つ。
+ * 参照は、解析のときに記録した位置（expr が text と同じ文字列のとき）を使い、記録が無ければ text を読み直して探す。
+ * 記録した位置を使えば、MySQL のシステム変数（`@@session.sql_mode` の session）や、データベース名・パッケージ名付きの
+ * 関数（`s.f(1)` の s）を、別名と同じ名前でも置き換えない。文字列・コメントの中（`note = 'u.name'`）と、引用符で囲んだ名前の中も置き換えない
  */
-export function resolveAliasesInText(text: string, aliasMap: Map<string, string>): string {
-  if (!text || aliasMap.size === 0) return text;
-
-  // 式の表示は、引用符の要る別名を引用符で囲む（``E E`.id`）。その形も、別名の参照として置き換える。
-  // 文字列・コメントの中と、引用符で囲んだ名前の中（`` `x u.y` `` の `u.`）は置き換えない
-  // MySQL の別名参照は大文字小文字を区別しない（`u` と `U` は同じ別名）
+export function resolveAliasesInExpr(text: string, expr: ExprText | undefined, aliasMap: Map<string, string>): ExprText {
+  const source = exprForText(text, expr, findQualifierReferences);
+  if (!text || aliasMap.size === 0) return source;
+  // 別名の参照は大文字小文字を区別しない（`u` と `U` は同じ別名）。MySQL の別名と、Oracle の引用符で囲まない名前がそうなる
   const tableByAlias = new Map([...aliasMap].map(([alias, table]) => [alias.toLowerCase(), table]));
-  const hits: Array<{ start: number; end: number; replacement: string }> = [];
-  const references = findQualifierReferences(text);
-  for (const [index, reference] of references.entries()) {
-    const tableName = tableByAlias.get(reference.name.toLowerCase());
-    if (tableName === undefined) continue;
-    // データベース名付きの参照（`db.u.x`）の u は、別名ではなく表の名前なので置き換えない
-    const previous = references[index - 1];
-    if (previous && /^\s*\.\s*$/.test(text.slice(previous.end, reference.start))) continue;
-    hits.push({ start: reference.start, end: reference.end, replacement: tableName });
-  }
+  return replaceRefs(source, (ref) => {
+    // データベース名（Oracle ではスキーマ名）付きの参照（`db.u.x`）の u は、別名ではなく表の名前なので置き換えない
+    if (ref.schema !== undefined) return undefined;
+    const tableName = tableByAlias.get(ref.name.toLowerCase());
+    return tableName === undefined ? undefined : physicalNameExpr(tableName);
+  });
+}
 
-  if (hits.length === 0) return text;
+/**
+ * 置き換えに書く実テーブル名（buildAliasMap の値。`mydb.users` や、引用符で囲んだ名前）を、表の参照の式にする。
+ * データベース名（Oracle ではスキーマ名）付きなら、表の名前の部分を、データベース名を持つ参照にする
+ */
+function physicalNameExpr(tableName: string): ExprText {
+  // 名前は displayedPhysicalName が組み立てたもの。「名前.」の形にして読めば、データベース名と表の名前に分かれる
+  const parts = findQualifierReferences(`${tableName}.x`);
+  const table = parts[parts.length - 1];
+  if (!table) return { text: tableName, refs: [] };
+  const schema = parts.length > 1 ? parts[parts.length - 2]!.name : undefined;
+  return {
+    text: tableName,
+    refs: [{ name: table.name, start: table.start, end: table.end, ...(schema !== undefined ? { schema } : {}) }],
+  };
+}
 
-  // 置換で長さが変わるため後ろから適用する
-  hits.sort((a, b) => b.start - a.start);
-  let result = text;
-  for (const hit of hits) {
-    result = result.slice(0, hit.start) + hit.replacement + result.slice(hit.end);
-  }
-  return result;
+/** 文字列だけを置き換える（表の参照の位置を持たない値に使う） */
+export function resolveAliasesInText(text: string, aliasMap: Map<string, string>): string {
+  return resolveAliasesInExpr(text, undefined, aliasMap).text;
 }
 
 function resolveStandaloneAlias(name: string, aliasMap: Map<string, string>): string {
   const direct = aliasMap.get(name);
   if (direct) return direct;
-  // MySQL の別名参照は大文字小文字を区別しない（SET / DELETE 対象の `U` と `u` は同じ）
+  // 別名の参照は大文字小文字を区別しない（SET / DELETE 対象の `U` と `u` は同じ）
   const lowered = name.toLowerCase();
   for (const [alias, physical] of aliasMap) {
     if (alias.toLowerCase() === lowered) return physical;
@@ -104,11 +112,15 @@ function resolveConditionNode(
   aliasMap: Map<string, string>,
   options: AliasResolutionOptions,
 ): ConditionNode {
+  const label = resolveAliasesInExpr(node.label, node.exprs?.label, aliasMap);
+  const left = node.left ? resolveAliasesInExpr(node.left, node.exprs?.left, aliasMap) : undefined;
+  const right = node.right ? resolveAliasesInExpr(node.right, node.exprs?.right, aliasMap) : undefined;
   return {
     ...node,
-    label: resolveAliasesInText(node.label, aliasMap),
-    left: node.left ? resolveAliasesInText(node.left, aliasMap) : undefined,
-    right: node.right ? resolveAliasesInText(node.right, aliasMap) : undefined,
+    label: label.text,
+    left: left?.text,
+    right: right?.text,
+    exprs: { label, ...(left ? { left } : {}), ...(right ? { right } : {}) },
     children: node.children?.map((child) => resolveConditionNode(child, aliasMap, options)),
     nestedQuery: node.nestedQuery
       ? applyAliasResolution(node.nestedQuery, true, options)
@@ -145,17 +157,23 @@ function resolveJoin(
   aliasMap: Map<string, string>,
   options: AliasResolutionOptions,
 ): JoinEdge {
+  const condition = resolveAliasesInExpr(join.condition, join.exprs?.condition, aliasMap);
+  const left = join.conditionParts ? resolveAliasesInExpr(join.conditionParts.left, join.exprs?.left, aliasMap) : undefined;
+  const right = join.conditionParts ? resolveAliasesInExpr(join.conditionParts.right, join.exprs?.right, aliasMap) : undefined;
+  const exprs: JoinEdgeExprs = { condition, ...(left ? { left } : {}), ...(right ? { right } : {}) };
   return {
     ...join,
     layoutCondition: join.layoutCondition ?? join.condition,
     layoutConditionParts: join.layoutConditionParts ?? join.conditionParts,
     layoutConditionRoot: join.layoutConditionRoot ?? join.conditionRoot,
-    condition: resolveAliasesInText(join.condition, aliasMap),
+    layoutExprs: join.layoutExprs ?? join.exprs,
+    condition: condition.text,
+    exprs,
     conditionParts: join.conditionParts
       ? {
-          left: resolveAliasesInText(join.conditionParts.left, aliasMap),
+          left: left!.text,
           operator: join.conditionParts.operator,
-          right: resolveAliasesInText(join.conditionParts.right, aliasMap),
+          right: right!.text,
         }
       : undefined,
     conditionRoot: join.conditionRoot
@@ -165,11 +183,18 @@ function resolveJoin(
 }
 
 function resolveSetClause(set: SetClause, aliasMap: Map<string, string>): SetClause {
+  const label = resolveAliasesInExpr(set.label, set.exprs?.label, aliasMap);
   return {
     ...set,
-    label: resolveAliasesInText(set.label, aliasMap),
+    label: label.text,
+    exprs: { ...set.exprs, label },
     table: set.table ? resolveStandaloneAlias(set.table, aliasMap) : undefined,
   };
+}
+
+function resolveFragment(fragment: SqlFragment, aliasMap: Map<string, string>): SqlFragment {
+  const text = resolveAliasesInExpr(fragment.text, fragment.exprs?.text, aliasMap);
+  return { ...fragment, text: text.text, exprs: { text } };
 }
 
 function resolveDeleteTarget(target: DeleteTarget, aliasMap: Map<string, string>): DeleteTarget {
@@ -216,27 +241,19 @@ export function applyAliasResolution(
     joins: query.joins.map((j) => resolveJoin(j, aliasMap, options)),
     where: query.where ? resolveConditionNode(query.where, aliasMap, options) : undefined,
     having: query.having ? resolveConditionNode(query.having, aliasMap, options) : undefined,
-    columns: query.columns.map((col) => ({
-      ...col,
-      expression: resolveAliasesInText(col.expression, aliasMap),
-    })),
+    columns: query.columns.map((col) => {
+      const expression = resolveAliasesInExpr(col.expression, col.exprs?.expression, aliasMap);
+      return { ...col, expression: expression.text, exprs: { expression } };
+    }),
     setClauses: query.setClauses?.map((s) => resolveSetClause(s, aliasMap)),
     deleteTargets: query.deleteTargets?.map((d) => resolveDeleteTarget(d, aliasMap)),
-    groupBy: query.groupBy.map((g) => ({
-      ...g,
-      text: resolveAliasesInText(g.text, aliasMap),
-    })),
-    orderBy: query.orderBy.map((o) => ({
-      ...o,
-      text: resolveAliasesInText(o.text, aliasMap),
-    })),
+    groupBy: query.groupBy.map((g) => resolveFragment(g, aliasMap)),
+    orderBy: query.orderBy.map((o) => resolveFragment(o, aliasMap)),
     unionBranches: query.unionBranches?.map((branch) => ({
       ...branch,
       query: applyAliasResolution(branch.query, true, options),
     })),
-    embeddedSubqueries: query.embeddedSubqueries?.map((sub) =>
-      applyAliasResolution(sub, true, options),
-    ),
+    embeddedSubqueries: query.embeddedSubqueries?.map((sub) => applyAliasResolution(sub, true, options)),
   };
 }
 

@@ -233,6 +233,19 @@ describe('引用符の要る名前と日本語の別名の置き換え', () => {
   it('名前の途中の別名（売上b. の b）は置き換えない', () => {
     expect(resolveAliasesInText('売上b.x = b.y', new Map([['b', 'orders']]))).toBe('売上b.x = orders.y');
   });
+
+  it('システム変数（@@session.x）と、データベース名付きの関数（s.f(1)）の名前は、別名と同じでも置き換えない', () => {
+    expect(resolvedColumns('SELECT @@session.sql_mode, session.id FROM users session')).toEqual(['@@session.sql_mode', 'users.id']);
+    expect(resolvedColumns('SELECT s.f(s.id) FROM users s')).toEqual(['s.F(users.id)']);
+  });
+
+  it('置き換えたあとの式も表の参照の位置を持ち、データベース名付きの表は表の名前の部分を参照にする', () => {
+    const result = parseMySqlQuery('SELECT m.id FROM mydb.users m');
+    if (!result.success) throw new Error(result.error.message);
+    const column = applyAliasResolution(result.query, true).columns[0]!;
+    expect(column.expression).toBe('mydb.users.id');
+    expect(column.exprs?.expression?.refs).toEqual([{ name: 'users', start: 5, end: 10, schema: 'mydb' }]);
+  });
 });
 
 describe('applyAliasResolution — 外側の問い合わせの別名', () => {

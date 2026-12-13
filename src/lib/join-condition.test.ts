@@ -127,6 +127,18 @@ describe('結合条件が参照する表（引用符の要る別名・日本語�
     ).toEqual(['売上', 'E E', 'c']);
   });
 
+  it('データベース名付きの関数（x.f(1)）の名前は、同じ名前の別名の表の参照として数えない', () => {
+    expect(referencedTables('SELECT 1 FROM a JOIN x ON x.k = a.k JOIN c ON c.a = x.f(1)')).toEqual(['c']);
+  });
+
+  it('ON の中のサブクエリの表の名前は、引用符の要るものを引用符で囲み、名前の中の「別名.」を参照と読まない', () => {
+    const sql = 'SELECT 1 FROM a JOIN c ON c.k = a.k JOIN b ON b.id = a.id AND b.k IN (SELECT 1 FROM `x c.y`)';
+    expect(referencedTables(sql)).toEqual(['a', 'b']);
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.joins[1]!.condition).toBe('b.id = a.id AND b.k IN (SELECT 1 FROM `x c.y`)');
+  });
+
   it('文字列の中の名前（x.id）は参照として数えない', () => {
     expect(referencedTables("SELECT 1 FROM a JOIN x ON x.k = a.k JOIN c ON c.a = a.id AND c.note = 'x.id'")).toEqual(['a', 'c']);
   });

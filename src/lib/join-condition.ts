@@ -1,4 +1,5 @@
-import { findQualifierReferences } from './sql-lex';
+import { exprForText, joinExpr, plainExpr, x, type ExprText } from './expr-text';
+import { displayIdentifier, findQualifierReferences } from './sql-lex';
 import type { ConditionNode, JoinEdge, ParsedQuery, TableRef } from './types';
 
 /**
@@ -16,39 +17,54 @@ export function joinConditionDisplayText(condition: string): string {
   return trimmed === '' || trimmed === NO_JOIN_CONDITION ? NO_JOIN_CONDITION_LABEL : condition;
 }
 
-function formatSubqueryInJoinLabel(query: ParsedQuery): string {
-  const from = query.tables.map((t) => t.alias ?? t.table).join(', ');
+/** 条件の文字列の式。記録した式が無いとき（文字列だけを書き換えた条件など）は、文字列を読み直して参照を探す */
+function conditionTextExpr(text: string, expr: ExprText | undefined): ExprText {
+  return exprForText(text, expr, findQualifierReferences);
+}
+
+function formatSubqueryInJoinExpr(query: ParsedQuery): ExprText {
+  // 表の名前は、式の表示と同じく、引用符の要る名前を引用符で囲む。囲まないと、名前の中の「o.」を表の参照と読む
+  const from = query.tables.map((t) => displayIdentifier(t.alias ?? t.table)).join(', ');
   const firstCol = query.columns[0]?.expression;
   const cols =
     query.columns.length === 1 && (firstCol === '1' || firstCol === '*') ? firstCol! : `${query.columns.length}列`;
-  const where = query.where ? ` WHERE ${formatJoinConditionLabel(query.where)}` : '';
-  return `SELECT ${cols} FROM ${from}${where}`;
+  const where = query.where ? x` WHERE ${formatJoinConditionExpr(query.where)}` : '';
+  return x`SELECT ${cols} FROM ${from}${where}`;
 }
 
-/** JOIN ON 条件の表示用文字列（サブクエリ内の相関参照を含む） */
-export function formatJoinConditionLabel(node: ConditionNode): string {
+/**
+ * JOIN ON 条件の表示用の式（サブクエリ内の相関参照を含む）。表の参照の位置も持つので、
+ * 参照を探す処理は文字列を読み直さずに済む
+ */
+export function formatJoinConditionExpr(node: ConditionNode): ExprText {
   if (node.type === 'and' || node.type === 'or') {
-    const parts = node.children?.map(formatJoinConditionLabel) ?? [];
-    if (parts.length <= 1) return parts[0] ?? node.label;
-    return parts.join(` ${node.operator} `);
+    const parts = node.children?.map(formatJoinConditionExpr) ?? [];
+    if (parts.length <= 1) return parts[0] ?? plainExpr(node.label);
+    return joinExpr(parts, ` ${node.operator} `);
   }
 
   if (node.type === 'not') {
     const inner = node.children?.[0];
-    return inner ? `NOT (${formatJoinConditionLabel(inner)})` : 'NOT';
+    return inner ? x`NOT (${formatJoinConditionExpr(inner)})` : plainExpr('NOT');
   }
 
   if (node.type === 'exists' && node.nestedQuery) {
     const op = /\bNOT\s+EXISTS\b/i.test(node.label) ? 'NOT EXISTS' : 'EXISTS';
-    return `${op} (${formatSubqueryInJoinLabel(node.nestedQuery)})`;
+    return x`${op} (${formatSubqueryInJoinExpr(node.nestedQuery)})`;
   }
 
   if ((node.type === 'in' || node.type === 'subquery') && node.nestedQuery) {
     const op = node.operator ?? (node.type === 'in' ? 'IN' : '=');
-    return `${node.left ?? ''} ${op} (${formatSubqueryInJoinLabel(node.nestedQuery)})`.trim();
+    const subquery = formatSubqueryInJoinExpr(node.nestedQuery);
+    return node.left ? x`${conditionTextExpr(node.left, node.exprs?.left)} ${op} (${subquery})` : x`${op} (${subquery})`;
   }
 
-  return node.label;
+  return conditionTextExpr(node.label, node.exprs?.label);
+}
+
+/** JOIN ON 条件の表示用文字列（サブクエリ内の相関参照を含む） */
+export function formatJoinConditionLabel(node: ConditionNode): string {
+  return formatJoinConditionExpr(node).text;
 }
 
 /** JOIN 条件の意味解析用テキスト（USING は conditionRoot の等価条件に展開） */
@@ -58,30 +74,19 @@ export function resolveJoinConditionExpression(join: JoinEdge): string {
   return join.layoutCondition ?? join.condition;
 }
 
-function addTableIdFromLeadingQualifier(expr: string, tables: TableRef[], ids: Set<string>): void {
-  const match = expr.trim().match(/^(`?)([a-zA-Z_][\w$]*)\1\.(?:`?)([a-zA-Z_*][\w$]*)(?:`?)/);
-  if (!match) return;
-  const id = resolveNameToTableId(match[2]!, tables);
-  if (id) ids.add(id);
-}
-
-function resolveNameToTableId(name: string, tables: TableRef[]): string | undefined {
-  const normalized = name.trim();
-  const byAlias = tables.find((t) => t.alias === normalized);
-  if (byAlias) return byAlias.id;
-  if (tables.some((t) => t.id === normalized)) return normalized;
-  const byTable = tables.filter((t) => t.table === normalized || t.displayName === normalized);
-  if (byTable.length === 1) return byTable[0]!.id;
-  return undefined;
-}
-
-function collectTableIdsFromExpression(expr: string | undefined, tables: TableRef[], ids: Set<string>): void {
-  if (!expr) return;
-
-  addTableIdFromLeadingQualifier(expr, tables, ids);
-
-  // 文字列・コメントの中（`note = 'u.x'`）と、引用符で囲んだ名前の中（`` `x u.y` ``）は参照ではない
-  const qualifiers = new Set(findQualifierReferences(expr).map((reference) => reference.name.toLowerCase()));
+/**
+ * 式の中の表の参照を、表の id にして ids に足す。参照は、解析のときに記録した位置（expr が text と同じ文字列のとき）を使い、
+ * 記録が無ければ text を読み直して探す。記録した位置なら、`@@session.x` の session やデータベース名付きの関数
+ * `s.f(1)` の s を表の参照と読まない。文字列・コメントの中（`note = 'u.x'`）と、引用符で囲んだ名前の中も参照ではない
+ */
+function collectTableIdsFromExpression(
+  text: string | undefined,
+  expr: ExprText | undefined,
+  tables: TableRef[],
+  ids: Set<string>,
+): void {
+  if (!text) return;
+  const qualifiers = new Set(exprForText(text, expr, findQualifierReferences).refs.map((ref) => ref.name.toLowerCase()));
   const referenced = (name: string) => qualifiers.has(name.toLowerCase());
   for (const table of tables) {
     if (!table.alias) continue;
@@ -100,9 +105,9 @@ function collectTableIdsFromConditionNode(
   tables: TableRef[],
   ids: Set<string>,
 ): void {
-  collectTableIdsFromExpression(node.left, tables, ids);
-  collectTableIdsFromExpression(node.right, tables, ids);
-  collectTableIdsFromExpression(node.label, tables, ids);
+  collectTableIdsFromExpression(node.left, node.exprs?.left, tables, ids);
+  collectTableIdsFromExpression(node.right, node.exprs?.right, tables, ids);
+  collectTableIdsFromExpression(node.label, node.exprs?.label, tables, ids);
 
   if (node.nestedQuery) {
     collectTableIdsFromParsedQuery(node.nestedQuery, tables, ids);
@@ -134,11 +139,12 @@ export function collectTableIdsFromJoinCondition(
   }
 
   const condition = join.layoutCondition ?? join.condition;
-  collectTableIdsFromExpression(condition, tables, ids);
+  const exprs = join.layoutExprs ?? join.exprs;
+  collectTableIdsFromExpression(condition, exprs?.condition, tables, ids);
 
   if (join.layoutConditionParts ?? join.conditionParts) {
     const parts = join.layoutConditionParts ?? join.conditionParts!;
-    collectTableIdsFromExpression(parts.left, tables, ids);
-    collectTableIdsFromExpression(parts.right, tables, ids);
+    collectTableIdsFromExpression(parts.left, exprs?.left, tables, ids);
+    collectTableIdsFromExpression(parts.right, exprs?.right, tables, ids);
   }
 }

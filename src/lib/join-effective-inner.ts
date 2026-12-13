@@ -1,6 +1,7 @@
 import type { ConditionNode, JoinEdge, JoinType, ParsedQuery, TableRef } from './types';
 import { NO_JOIN_CONDITION, joinConditionDisplayText } from './join-condition';
-import { findQualifierReferences, maskLiteralsAndComments, readBalancedParenEnd, referencesQualifier } from './sql-lex';
+import { exprForText, type ExprText } from './expr-text';
+import { findQualifierReferences, maskLiteralsAndComments, readBalancedParenEnd } from './sql-lex';
 
 export interface EffectiveInnerReason {
   kind: 'inner_join' | 'where' | 'having';
@@ -91,15 +92,30 @@ function tableReferenceIdentifiers(table: TableRef, allTables: TableRef[]): stri
  * 関数の呼び出しや語を正規表現で探す前に、文字列リテラル・コメントと、バッククォートで囲んだ名前の中身を空白へ潰す。
  * `WHERE u.note = 'o.id'` の `'o.id'` や、名前 `` `x or y` `` の中の語を SQL の一部と読むと、判定を誤る。
  * 名前を囲むバッククォートは残す（`` `my func`(…) `` を関数の呼び出しと分かるようにする）。
- * 長さを保つので、マスク後の位置は元の式の位置と一致する。表の参照は findQualifierReferences で探す
+ * 長さを保つので、マスク後の位置は元の式の位置と一致する。表の参照は、式が持つ参照の位置（ExprText）で探す
  */
 function maskExprLiterals(expr: string): string {
   return maskLiteralsAndComments(expr).replace(/`(?:[^`]|``)*`/g, (name) => `\`${' '.repeat(name.length - 2)}\``);
 }
 
-function expressionReferencesTable(expr: string, identifiers: string[]): boolean {
-  if (!expr) return false;
-  return identifiers.some((id) => referencesQualifier(expr, id));
+/**
+ * 条件の label・left・right の式。解析のときに記録した表の参照の位置を使う。記録が無いとき（文字列だけを
+ * 書き換えた条件など）は、文字列を読み直して参照を探す
+ */
+function nodeExpr(node: ConditionNode, field: 'label' | 'left' | 'right'): ExprText | undefined {
+  const text = node[field];
+  if (text === undefined) return undefined;
+  return exprForText(text, node.exprs?.[field], findQualifierReferences);
+}
+
+/** 式の中の、このテーブルを指す参照の位置 */
+function tableRefStartPositions(expr: ExprText, identifiers: string[]): number[] {
+  const names = new Set(identifiers.map((id) => id.toLowerCase()));
+  return expr.refs.filter((ref) => names.has(ref.name.toLowerCase())).map((ref) => ref.start);
+}
+
+function expressionReferencesTable(expr: ExprText, identifiers: string[]): boolean {
+  return tableRefStartPositions(expr, identifiers).length > 0;
 }
 
 export function isInnerJoinType(type: JoinType): boolean {
@@ -213,12 +229,6 @@ function findNonPropagatingCallArgSpans(rawExpr: string): Array<{ start: number;
   }
   return spans;
 }
-function tableRefStartPositions(rawExpr: string, identifiers: string[]): number[] {
-  const names = new Set(identifiers.map((id) => id.toLowerCase()));
-  return findQualifierReferences(rawExpr)
-    .filter((reference) => names.has(reference.name.toLowerCase()))
-    .map((reference) => reference.start);
-}
 
 /**
  * nullable 側への参照がすべて、NULL を伝えると確かめていない関数の引数の中にあるか。
@@ -226,11 +236,11 @@ function tableRefStartPositions(rawExpr: string, identifiers: string[]): number[
  * 引数の外に参照が 1 つでもあれば（`f(a.x) = o.y`）、その列が NULL の行では式全体も NULL になる
  */
 function referencesTableOnlyInsideNonPropagatingCalls(
-  expr: string,
+  expr: ExprText,
   identifiers: string[],
 ): boolean {
   if (!expressionReferencesTable(expr, identifiers)) return false;
-  const spans = findNonPropagatingCallArgSpans(expr);
+  const spans = findNonPropagatingCallArgSpans(expr.text);
   if (spans.length === 0) return false;
   const refs = tableRefStartPositions(expr, identifiers);
   if (refs.length === 0) return false;
@@ -240,9 +250,9 @@ function referencesTableOnlyInsideNonPropagatingCalls(
  * 式がこのテーブルの列を読み、その列が NULL なら式全体も NULL になるか。
  * 式の中身までは解析せず、NULL を別の値に変えうる構文が 1 つでもあれば false にする。
  */
-function expressionPropagatesNull(expr: string | undefined, identifiers: string[]): boolean {
+function expressionPropagatesNull(expr: ExprText | undefined, identifiers: string[]): boolean {
   if (!expr || !expressionReferencesTable(expr, identifiers)) return false;
-  if (NULL_SWALLOWING_RE.test(maskExprLiterals(expr))) return false;
+  if (NULL_SWALLOWING_RE.test(maskExprLiterals(expr.text))) return false;
   // 参照が、NULL を伝えると確かめていない関数の引数の中にしか無いときは、未結合行を残しうる
   if (referencesTableOnlyInsideNonPropagatingCalls(expr, identifiers)) return false;
   return true;
@@ -273,27 +283,27 @@ function isNullRejectingLeaf(
         // （MySQL 8.4 リファレンス 15.2.15.3、15.2.15.4）。1 行以上なら x が NULL のときはどちらも NULL。
         // 真にならないのは ALL を否定したときと、ANY を否定しないとき
         if ((quantifier === 'ALL') !== negated) return false;
-        return expressionPropagatesNull(node.left, identifiers);
+        return expressionPropagatesNull(nodeExpr(node, 'left'), identifiers);
       }
       return (
-        expressionPropagatesNull(node.left, identifiers) ||
-        expressionPropagatesNull(node.right, identifiers)
+        expressionPropagatesNull(nodeExpr(node, 'left'), identifiers) ||
+        expressionPropagatesNull(nodeExpr(node, 'right'), identifiers)
       );
     }
     case 'between':
       // 境界側だけが NULL のとき、NOT BETWEEN は真になりうる（`5 NOT BETWEEN NULL AND 1`）。左辺だけを見る
-      return expressionPropagatesNull(node.left, identifiers);
+      return expressionPropagatesNull(nodeExpr(node, 'left'), identifiers);
     case 'in':
       // `NULL NOT IN (空のサブクエリ)` は真。サブクエリ相手は否定の無い IN だけを根拠にする
       if (node.nestedQuery && (negated || operator !== 'IN')) return false;
       // リスト側にだけ参照があるとき（`a.x IN (o.y, 1)`）は未結合行でも真になりうる。左辺だけを見る
-      return expressionPropagatesNull(node.left, identifiers);
+      return expressionPropagatesNull(nodeExpr(node, 'left'), identifiers);
     case 'subquery':
       if (NON_NULL_PROPAGATING_OPERATORS.has(operator)) return false;
-      return expressionPropagatesNull(node.left, identifiers);
+      return expressionPropagatesNull(nodeExpr(node, 'left'), identifiers);
     case 'function':
     case 'raw':
-      return expressionPropagatesNull(node.label, identifiers);
+      return expressionPropagatesNull(nodeExpr(node, 'label'), identifiers);
     case 'is_null':
       return isTestRejectsNull(node, identifiers, negated);
     default:
@@ -313,7 +323,7 @@ function isTestRejectsNull(node: ConditionNode, identifiers: string[], inverted:
   if (target === 'NULL' || target === 'UNKNOWN') rejects = inverted;
   else if (target === 'TRUE' || target === 'FALSE') rejects = !inverted;
   else return false;
-  return rejects && expressionPropagatesNull(node.left, identifiers);
+  return rejects && expressionPropagatesNull(nodeExpr(node, 'left'), identifiers);
 }
 
 interface NullRejectingLeaf {

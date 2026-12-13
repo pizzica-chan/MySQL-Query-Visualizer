@@ -1,3 +1,7 @@
+import type { ExprText } from './expr-text';
+
+export type { ExprRef, ExprText } from './expr-text';
+
 export interface SourceSpan {
   start: number;
   end: number;
@@ -6,6 +10,8 @@ export interface SourceSpan {
 export interface SqlFragment {
   text: string;
   sourceSpan?: SourceSpan;
+  /** text の表の参照の位置（expr-text.ts）。text をあとで書き換えたら、合わなくなるので使わない */
+  exprs?: { text?: ExprText };
 }
 
 export type JoinType =
@@ -75,6 +81,16 @@ export interface JoinEdge {
   sourceSpan?: SourceSpan;
   /** NATURAL JOIN（同名前列で結合） */
   isNatural?: boolean;
+  /** condition と conditionParts の表の参照の位置（expr-text.ts） */
+  exprs?: JoinEdgeExprs;
+  /** レイアウト解析用 — エイリアス解決前の exprs */
+  layoutExprs?: JoinEdgeExprs;
+}
+
+export interface JoinEdgeExprs {
+  condition?: ExprText;
+  left?: ExprText;
+  right?: ExprText;
 }
 
 export type ConditionNodeType =
@@ -104,12 +120,16 @@ export interface ConditionNode {
   sourceSpan?: SourceSpan;
   /** IN / EXISTS / 比較式内のサブクエリ */
   nestedQuery?: ParsedQuery;
+  /** label・left・right の表の参照の位置（expr-text.ts） */
+  exprs?: { label?: ExprText; left?: ExprText; right?: ExprText };
 }
 
 export interface SelectColumn {
   expression: string;
   alias?: string;
   sourceSpan?: SourceSpan;
+  /** expression の表の参照の位置（expr-text.ts） */
+  exprs?: { expression?: ExprText };
 }
 
 export interface SetClause {
@@ -119,6 +139,8 @@ export interface SetClause {
   schema?: string;
   value: string;
   label: string;
+  /** label・value の表の参照の位置（expr-text.ts） */
+  exprs?: { label?: ExprText; value?: ExprText };
 }
 
 export interface DeleteTarget {

@@ -21,10 +21,13 @@ src/hooks/useCaretSourceLink.ts
 src/hooks/useJoinFlowState.ts
 src/hooks/useTheme.ts
 src/lib/__snapshots__/condition-tree-normalize.test.ts.snap
+src/lib/alias-resolver.ts
 src/lib/condition-tree-normalize.ts
 src/lib/dist-offline-invariants.verify.test.ts
 src/lib/editor-indent.test.ts
 src/lib/editor-indent.ts
+src/lib/expr-text.test.ts
+src/lib/expr-text.ts
 src/lib/fixtures/offline-audit.ts
 src/lib/fixtures/parse-invariants.ts
 src/lib/join-diagram-fit.test.ts

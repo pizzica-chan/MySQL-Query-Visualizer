@@ -355,3 +355,17 @@ describe('MySQL で書ける構文の見本（fixtures/syntax-samples.ts）', ()
     else assertParseInvariants(result.query, sql);
   });
 });
+
+describe('引用符の要る名前の表示（SET の左辺・式の中のサブクエリ）', () => {
+  it('SET の左辺の列の名前を、引用符で囲んで表示する', () => {
+    const result = parseMySqlQuery('UPDATE emp e SET e.`my v` = 1');
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.setClauses?.[0]?.label).toBe('e.`my v` = 1');
+  });
+
+  it('式の中のサブクエリの要約で、表の名前を引用符で囲んで表示する', () => {
+    const result = parseMySqlQuery('SELECT (SELECT 1 FROM `x c.y`) AS v FROM t');
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.columns[0]?.expression).toBe('(SELECT 1列 FROM `x c.y`)');
+  });
+});
