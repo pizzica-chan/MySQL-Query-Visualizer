@@ -2,6 +2,7 @@ import {
   createTrailingTriviaTrimmer,
   isDashLineCommentStart,
   isWordChar,
+  maskLiteralsAndComments,
   maskNonCode,
   readBacktickIdentifierEnd,
   readBalancedParenEnd,
@@ -22,6 +23,12 @@ export interface LockingClauseInfo {
   sourceSpan: SourceSpan;
 }
 
+/** UPDATE の SET の index 番目（0 から）の項目の左辺に書いたデータベース名（引用符を外したもの） */
+export interface SetColumnSchema {
+  index: number;
+  schema: string;
+}
+
 /** 表の後ろの `PARTITION (p0, p1)`。sourceSpan は前処理に渡した SQL の座標 */
 export interface TableModifierInfo {
   kind: 'partition';
@@ -37,6 +44,8 @@ export interface PreprocessResult {
   tableModifiers: TableModifierInfo[];
   /** 取り除いた UPDATE IGNORE / DELETE IGNORE の IGNORE（前処理に渡した SQL の座標） */
   dmlIgnoreSpan?: SourceSpan;
+  /** 取り除いた、SET の項目の左辺のデータベース名（`SET s.o.v = 1` の s）。parser.ts が SET の項目に戻す */
+  setColumnSchemas: SetColumnSchema[];
   naturalJoinStarts: number[];
   straightJoinHintSelectStarts: number[];
   /** straightJoinHintSelectStarts と同じ順。元 SQL 上の SELECT … STRAIGHT_JOIN 範囲 */
@@ -236,6 +245,7 @@ export const REMOVED_MODIFIER_HANDLING: Record<string, { shown: boolean; reason:
   IGNORE: { shown: true, reason: '位置を記録し、エラーになった行を飛ばすと作用説明に書く' },
   'USE/FORCE/IGNORE INDEX': { shown: false, reason: '行を探すのに使う索引を指定するだけ' },
   PARTITION: { shown: true, reason: '書き方と位置を記録し、指定したパーティションの行だけを読むと作用説明に書く' },
+  'SET の列のデータベース名': { shown: true, reason: '記録し、SET の項目に db.tbl.col と書いたとおりに戻す' },
   '集合演算を重ねて囲む括弧': { shown: false, reason: '((SELECT … UNION SELECT …)) のように集合演算を重ねて囲んだ括弧で、1 組を残して外しても結果の行は変わらない' },
 };
 
@@ -572,7 +582,7 @@ function collectTablePartitions(state: ProcessState): TableModifierInfo[] {
 
 const SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 /** この語の後ろの括弧は、関数の呼び出しの括弧ではない */
-const NON_CALL_WORD_BEFORE_PAREN_RE = /^(?:AS|FROM|JOIN|UNION|INTERSECT|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
+const NON_CALL_WORD_BEFORE_PAREN_RE = /^(?:AS|FROM|JOIN|STRAIGHT_JOIN|LATERAL|UNION|INTERSECT|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
 
 /** 括弧の中身（括弧の中の括弧を空白にしたもの）の最上位に、集合演算の語があるか */
 function hasTopLevelSetOperator(inner: string): boolean {
@@ -652,12 +662,90 @@ function unwrapRedundantSetOperationParens(state: ProcessState): void {
   }
 }
 
+/** 識別子 1 つ（バッククォートで囲んだ名前か、引用符なしの名前） */
+const IDENTIFIER_SOURCE = '(?:`(?:[^`]|``)+`|[\\p{L}\\p{N}_$]+)';
+/** SET の項目の左辺の `db.tbl.col =`。1 つ目の識別子（db）と、その後ろの「.」までを取り出す */
+const SET_SCHEMA_QUALIFIED_COLUMN_RE = new RegExp(
+  String.raw`\s*(${IDENTIFIER_SOURCE})\s*\.\s*(?=${IDENTIFIER_SOURCE}\s*\.\s*${IDENTIFIER_SOURCE}\s*=)`,
+  'uy',
+);
+/** SET の項目の並びを終える、深さ 0 の句の語 */
+const SET_LIST_END_RE = /^(?:WHERE|ORDER\s+BY|LIMIT)\b/i;
+
+function unquoteIdentifier(text: string): string {
+  return text.startsWith('`') ? text.slice(1, -1).replace(/``/g, '`') : text;
+}
+
+/**
+ * UPDATE の SET の項目の左辺に書いたデータベース名（`SET s.o.v = 1` の `s.`）を空白にし、項目の順番とデータベース名を返す。
+ * MySQL では列を db.tbl.col と書ける（MySQL 8.4 リファレンス 11.2.2）が、SQL パーサーは SET の左辺の
+ * db.tbl.col を読めず、構文エラーにする。parser.ts が SET の項目にデータベース名を戻す。
+ * 空白にするだけなので、文字の位置は変わらない
+ */
+function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
+  const masked = maskLiteralsAndComments(state.sql);
+  // UPDATE の前には WITH を書ける（WITH … UPDATE …）。深さ 0 の UPDATE の後ろの、深さ 0 の最初の SET を探す
+  // （SET の右辺のサブクエリの中の語と、引用符で囲んだ名前（`set`）の中の語は数えない）
+  let depth = 0;
+  let seenUpdate = false;
+  let setEnd = -1;
+  for (let i = 0; i < masked.length; i += 1) {
+    const ch = masked[i]!;
+    if (ch === '`') {
+      const close = masked.indexOf('`', i + 1);
+      if (close < 0) break;
+      i = close;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (depth === 0 && !isWordChar(masked[i - 1]) && isWordChar(ch)) {
+      const word = /^[\p{L}\p{N}_$#]+/u.exec(masked.slice(i))?.[0] ?? ch;
+      if (/^UPDATE$/i.test(word)) seenUpdate = true;
+      else if (seenUpdate && /^SET$/i.test(word)) {
+        setEnd = i + 3;
+        break;
+      }
+      i += word.length - 1;
+    }
+  }
+  if (setEnd < 0) return [];
+
+  const schemas: SetColumnSchema[] = [];
+  let pos = setEnd;
+  for (let index = 0; pos < masked.length; index += 1) {
+    SET_SCHEMA_QUALIFIED_COLUMN_RE.lastIndex = pos;
+    const qualified = SET_SCHEMA_QUALIFIED_COLUMN_RE.exec(masked);
+    if (qualified) {
+      const schemaStart = qualified.index + qualified[0].length - qualified[0].trimStart().length;
+      const end = qualified.index + qualified[0].length;
+      schemas.push({ index, schema: unquoteIdentifier(qualified[1]!) });
+      state.sql = state.sql.slice(0, schemaStart) + ' '.repeat(end - schemaStart) + state.sql.slice(end);
+    }
+    // 次の項目へ（深さ 0 のカンマ）。深さ 0 の WHERE・ORDER BY・LIMIT で SET の並びが終わる
+    let next = -1;
+    for (let i = pos, d = 0; i < masked.length; i += 1) {
+      const ch = masked[i]!;
+      if (ch === '(') d += 1;
+      else if (ch === ')') d -= 1;
+      else if (d === 0 && ch === ',') {
+        next = i + 1;
+        break;
+      } else if (d === 0 && !isWordChar(masked[i - 1]) && SET_LIST_END_RE.test(masked.slice(i, i + 30))) break;
+    }
+    if (next < 0) break;
+    pos = next;
+  }
+  return schemas;
+}
+
 export function preprocessSqlForParser(sql: string): PreprocessResult {
   const state = initState(sql);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
   const lockingClause = stripTrailingLockingClause(state);
   const tableModifiers = collectTablePartitions(state);
   unwrapRedundantSetOperationParens(state);
+  const setColumnSchemas = stripSetColumnSchemas(state);
   const naturalJoinStarts: number[] = [];
   const straightJoinHintSelectStarts: number[] = [];
   const straightJoinHintOriginalSpans: SourceSpan[] = [];
@@ -692,6 +780,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     lockingClause,
     tableModifiers,
     dmlIgnoreSpan,
+    setColumnSchemas,
     naturalJoinStarts,
     straightJoinHintSelectStarts,
     straightJoinHintOriginalSpans,

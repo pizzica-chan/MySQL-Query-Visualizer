@@ -15,7 +15,10 @@ export function getUpdateTargetTables(query: ParsedQuery): TableRef[] {
 
   for (const set of setClauses) {
     if (!set.table) continue;
-    const table = query.tables.find((t) => tableRefMatchesName(t, set.table!));
+    // データベース名が付いていれば、同じ名前の別のデータベースの表と取り違えない
+    const table = query.tables.find(
+      (t) => tableRefMatchesName(t, set.table!) && (!set.schema || t.schema?.toLowerCase() === set.schema.toLowerCase()),
+    );
     if (table && !seen.has(table.id)) {
       seen.add(table.id);
       tables.push(table);
@@ -121,6 +124,9 @@ function dedupeSubqueryTitle(title: string, used: Map<string, number>): string {
   return count === 0 ? title : `${title} (${count + 1})`;
 }
 
+/** 式の中のサブクエリの見出し。同じ見出しが続くと dedupeSubqueryTitle が (2) などを付ける */
+const EMBEDDED_SUBQUERY_TITLE = '式の中のサブクエリ';
+
 /** UNION ブランチを除き、表示用タイトル付きでサブクエリを収集 */
 export function collectSubqueryRefsExcludingUnionBranches(root: ParsedQuery): SubqueryRef[] {
   const unionQuerySet = new Set(root.unionBranches?.map((b) => b.query) ?? []);
@@ -150,8 +156,16 @@ export function collectSubqueryRefsExcludingUnionBranches(root: ParsedQuery): Su
         walkQuery(table.derivedQuery);
       }
     }
+    // ON の条件の中のサブクエリ（JOIN p ON p.b IN (SELECT …)）
+    for (const join of query.joins) walkConditions(join.conditionRoot);
     walkConditions(query.where);
     walkConditions(query.having);
+    // 式の中のサブクエリ（SELECT 列・関数の引数・SET の右辺・比較の左辺など）。式の表示は (SELECT 1列 FROM t) と
+    // 要約するので、ここに出さないと、JOIN した表や 2 本目以降のブランチの表が画面のどこにも出ない
+    for (const sub of query.embeddedSubqueries ?? []) {
+      push(sub, EMBEDDED_SUBQUERY_TITLE);
+      walkQuery(sub);
+    }
     for (const branch of query.unionBranches ?? []) {
       walkQuery(branch.query);
     }

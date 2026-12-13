@@ -28,6 +28,7 @@ describe('前処理で取り除く修飾子', () => {
     STRAIGHT_JOIN: { sql: 'SELECT STRAIGHT_JOIN u.id FROM users u JOIN orders o ON o.user_id = u.id', text: 'STRAIGHT_JOIN', spanText: '' },
     IGNORE: { sql: 'UPDATE IGNORE users SET code = 1 WHERE id > 10', text: 'IGNORE — 更新の途中でエラーになっても', spanText: 'IGNORE' },
     PARTITION: { sql: 'SELECT * FROM users PARTITION (p0) u', text: 'PARTITION (p0) — 表のうち', spanText: 'PARTITION (p0)' },
+    'SET の列のデータベース名': { sql: 'UPDATE s.users SET s.users.code = 1', text: 's.users.code = 1', spanText: '' },
   };
 
   it.each(Object.entries(REMOVED_MODIFIER_HANDLING).filter(([, h]) => h.shown).map(([name]) => name))(

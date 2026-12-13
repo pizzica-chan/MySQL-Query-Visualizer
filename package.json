@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:dist": "npm run build && npm run verify-dist-offline && vitest run src/lib/offline.test.ts src/components/JoinDiagram.offline.test.tsx",
     "test:watch": "vitest",
-    "check:browser": "npm run build && node scripts/browser-check/run.mjs"
+    "check:browser": "npm run build && node scripts/browser-check/run.mjs",
+    "check:mysql": "vitest run src/lib/mysql-real.verify.test.ts"
   },
   "dependencies": {
     "@xyflow/react": "^12.6.0",

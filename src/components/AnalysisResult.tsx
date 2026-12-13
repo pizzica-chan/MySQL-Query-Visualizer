@@ -129,7 +129,7 @@ export const AnalysisResult = memo(function AnalysisResult({
           <div className="nested-tab">
             <section className="nested-section">
               <h3>サブクエリ ({subqueries.length})</h3>
-              <p className="nested-section-desc">WHERE / EXISTS / IN / FROM 句内のサブクエリを個別に解析しています</p>
+              <p className="nested-section-desc">FROM 句・条件（WHERE・ON・HAVING）・式（SELECT 列・SET の右辺など）の中のサブクエリを個別に解析しています</p>
               <div className="nested-subquery-list">
                 {subqueries.map(({ query: subquery, title }, index) => (
                   <SubqueryDetail

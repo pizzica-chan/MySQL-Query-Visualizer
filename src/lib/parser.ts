@@ -18,6 +18,7 @@ import {
   preprocessSqlForParser,
   remapParsedQuerySpans,
   trimParsedQuerySpanEnds,
+  type SetColumnSchema,
 } from './sql-preprocess';
 import {
   columnEntrySourceSpan,
@@ -639,22 +640,26 @@ export function formatJoinDisplayType(join: Pick<JoinEdge, 'type' | 'isNatural'>
   return `NATURAL ${base}`;
 }
 
-function fromEntryRegionEnd(entry: any): number {
-  return entry?.on?.loc?.end?.offset ?? entry?.loc?.end?.offset ?? 0;
+/**
+ * FROM の要素の終わり（ON があれば ON の終わり）。SQL パーサーは派生テーブル（FROM のサブクエリ）に位置を返さないので、
+ * その表の範囲（derivedTableSourceSpan で補ったもの。前処理後の SQL の座標）で補う
+ */
+function fromEntryRegionEnd(entry: any, table: TableRef | undefined): number {
+  return entry?.on?.loc?.end?.offset ?? entry?.loc?.end?.offset ?? table?.sourceSpan?.end ?? 0;
 }
 
-function fromEntryTableStart(entry: any): number | null {
-  const offset = entry?.loc?.start?.offset;
+function fromEntryTableStart(entry: any, table: TableRef): number | null {
+  const offset = entry?.loc?.start?.offset ?? table.sourceSpan?.start;
   return typeof offset === 'number' ? offset : null;
 }
 
 /** 同一 FROM 内で、このテーブルを導入する最初の JOIN が NATURAL 由来か */
-function isNaturalJoinEntry(entry: any, prevEntry: any | null): boolean {
+function isNaturalJoinEntry(entry: any, table: TableRef, prevEntry: any | null, prevTable: TableRef | undefined): boolean {
   if (naturalJoinStarts.length === 0 || !processedSqlForNatural) return false;
-  const tableStart = fromEntryTableStart(entry);
+  const tableStart = fromEntryTableStart(entry, table);
   if (tableStart == null) return false;
 
-  const regionStart = prevEntry ? fromEntryRegionEnd(prevEntry) : 0;
+  const regionStart = prevEntry ? fromEntryRegionEnd(prevEntry, prevTable) : 0;
   if (tableStart <= regionStart) return false;
 
   const slice = processedSqlForNatural.slice(regionStart, tableStart);
@@ -1324,7 +1329,7 @@ function parseFromClause(from: any[]): { tables: TableRef[]; joins: JoinEdge[] }
     const joinType = normalizeJoinType(entry.join);
     const prevTable = tables[index - 1]!;
     const prevEntry = from[index - 1];
-    const isNatural = isNaturalJoinEntry(entry, prevEntry);
+    const isNatural = isNaturalJoinEntry(entry, tableRef, prevEntry, prevTable);
     let { condition, parts, conditionRoot } = parseJoinConditionFromEntry(entry, prevTable, tableRef);
 
     // NATURAL JOIN は同じ名前の列で結ぶので、ON も USING も書けない（MySQL 8.4 Reference Manual「JOIN Clause」の joined_table）
@@ -1527,6 +1532,22 @@ function parseSetClauses(set: any[]): SetClause[] {
       label: `${qualified} = ${value}`,
     };
   });
+}
+
+/**
+ * 前処理が SET の左辺から取り除いたデータベース名（`SET s.o.v = 1` の s）を、SET の項目に戻す。
+ * 戻さないと、2 つのデータベースに同じ名前の表があるときに、どちらの表の列を更新するかが表示から消える
+ */
+function attachSetColumnSchemas(query: ParsedQuery, schemas: readonly SetColumnSchema[]): ParsedQuery {
+  if (!schemas.length || !query.setClauses) return query;
+  return {
+    ...query,
+    setClauses: query.setClauses.map((set, index) => {
+      const schema = schemas.find((entry) => entry.index === index)?.schema;
+      if (!schema || !set.table) return set;
+      return { ...set, schema, label: `${displayIdentifier(schema)}.${set.label}` };
+    }),
+  };
 }
 
 function parseUpdateAst(ast: any, rawSql: string): ParsedQuery {
@@ -1982,6 +2003,7 @@ export function parseMySqlQuery(sql: string): ParseResult {
       lockingClause: strippedLocking,
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
+      setColumnSchemas,
     } = preprocessSqlForParser(trimmed);
     processedToInputForError = processedToOriginal.map(toInputOffset);
     renamedFunctions = renamed;
@@ -2075,7 +2097,7 @@ export function parseMySqlQuery(sql: string): ParseResult {
     }
 
     if (first.type === 'update') {
-      const query = remap(withIgnore(parseUpdateAst(first, sql)));
+      const query = remap(withIgnore(attachSetColumnSchemas(parseUpdateAst(first, sql), setColumnSchemas)));
       return multiTableOrderLimitError(query, sql) ?? { success: true, query };
     }
 

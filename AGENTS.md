@@ -21,6 +21,7 @@ npm test                     # ユニットテスト一式（vitest）
 npm run build                # tsc -b && vite build（オフライン配布向け）
 npm run test:dist            # ビルド + オフライン監査 + JOIN 図描画テスト
 npm run check:browser        # ビルド + ヘッドレス Chrome で dist/ を操作（Tab・IME・クリップボード・hashchange など happy-dom で見られない動き）
+npm run check:mysql          # Docker の MySQL 8.4 で、テストで「MySQL で書ける」とした SQL を実行する（Docker が必要）
 npm run ensure-dist          # push 前: 再ビルド + 検証 + dist 同期チェック
 ```
 
@@ -55,7 +56,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 これまでの不具合の多くは、次のどれかを確かめずに直したことから出ている。直したら、報告する前に 1 つずつ確かめる。
 
-1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。
+1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。`npm run check:mysql` が、ケース集の成功する SQL と、下の部品の組み合わせの全件を、本物の MySQL 8.4 で実行する。
 2. **前処理で取り除いたものを、作用説明から消していないか**。修飾子や句を取り除くときは、`REMOVED_MODIFIER_HANDLING`（sql-preprocess.ts）に扱いを書く。記録して作用説明に出すか、結果の行も SQL の作用も変えない理由を書く。`preprocess-removed.test.ts` が、取り除く修飾子のすべてに扱いが決まっていることと、出すと決めたものが作用説明に出ていることを確かめている（`UPDATE IGNORE` の IGNORE と、表の後ろの `PARTITION (…)` を黙って取り除いていた）。
 3. **SQL を渡して確かめたか**。作用説明のテストは、`ParsedQuery` を手で組み立てずに、`parseMySqlQuery` に SQL を渡して書く。説明の文を用意しても、パーサーがその SQL を読めず、文まで届かないことがある（`FOR SHARE` と `FOR UPDATE OF` の説明の文があったのに、構文エラーになっていた）。
 4. **同じ仕組みの、別の形でも試したか**。1 つの形で直したら、次の形も試す。
@@ -63,6 +64,8 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
    - 結合: INNER・LEFT・RIGHT・CROSS・STRAIGHT_JOIN・NATURAL・カンマ結合
    - 位置: SQL の途中と最後、サブクエリと派生テーブルの中、UNION のブランチ
    - 文: SELECT・UPDATE・DELETE（複数のテーブルを使う UPDATE と DELETE を含む）
+
+   これらの組み合わせは `src/lib/fixtures/sql-combinations.ts` が作り、`sql-combinations.test.ts`（読めるか、表が解析結果に残るか、結合の種類）と `sql-combinations-display.test.tsx`（表の名前が画面に出るか）が全件を確かめる。新しい位置や形に対応したら、部品をここに足す（`STRAIGHT_JOIN ((…)) d`・`SET s.o.v = 1`・派生テーブルとの NATURAL JOIN を読めず、式の中のサブクエリの JOIN 先の表が画面に出ていなかったのを、足した直後に見つけた）。
 5. **エラー文が、正しい SQL を直すように案内していないか**。MySQL で書けるのに読めない構文は、未対応と書く（`EXCEPT ALL` に「「ALL」で構文を解釈できません」と出ていた）。
 6. **Oracle 版も確かめたか**（下の「Oracle 版と同じ作りのファイルが多い」）。説明の文を持ってくるときは、その方言の公式のリファレンスで意味を確かめる（`FOR UPDATE OF` の後ろに書くのは、Oracle では列、MySQL では表。Oracle 版の文を持ってきて、「指定した列の表」と書いていた）。
 7. **足したテストが、直す前のコードで失敗するか**（下の「テストや `npm run check:browser` の確認項目を足したら」）。

@@ -431,8 +431,10 @@ function formatSelectColumnLine(col: SelectColumn, tables: TableRef[]): string {
 
 function formatSetClauseLine(set: SetClause, tables: TableRef[]): string {
   if (set.table) {
-    const table = tableRefByName(tables, set.table);
-    const tableName = table ? tablePrimaryName(table) : set.table;
+    const table = set.schema
+      ? tables.find((t) => t.table === set.table && t.schema?.toLowerCase() === set.schema!.toLowerCase())
+      : tableRefByName(tables, set.table);
+    const tableName = table ? tablePrimaryName(table) : set.schema ? `${set.schema}.${set.table}` : set.table;
     return `${tableName}.${set.column} = ${set.value}`;
   }
   return set.label;

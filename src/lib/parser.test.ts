@@ -9,7 +9,7 @@ import {
 import { assertParseInvariants } from './fixtures/parse-invariants';
 import { SQL_TEST_CASES, collectConditionTypes, tableNames } from './fixtures/sql-cases';
 import type { ConditionNode } from './types';
-import { collectAllNestedQueries } from './query-utils';
+import { collectAllNestedQueries, getUpdateTargetTables } from './query-utils';
 
 function flattenConditionLabels(node: ConditionNode | undefined): string[] {
   if (!node) return [];
@@ -299,5 +299,42 @@ describe('parseMySqlQuery 統計', () => {
     expect(cats.has('union')).toBe(true);
     expect(cats.has('subquery')).toBe(true);
     expect(cats.has('regression')).toBe(true);
+  });
+});
+
+describe('UPDATE の SET の左辺に、データベース名付きの列（db.tbl.col）を書いた形', () => {
+  function setClausesOf(sql: string) {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    return result.query.setClauses ?? [];
+  }
+
+  it('構文の誤りにせず、SET の項目にデータベース名を残す', () => {
+    expect(setClausesOf('UPDATE s.o SET s.o.v = 1').map((set) => set.label)).toEqual(['s.o.v = 1']);
+  });
+
+  it('複数の項目・空白を挟んだ形・JOIN・右辺のサブクエリ・修飾の無い項目が混ざっても、項目ごとに戻す', () => {
+    const sets = setClausesOf('UPDATE s.o JOIN s2.p ON s2.p.a = s.o.a SET s2.p.v = 1, s . o . k = (SELECT MAX(x.a) FROM x), o.c = 3 WHERE s.o.id > 0');
+    expect(sets.map((set) => set.label)).toEqual(['s2.p.v = 1', 's.o.k = (SELECT 1列 FROM x)', 'o.c = 3']);
+    expect(sets.map((set) => set.schema)).toEqual(['s2', 's', undefined]);
+  });
+
+  it('バッククォートで囲んだ名前と、文字列の中の db.tbl.col = は、書いたとおりに扱う', () => {
+    expect(setClausesOf("UPDATE `my db`.`売上` SET `my db`.`売上`.v = 'a.b.c = 1'").map((set) => set.label)).toEqual([
+      "`my db`.売上.v = 'a.b.c = 1'",
+    ]);
+  });
+
+  it('表の名前が set でも、UPDATE の前に WITH があっても、SET の句を見つける', () => {
+    expect(setClausesOf('UPDATE s.`set` SET s.`set`.v = 1').map((set) => set.schema)).toEqual(['s']);
+    expect(setClausesOf('WITH c AS (SELECT 1 AS a) UPDATE s.o JOIN c ON c.a = s.o.a SET s.o.v = 1').map((set) => set.label)).toEqual([
+      's.o.v = 1',
+    ]);
+  });
+
+  it('同じ名前の表が 2 つのデータベースにあるとき、データベース名で更新対象の表を決める', () => {
+    const result = parseMySqlQuery('UPDATE s.o JOIN s2.o ON s2.o.a = s.o.a SET s2.o.v = 1');
+    if (!result.success) throw new Error(result.error.message);
+    expect(getUpdateTargetTables(result.query).map((table) => `${table.schema}.${table.table}`)).toEqual(['s2.o']);
   });
 });
