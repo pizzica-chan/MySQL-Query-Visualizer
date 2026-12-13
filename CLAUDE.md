@@ -22,7 +22,9 @@ npm run build                # tsc -b && vite build（オフライン配布向�
 npm run test:dist            # ビルド + オフライン監査 + JOIN 図描画テスト
 npm run check:browser        # ビルド + ヘッドレス Chrome で dist/ を操作（Tab・IME・クリップボード・hashchange など happy-dom で見られない動き）
 npm run check:mysql          # Docker の MySQL 8.4 で、テストで「MySQL で書ける」とした SQL を実行する（Docker が必要）
-npm run ensure-dist          # push 前: 再ビルド + 検証 + dist 同期チェック
+npm run ensure-dist          # push 前: 共有するファイルの比較 + 再ビルド + 検証 + dist 同期チェック
+npm run check:shared         # もう片方の版と共有するファイル（shared-files.txt）が同じかを比べる
+npm run sync:shared          # 共有するファイルを、このリポジトリからもう片方の版へ写す
 ```
 
 型チェック単体は `npx tsc -b`。ESLint は**未導入**なので、ソース中の `eslint-disable` コメントは実際には効いていない（意図の記録として残っている）。
@@ -118,4 +120,5 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 - **解析の途中で使う仮の名前と値を、画面に出さない**（結合条件の無い JOIN の印 `(no condition)`、別名の無いサブクエリの `derived_0`、名前を読めなかった表の `table_1`）。`display-placeholder.test.ts` が、共有のケース集の全件の作用説明と SQL 構造で確かめている。仮の名前を新しく作るときは、このテストの判定にも足す。
 
+- **Oracle 版と中身を同じに保つファイルがある**（`shared-files.txt` に並べたもの。React のコンポーネントの多く、`condition-tree-normalize.ts`・`query-utils.ts`・`join-diagram-*.ts` など）。これらを直したら `npm run sync:shared` で `../OracleDB-QueryParser` に写し、両方でテストしてから両方をコミットする。食い違ったままだと、`npm run ensure-dist` と CI の「Check shared files」が失敗する。片方だけ違えたくなったら、両方の `shared-files.txt` から外す。CI はもう片方の版の既定のブランチと比べるので、両方を直したときは、2 つ目を push するまで、先に push した側の CI が失敗する。2 つ目を push したら、先に push した側の CI を GitHub の Actions で再実行（Re-run jobs）する。
 - **Oracle 版（`../OracleDB-QueryParser`）と同じ作りのファイルが多い**（`query-effect.ts`・`join-effective-inner.ts`・`join-condition.ts`・`alias-resolver.ts`・`effect-text-highlight.ts`、parser.ts の式の表示と範囲を補う処理など）。片方で不具合を直したら、もう片方の同じ関数も確かめる。違う作りの例: 集合演算の結果全体の ORDER BY と LIMIT は、MySQL 版では `unionTail` が持ち、Oracle 版では最上位の `ParsedQuery` が持つ。

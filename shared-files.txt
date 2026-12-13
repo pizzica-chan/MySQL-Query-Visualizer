@@ -1,0 +1,41 @@
+# MySQL 版（MySQL-QueryParser）と Oracle 版（OracleDB-QueryParser）で中身を同じに保つファイル。
+# 両方のリポジトリに同じ一覧を置く（この一覧も共有する）。
+# 片方で直したら npm run sync:shared でもう片方に写す。npm run ensure-dist と CI が、食い違いを見つけると失敗する。
+# 方言ごとに違えるファイルは、この一覧に入れない。改行コード（LF と CRLF）の違いは比べない。
+shared-files.txt
+scripts/shared-files.mjs
+.github/workflows/ci.yml
+scripts/ensure-dist-for-push.mjs
+src/App.render-count.test.tsx
+src/components/AnalysisResult.tsx
+src/components/EffectHighlightedText.tsx
+src/components/Icons.tsx
+src/components/QueryEffectPanel.tsx
+src/components/QueryEffectViews.tsx
+src/components/SubqueryDetail.tsx
+src/components/UnionPanel.tsx
+src/components/WhereTree.tsx
+src/contexts/join-focus-context.tsx
+src/contexts/source-link-context.tsx
+src/hooks/useCaretSourceLink.ts
+src/hooks/useJoinFlowState.ts
+src/hooks/useTheme.ts
+src/lib/__snapshots__/condition-tree-normalize.test.ts.snap
+src/lib/condition-tree-normalize.ts
+src/lib/dist-offline-invariants.verify.test.ts
+src/lib/editor-indent.test.ts
+src/lib/editor-indent.ts
+src/lib/fixtures/offline-audit.ts
+src/lib/fixtures/parse-invariants.ts
+src/lib/join-diagram-fit.test.ts
+src/lib/join-diagram-fit.ts
+src/lib/join-diagram-focus.test.ts
+src/lib/join-diagram-focus.ts
+src/lib/join-graph-layout.ts
+src/lib/query-utils.ts
+src/lib/source-link.ts
+src/lib/source-span.test.ts
+src/lib/tab-keys.ts
+src/lib/theme.test.ts
+src/main.tsx
+src/vite-env.d.ts

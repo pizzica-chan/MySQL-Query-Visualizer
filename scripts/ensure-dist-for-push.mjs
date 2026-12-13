@@ -1,5 +1,6 @@
 import { execSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -16,6 +17,21 @@ function buildOfflineDist() {
   const env = { ...process.env };
   delete env.GITHUB_PAGES;
   execSync('npm run build', { cwd: root, stdio: 'inherit', env });
+}
+
+// もう片方の版（MySQL 版と Oracle 版）と共有するファイルが食い違っていないか。
+// もう片方のリポジトリを手元に取り出していなければ比べられないので、そう書いて先へ進む（CI でも比べている）
+const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const siblingDir = pkg.sharedFiles?.sibling ? resolve(root, pkg.sharedFiles.sibling) : null;
+if (siblingDir && existsSync(join(siblingDir, 'shared-files.txt'))) {
+  console.log('[ensure-dist] もう片方の版と共有するファイルを比べます...');
+  try {
+    execSync('node scripts/shared-files.mjs check', { cwd: root, stdio: 'inherit' });
+  } catch {
+    process.exit(1);
+  }
+} else {
+  console.log(`[ensure-dist] もう片方の版のリポジトリ（${siblingDir ?? 'package.json の sharedFiles.sibling'}）が無いので、共有するファイルは比べません。`);
 }
 
 console.log('[ensure-dist] オフライン配布向け dist/ を再ビルドします（GITHUB_PAGES は無効）...');

@@ -35,3 +35,19 @@ jobs:
 
       - name: Verify committed dist is offline-ready
         run: npm run verify-dist-offline
+
+      # MySQL 版と Oracle 版で共有するファイル（shared-files.txt）が、もう片方の版の既定のブランチと同じか。
+      # テストのあとで取り出す（先に取り出すと、vitest がもう片方の版のテストまで実行する）。
+      # 両方の版を直したときは、2 つ目を push するまで、先に push した側のこの手順は失敗する
+      - name: Read sibling repository
+        id: sibling
+        run: echo "repository=$(node -p "require('./package.json').sharedFiles.siblingRepository")" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sibling repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.sibling.outputs.repository }}
+          path: .sibling
+
+      - name: Check shared files
+        run: npm run check:shared -- --sibling .sibling

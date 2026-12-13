@@ -3,11 +3,17 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "sharedFiles": {
+    "sibling": "../OracleDB-QueryParser",
+    "siblingRepository": "pizzica-chan/Oracle-Query-Visualizer"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "verify-dist-offline": "vitest run src/lib/dist-offline-invariants.verify.test.ts",
     "ensure-dist": "node scripts/ensure-dist-for-push.mjs",
+    "check:shared": "node scripts/shared-files.mjs check",
+    "sync:shared": "node scripts/shared-files.mjs sync",
     "preview": "vite preview",
     "test": "vitest run",
     "test:dist": "npm run build && npm run verify-dist-offline && vitest run src/lib/offline.test.ts src/components/JoinDiagram.offline.test.tsx",

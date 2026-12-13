@@ -152,7 +152,9 @@ dist/
 ```bash
 npm run build              # オフライン配布向け
 npm run verify-dist-offline # file:// 直開き向けか検証
-npm run ensure-dist        # push 前: 再ビルド + 検証 + dist 同期チェック
+npm run ensure-dist        # push 前: 共有するファイルの比較 + 再ビルド + 検証 + dist 同期チェック
+npm run check:shared       # Oracle 版と共有するファイル（shared-files.txt）が同じかを比べる
+npm run sync:shared        # 共有するファイルを Oracle 版（../OracleDB-QueryParser）へ写す
 ```
 
 ## テスト
