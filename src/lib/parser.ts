@@ -2216,6 +2216,19 @@ export function parseMySqlQuery(sql: string): ParseResult {
         },
       };
     }
+    const unsupported = unsupportedConstructAt(sql, rawSpan.start);
+    if (unsupported) {
+      const at = lineColumnAt(sql, unsupported.span.start);
+      return {
+        success: false,
+        error: {
+          message: `${at.line} 行 ${at.column} 列: ${unsupported.label}には対応していません${unsupported.hint ? `。${unsupported.hint}` : ''}`,
+          detail: message,
+          position: unsupported.span.start,
+          span: unsupported.span,
+        },
+      };
+    }
     // パーサーは 1 文字だけを指すので、語の途中で切れていたら語の終わりまで広げる（「ROW」を「R」とだけ示さない）
     const span = extendSpanToWordEnd(sql, rawSpan);
     const { line, column } = lineColumnAt(sql, span.start);
@@ -2417,6 +2430,56 @@ function stackedSetOperationTailAt(masked: string, pos: number): SourceSpan | nu
 }
 
 const NESTED_SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
+/**
+ * MySQL では書けるが、SQL パーサーが読めない書き方。SQL パーサーがこの範囲の中でエラーにしたときだけ、
+ * 「構文を解釈できません」の代わりに、対応していないと書く（正しい SQL を直すよう案内しない）。
+ * 範囲の外でエラーになったときは、ほかの誤りかもしれないので使わない。
+ * npm run check:mysql が、構文の見本（fixtures/syntax-samples.ts）を本物の MySQL とこのツールの両方に通して見つけたもの
+ */
+const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hint?: string }> = [
+  // 15.2.15.8 Derived Tables: (subquery) [AS] tbl_name (col_list)。別名の位置の語が句の語なら、派生テーブルではない
+  {
+    pattern:
+      /\)\s*(?:AS\s+)?(?!(?:OVER|AND|OR|XOR|NOT|ON|IN|USING|WHERE|HAVING|JOIN|SELECT|UNION|INTERSECT|EXCEPT|VALUES|ROW|BY|WHEN|THEN|ELSE|LIKE|IS|EXISTS|ANY|SOME|ALL|LATERAL|SET|FROM)\b)[\p{L}\p{N}_$]+\s*\(/giu,
+    label: '派生テーブルの列の別名（(SELECT …) AS x (列, …)）',
+  },
+  // 15.2.16 TABLE Statement。TABLE t は SELECT * FROM t と同じ結果を返す
+  { pattern: /\bTABLE\s+[\p{L}\p{N}_$.]+/giu, label: 'TABLE 文（TABLE 表）', hint: 'SELECT * FROM 表 と書くと解析できます' },
+  // 15.2.19 VALUES Statement
+  { pattern: /\bVALUES\s+ROW\b/giu, label: 'VALUES 文（VALUES ROW(…)）' },
+  // 14.8 String Functions: expr1 SOUNDS LIKE expr2 は SOUNDEX(expr1) = SOUNDEX(expr2) と同じ
+  { pattern: /\bSOUNDS\s+LIKE\b/giu, label: '「SOUNDS LIKE」', hint: 'SOUNDEX(式1) = SOUNDEX(式2) と書くと解析できます' },
+  // 14.10 Cast Functions and Operators: BINARY expr は CAST(expr AS BINARY) と同じ
+  { pattern: /\bBINARY\s+[\p{L}\p{N}_$]+/giu, label: '「BINARY」演算子', hint: 'CAST(式 AS BINARY) と書くと解析できます' },
+  // 14.8 String Functions: SUBSTRING(str FROM pos FOR len) は SUBSTRING(str, pos, len) と同じ
+  {
+    pattern: /\b(?:SUBSTRING|SUBSTR|MID)\s*\([^()]*?\bFROM\b/giu,
+    label: 'SUBSTRING(… FROM … FOR …) の書き方',
+    hint: 'SUBSTRING(文字列, 位置, 長さ) と書くと解析できます',
+  },
+  // 14.17.3 Functions That Search JSON Values: value MEMBER OF(json_array)
+  { pattern: /\bMEMBER\s+OF\b/giu, label: '「MEMBER OF」' },
+  // 14.17.6 JSON Table Functions
+  { pattern: /\bJSON_TABLE\s*\(/giu, label: '「JSON_TABLE」' },
+  // 14.20.4 Named Windows: OVER (w ORDER BY …) で名前付きウィンドウを引き継ぐ
+  {
+    pattern: /\bOVER\s*\(\s*[\p{L}_$][\p{L}\p{N}_$]*\s+(?:ORDER\s+BY|PARTITION\s+BY|ROWS|RANGE)\b/giu,
+    label: '名前付きウィンドウを引き継ぐ書き方（OVER (w ORDER BY …)）',
+  },
+];
+
+/** pos でエラーになったとき、pos を含む UNSUPPORTED_CONSTRUCTS の書き方 */
+function unsupportedConstructAt(sql: string, pos: number): { label: string; hint?: string; span: SourceSpan } | null {
+  const masked = maskNonCode(sql);
+  for (const { pattern, label, hint } of UNSUPPORTED_CONSTRUCTS) {
+    for (const match of masked.matchAll(pattern)) {
+      const span = { start: match.index, end: match.index + match[0].length };
+      if (span.start <= pos && pos <= span.end) return { label, hint, span };
+    }
+  }
+  return null;
+}
+
 const SET_OPERAND_PREFIX_RE = /(?:^|\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?)\s*$/i;
 
 /**

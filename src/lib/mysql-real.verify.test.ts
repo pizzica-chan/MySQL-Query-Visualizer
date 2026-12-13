@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
+import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
+import { parseMySqlQuery } from './parser';
 
 /**
  * テストで「MySQL で書ける」とした SQL を、本物の MySQL 8.4 に通して確かめる。
@@ -48,8 +50,9 @@ function runStatements(setup: string[], statements: Statement[]): { name: string
   const ranges: { start: number; end: number; statement: Statement }[] = [];
   for (const statement of statements) {
     const start = lines.length + 1;
-    // 前後の「;」はクライアントの文の区切りなので外し、文の終わりに 1 つだけ付ける
-    lines.push(...`${statement.sql.trim().replace(/^(?:;\s*)+/, '').replace(/;\s*$/, '')};`.split('\n'));
+    // 前後の「;」はクライアントの文の区切りなので外し、文の終わりに 1 つだけ付ける。
+    // 「;」は行を分けて書く（最後の行が -- のコメントだと、同じ行の「;」はコメントの一部になり、次の文とつながる）
+    lines.push(...statement.sql.trim().replace(/^(?:;\s*)+/, '').replace(/;\s*$/, '').split('\n'), ';');
     ranges.push({ start, end: lines.length, statement });
   }
   // 最後まで実行したことの印。mysql クライアントを起動できなかったときや途中で止まったときに、エラーが無いことを成功と取り違えない
@@ -76,23 +79,57 @@ const SYNTAX_ERROR_CODES = new Set([
   '1248', // ER_DERIVED_MUST_HAVE_ALIAS
 ]);
 
+/**
+ * このツールのエラー文のうち、SQL の書き方の誤りとして直し方を案内するもの（構文を解釈できない、括弧が閉じていない、
+ * 項目が抜けている、MySQL に無い書き方、全角の文字）。未対応と書いたものは除く
+ */
+const SYNTAX_CLAIM_RE = /構文を解釈できません|閉じていません|がありません|MySQL にありません|全角/;
+const UNSUPPORTED_RE = /未対応|対応していません|のみ対応/;
+
 describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
   it('SQL の部品の組み合わせは、どれもエラーなく実行できる', () => {
     ensureMySql();
+    // 名前の書き方ごとの、SQL に書いた表の名前（データベース名付きの s.t1 は、接続先のデータベース s の t1）
     const tables = ['t1', 't2', 't3', 'o', 'p'];
-    const setup = [...tables, ...tables.map((t) => `売上_${t}`)].flatMap((name) => [
-      `DROP TABLE IF EXISTS \`${name}\`;`,
-      `CREATE TABLE \`${name}\` (a INT, b INT, c INT, k INT, v INT, id INT);`,
+    const setup = [...new Set(NAMINGS.flatMap((naming) => tables.map((table) => naming.rename(table))))].flatMap((name) => [
+      `DROP TABLE IF EXISTS ${name};`,
+      `CREATE TABLE ${name} (a INT, b INT, c INT, k INT, v INT, id INT);`,
     ]);
     const statements = buildCombinedSqlCases(NAMINGS).map(({ name, sql }) => ({ name, sql }));
     const failures = runStatements(setup, statements);
     expect(failures.map((f) => `${f.name}\n    ${f.sql}\n    → ${f.error}`)).toEqual([]);
   }, 600_000);
 
-  it('ケース集で成功するとした SQL は、MySQL で構文の誤りにならない', () => {
+  it('ケース集で成功するとした SQL と、構文の見本は、MySQL で構文の誤りにならない', () => {
     ensureMySql();
-    const statements = SQL_TEST_CASES.filter((c) => c.expectSuccess).map(({ name, sql }) => ({ name, sql }));
+    const statements = [
+      ...SQL_TEST_CASES.filter((c) => c.expectSuccess).map(({ name, sql }) => ({ name, sql })),
+      ...SYNTAX_SAMPLES.map(({ name, sql }) => ({ name: `見本: ${name}`, sql })),
+    ];
     const failures = runStatements([], statements).filter((f) => SYNTAX_ERROR_CODES.has(f.error.split(':')[0]!));
     expect(failures.map((f) => `${f.name}\n    ${f.sql}\n    → ${f.error}`)).toEqual([]);
+  }, 600_000);
+
+  // 逆向きの確認。このツールが「構文を解釈できません」のように SQL の誤りとして案内した SQL を、MySQL が構文の誤りにしないなら、
+  // 正しい SQL を直すように案内している（読めないなら「未対応」と書く。LOG ERRORS や EXCEPT ALL で起きていた）。
+  // MySQL のエラーが表や列が無いことだけなら、構文は受け付けている
+  it('このツールが構文の誤りとして案内した SQL は、MySQL でも構文の誤りになる', () => {
+    ensureMySql();
+    const corpus = [...SQL_TEST_CASES, ...SYNTAX_SAMPLES.map(({ name, sql }) => ({ name: `見本: ${name}`, sql }))];
+    const claimed = corpus.flatMap(({ name, sql }, index) => {
+      const result = parseMySqlQuery(sql);
+      if (result.success || !SYNTAX_CLAIM_RE.test(result.error.message) || UNSUPPORTED_RE.test(result.error.message)) return [];
+      // 閉じていない文字列やコメントは、MySQL でも誤り。mysql クライアントに渡すと、後ろの文まで文字列の中身として読む
+      if (/で始まる.*が閉じていません/.test(result.error.message)) return [];
+      return [{ name: `${index}: ${name}`, sql, message: result.error.message }];
+    });
+    const errors = new Map(runStatements([], claimed).map((f) => [f.name, f.error]));
+    const accepted = claimed.filter((statement) => {
+      const error = errors.get(statement.name);
+      return error === undefined || !SYNTAX_ERROR_CODES.has(error.split(':')[0]!);
+    });
+    expect(
+      accepted.map((s) => `${s.name}\n    ${s.sql}\n    → このツール: ${s.message}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`),
+    ).toEqual([]);
   }, 600_000);
 });

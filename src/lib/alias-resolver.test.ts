@@ -225,6 +225,11 @@ describe('引用符の要る名前と日本語の別名の置き換え', () => {
     expect(resolvedColumns('SELECT t.id FROM `My Tab` t')).toEqual(['`My Tab`.id']);
   });
 
+  it('引用符で囲んだ名前の中の「別名.」（`x d.y` の d.）と、データベース名付きの参照の表の名前は置き換えない', () => {
+    expect(resolvedColumns('SELECT `x d.y`.a, d.b FROM `x d.y` JOIN p d ON d.a = `x d.y`.a')).toEqual(['`x d.y`.a', 'p.b']);
+    expect(resolveAliasesInText('s.d.x = d.y', new Map([['d', 'orders']]))).toBe('s.d.x = orders.y');
+  });
+
   it('名前の途中の別名（売上b. の b）は置き換えない', () => {
     expect(resolveAliasesInText('売上b.x = b.y', new Map([['b', 'orders']]))).toBe('売上b.x = orders.y');
   });

@@ -1,6 +1,6 @@
 import type { ConditionNode, JoinEdge, JoinType, ParsedQuery, TableRef } from './types';
 import { NO_JOIN_CONDITION, joinConditionDisplayText } from './join-condition';
-import { maskLiteralsAndComments, qualifiedReferencePattern, readBalancedParenEnd } from './sql-lex';
+import { findQualifierReferences, maskLiteralsAndComments, readBalancedParenEnd, referencesQualifier } from './sql-lex';
 
 export interface EffectiveInnerReason {
   kind: 'inner_join' | 'where' | 'having';
@@ -88,19 +88,18 @@ function tableReferenceIdentifiers(table: TableRef, allTables: TableRef[]): stri
 }
 
 /**
- * テーブル参照を走査する前に文字列リテラル・コメントを空白へ潰す。
- * `WHERE u.note = 'o.id'` の `'o.id'` を orders への参照と誤読すると、
- * 絞り込みが無い LEFT JOIN を実質 INNER と判定してしまう。
- * 引用符で囲んだ名前は、表の参照（`"E E".id`）を探すために残す。長さを保つので、マスク後の位置は元の式の位置と一致する。
+ * 関数の呼び出しや語を正規表現で探す前に、文字列リテラル・コメントと、バッククォートで囲んだ名前の中身を空白へ潰す。
+ * `WHERE u.note = 'o.id'` の `'o.id'` や、名前 `` `x or y` `` の中の語を SQL の一部と読むと、判定を誤る。
+ * 名前を囲むバッククォートは残す（`` `my func`(…) `` を関数の呼び出しと分かるようにする）。
+ * 長さを保つので、マスク後の位置は元の式の位置と一致する。表の参照は findQualifierReferences で探す
  */
 function maskExprLiterals(expr: string): string {
-  return maskLiteralsAndComments(expr);
+  return maskLiteralsAndComments(expr).replace(/`(?:[^`]|``)*`/g, (name) => `\`${' '.repeat(name.length - 2)}\``);
 }
 
 function expressionReferencesTable(expr: string, identifiers: string[]): boolean {
   if (!expr) return false;
-  const masked = maskExprLiterals(expr);
-  return identifiers.some((id) => qualifiedReferencePattern(id, 'i').test(masked));
+  return identifiers.some((id) => referencesQualifier(expr, id));
 }
 
 export function isInnerJoinType(type: JoinType): boolean {
@@ -193,8 +192,12 @@ const NULL_PROPAGATING_FUNCTIONS = new Set([
   'var_samp', 'any_value',
 ]);
 
-/** 関数の呼び出し（名前と開き括弧）。名前には MySQL が識別子に認める U+0080〜U+FFFF も含める */
-const FUNCTION_CALL_RE = /(?<![\w$\u0080-\uFFFF])([\w$\u0080-\uFFFF]+)\s*\(/gu;
+/**
+ * 関数の呼び出し（名前と開き括弧）。名前には MySQL が識別子に認める U+0080〜U+FFFF も含める。
+ * バッククォートで囲んだ名前の呼び出し（maskExprLiterals で中身を空白にした `` `   `( ``）も探す。名前が分からないので、
+ * NULL を伝えると確かめていない関数として扱う
+ */
+const FUNCTION_CALL_RE = /(?<![\w$\u0080-\uFFFF`])(`[ ]*`|[\w$\u0080-\uFFFF]+)\s*\(/gu;
 
 /** NULL を伝えると確かめていない関数の、引数の範囲（開き括弧の直後〜閉じ括弧の直前） */
 function findNonPropagatingCallArgSpans(rawExpr: string): Array<{ start: number; end: number }> {
@@ -211,16 +214,10 @@ function findNonPropagatingCallArgSpans(rawExpr: string): Array<{ start: number;
   return spans;
 }
 function tableRefStartPositions(rawExpr: string, identifiers: string[]): number[] {
-  const expr = maskExprLiterals(rawExpr);
-  const positions: number[] = [];
-  for (const id of identifiers) {
-    const pattern = qualifiedReferencePattern(id, 'gi');
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(expr)) !== null) {
-      positions.push(match.index);
-    }
-  }
-  return positions;
+  const names = new Set(identifiers.map((id) => id.toLowerCase()));
+  return findQualifierReferences(rawExpr)
+    .filter((reference) => names.has(reference.name.toLowerCase()))
+    .map((reference) => reference.start);
 }
 
 /**

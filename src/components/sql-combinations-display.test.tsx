@@ -84,6 +84,7 @@ describe('SQL の部品の組み合わせを画面に出したとき', () => {
   it.each([
     { naming: NAMINGS[0]!, resolveAliases: false },
     { naming: NAMINGS[3]!, resolveAliases: true },
+    { naming: NAMINGS[4]!, resolveAliases: true },
   ])(
     'SQL に書いた表の名前が、SQL構造・作用説明・サブクエリのどこかに出る（$naming.name、別名を実テーブル名で表示: $resolveAliases）',
     ({ naming, resolveAliases }) => {

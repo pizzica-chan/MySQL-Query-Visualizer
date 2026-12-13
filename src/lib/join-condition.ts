@@ -1,4 +1,4 @@
-import { maskLiteralsAndComments, qualifiedReferencePattern } from './sql-lex';
+import { findQualifierReferences } from './sql-lex';
 import type { ConditionNode, JoinEdge, ParsedQuery, TableRef } from './types';
 
 /**
@@ -80,16 +80,17 @@ function collectTableIdsFromExpression(expr: string | undefined, tables: TableRe
 
   addTableIdFromLeadingQualifier(expr, tables, ids);
 
-  // 文字列とコメントの中（`note = 'u.x'`）は参照ではないので伏せる。引用符で囲んだ名前は残す
-  const masked = maskLiteralsAndComments(expr);
+  // 文字列・コメントの中（`note = 'u.x'`）と、引用符で囲んだ名前の中（`` `x u.y` ``）は参照ではない
+  const qualifiers = new Set(findQualifierReferences(expr).map((reference) => reference.name.toLowerCase()));
+  const referenced = (name: string) => qualifiers.has(name.toLowerCase());
   for (const table of tables) {
     if (!table.alias) continue;
-    if (qualifiedReferencePattern(table.alias, 'i').test(masked)) ids.add(table.id);
+    if (referenced(table.alias)) ids.add(table.id);
   }
 
   for (const table of tables.filter((t) => !t.alias)) {
     for (const term of [table.table, table.displayName].filter(Boolean) as string[]) {
-      if (qualifiedReferencePattern(term, 'i').test(masked)) ids.add(table.id);
+      if (referenced(term)) ids.add(table.id);
     }
   }
 }

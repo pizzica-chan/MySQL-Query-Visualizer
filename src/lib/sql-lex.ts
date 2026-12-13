@@ -26,15 +26,51 @@ export function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && WORD_CHAR.test(ch);
 }
 
+/** 式の中の `name.` の形の参照。start と end は名前の範囲（引用符を含む）で、name は引用符を外した名前 */
+export interface QualifierReference {
+  name: string;
+  start: number;
+  end: number;
+}
+
 /**
- * 式の中で `name.` の形の参照を探す正規表現。バッククォートで囲んだ形（`` `E E`. ``）も探す。
- * 前の文字は、名前に使える文字でないことだけを確かめる。`\b` は ASCII の文字しか語として扱わないので、
- * 日本語の名前（`売上.`）の前では境界にならない。データベース名付きの参照（`db.tab.`）を探せるよう、前の `.` は許す
+ * 式の中の `name.` の形の参照（列や表の修飾）を、前から順に返す。バッククォートで囲んだ形（`` `E E`. ``）も返す。
+ * 文字列・コメントの中（`note = 'o.id'`）と、バッククォートで囲んだ名前の中（`` `x o.y` `` の `o.`）は参照ではないので返さない。
+ * 正規表現で `o\.` を探すと、名前の中の文字まで参照と読む。データベース名付きの参照（`db.tab.col`）は db と tab の両方を返す。
+ * 名前と「.」の間の空白（`o . a`）は許す
  */
-export function qualifiedReferencePattern(name: string, flags: string): RegExp {
-  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const quoted = '`' + escape(name.replace(/`/g, '``')) + '`';
-  return new RegExp('(?<![\\w$\\u0080-\\uFFFF`])(?:' + escape(name) + '|' + quoted + ')\\.', flags);
+export function findQualifierReferences(text: string): QualifierReference[] {
+  const references: QualifierReference[] = [];
+  const dotFollows = (pos: number) => {
+    let i = pos;
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    return text[i] === '.';
+  };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (isDashLineCommentStart(text, i)) i = readLineCommentEnd(text, i);
+    else if (ch === '#') i = readHashLineCommentEnd(text, i);
+    else if (ch === '/' && text[i + 1] === '*') i = readBlockCommentEnd(text, i);
+    else if (ch === "'" || ch === '"') i = readQuotedStringEnd(text, i, ch);
+    else if (ch === '`') {
+      const end = readBacktickIdentifierEnd(text, i);
+      if (dotFollows(end)) references.push({ name: text.slice(i + 1, end - 1).replace(/``/g, '`'), start: i, end });
+      i = end;
+    } else if (isWordChar(ch)) {
+      let end = i + 1;
+      while (end < text.length && isWordChar(text[end])) end += 1;
+      if (dotFollows(end)) references.push({ name: text.slice(i, end), start: i, end });
+      i = end;
+    } else i += 1;
+  }
+  return references;
+}
+
+/** 式が `name.` の形で name を参照するか（大文字小文字は区別しない）。調べ方は findQualifierReferences と同じ */
+export function referencesQualifier(text: string, name: string): boolean {
+  const lowered = name.toLowerCase();
+  return findQualifierReferences(text).some((reference) => reference.name.toLowerCase() === lowered);
 }
 
 export interface CodeRegion {

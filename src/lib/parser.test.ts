@@ -8,6 +8,7 @@ import {
 } from './parser';
 import { assertParseInvariants } from './fixtures/parse-invariants';
 import { SQL_TEST_CASES, collectConditionTypes, tableNames } from './fixtures/sql-cases';
+import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
 import type { ConditionNode } from './types';
 import { collectAllNestedQueries, getUpdateTargetTables } from './query-utils';
 
@@ -342,5 +343,15 @@ describe('UPDATE の SET の左辺に、データベース名付きの列（db.t
     const result = parseMySqlQuery('UPDATE s.o JOIN s2.o ON s2.o.a = s.o.a SET s2.o.v = 1');
     if (!result.success) throw new Error(result.error.message);
     expect(getUpdateTargetTables(result.query).map((table) => `${table.schema}.${table.table}`)).toEqual(['s2.o']);
+  });
+});
+
+describe('MySQL で書ける構文の見本（fixtures/syntax-samples.ts）', () => {
+  // 見本はどれも MySQL で書ける（npm run check:mysql が本物の MySQL で確かめる）。読めないなら、
+  // 「構文を解釈できません」のように SQL を直すよう案内せず、対応していないと書く
+  it.each(SYNTAX_SAMPLES.map((sample) => [sample.name, sample.sql] as const))('%s', (_name, sql) => {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) expect(result.error.message).toMatch(/未対応|対応していません|のみ対応/);
+    else assertParseInvariants(result.query, sql);
   });
 });

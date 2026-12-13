@@ -56,7 +56,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 これまでの不具合の多くは、次のどれかを確かめずに直したことから出ている。直したら、報告する前に 1 つずつ確かめる。
 
-1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。`npm run check:mysql` が、ケース集の成功する SQL と、下の部品の組み合わせの全件を、本物の MySQL 8.4 で実行する。
+1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。`npm run check:mysql` が、ケース集の成功する SQL と、構文の見本と、下の部品の組み合わせの全件を、本物の MySQL 8.4 で実行する。
 2. **前処理で取り除いたものを、作用説明から消していないか**。修飾子や句を取り除くときは、`REMOVED_MODIFIER_HANDLING`（sql-preprocess.ts）に扱いを書く。記録して作用説明に出すか、結果の行も SQL の作用も変えない理由を書く。`preprocess-removed.test.ts` が、取り除く修飾子のすべてに扱いが決まっていることと、出すと決めたものが作用説明に出ていることを確かめている（`UPDATE IGNORE` の IGNORE と、表の後ろの `PARTITION (…)` を黙って取り除いていた）。
 3. **SQL を渡して確かめたか**。作用説明のテストは、`ParsedQuery` を手で組み立てずに、`parseMySqlQuery` に SQL を渡して書く。説明の文を用意しても、パーサーがその SQL を読めず、文まで届かないことがある（`FOR SHARE` と `FOR UPDATE OF` の説明の文があったのに、構文エラーになっていた）。
 4. **同じ仕組みの、別の形でも試したか**。1 つの形で直したら、次の形も試す。
@@ -66,7 +66,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
    - 文: SELECT・UPDATE・DELETE（複数のテーブルを使う UPDATE と DELETE を含む）
 
    これらの組み合わせは `src/lib/fixtures/sql-combinations.ts` が作り、`sql-combinations.test.ts`（読めるか、表が解析結果に残るか、結合の種類）と `sql-combinations-display.test.tsx`（表の名前が画面に出るか）が全件を確かめる。新しい位置や形に対応したら、部品をここに足す（`STRAIGHT_JOIN ((…)) d`・`SET s.o.v = 1`・派生テーブルとの NATURAL JOIN を読めず、式の中のサブクエリの JOIN 先の表が画面に出ていなかったのを、足した直後に見つけた）。
-5. **エラー文が、正しい SQL を直すように案内していないか**。MySQL で書けるのに読めない構文は、未対応と書く（`EXCEPT ALL` に「「ALL」で構文を解釈できません」と出ていた）。
+5. **エラー文が、正しい SQL を直すように案内していないか**。MySQL で書けるのに読めない構文は、未対応と書く（`EXCEPT ALL` に「「ALL」で構文を解釈できません」と出ていた）。パーサーがエラーにした位置で決まる書き方は、parser.ts の `UNSUPPORTED_CONSTRUCTS` に足す。`src/lib/fixtures/syntax-samples.ts` に、MySQL で書ける構文の見本を集めている。`npm test` が、見本を読めないときに未対応と書くことを確かめ、`npm run check:mysql` が、見本が MySQL で書けることと、このツールが構文の誤りとした SQL を MySQL も誤りにすることを確かめる（`TABLE t`・`VALUES ROW(…)`・`SOUNDS LIKE` など 12 の書き方に「構文を解釈できません」と出ていたのを、これで見つけた）。新しい書き方に気づいたら、見本に足す。
 6. **Oracle 版も確かめたか**（下の「Oracle 版と同じ作りのファイルが多い」）。説明の文を持ってくるときは、その方言の公式のリファレンスで意味を確かめる（`FOR UPDATE OF` の後ろに書くのは、Oracle では列、MySQL では表。Oracle 版の文を持ってきて、「指定した列の表」と書いていた）。
 7. **足したテストが、直す前のコードで失敗するか**（下の「テストや `npm run check:browser` の確認項目を足したら」）。
 
@@ -106,7 +106,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 - **入力中の SQL をボタンなどで差し替えるときは、SqlEditor の中で `execCommand('insertText')` を使って入れる**（サンプルの読み込みは `replaceAll`、字下げは `applyEdit`）。`setSql` などで値を直接差し替えると、ブラウザの「元に戻す」の履歴が消える。さらに 300ms 後には保存も上書きされるので、入力していた SQL を取り戻せなくなる。
 
-- **式の表示用の文字列（`exprToString` の結果）を、あとから読み直して表を探す処理がある**。読み直しているのは、別名の置き換え（`alias-resolver.ts`）、実質 INNER JOIN の判定（`join-effective-inner.ts`）、結合条件が参照する表（`join-condition.ts`）、作用説明の色分け（`effect-text-highlight.ts`）、SQL前後比較（`query-result-diff.ts`・`cq-equivalence.ts`）。名前のバッククォートやデータベース名の付け方など、式の書き方を変えたら、これらをすべて確かめる（`\.` を含む正規表現で検索すると洗い出せる）。表の参照を正規表現で探すときは `\b` を使わず、`qualifiedReferencePattern()`（sql-lex.ts）を使う。`\b` は ASCII の文字しか語として扱わないので、日本語の名前（`売上.`）の前で境界にならない。`maskNonCode()` はバッククォートの名前も伏せるので、表の参照を探す前には、バッククォートの名前を残す `maskLiteralsAndComments()` を使う。
+- **式の表示用の文字列（`exprToString` の結果）を、あとから読み直して表を探す処理がある**。読み直しているのは、別名の置き換え（`alias-resolver.ts`）、実質 INNER JOIN の判定（`join-effective-inner.ts`）、結合条件が参照する表（`join-condition.ts`）、作用説明の色分け（`effect-text-highlight.ts`）、SQL前後比較（`query-result-diff.ts`・`cq-equivalence.ts`）。名前のバッククォートやデータベース名の付け方など、式の書き方を変えたら、これらをすべて確かめる（`\.` を含む正規表現で検索すると洗い出せる）。表の参照（`名前.`）は正規表現で探さず、`findQualifierReferences()`（sql-lex.ts）で探す。正規表現で `o\.` を探すと、バッククォートの名前の中（`` `x o.y` ``）まで参照と読む（別名の置き換え・実質 INNER JOIN の判定・結合条件が参照する表で起きていた）。`\b` は ASCII の文字しか語として扱わないので、日本語の名前（`売上.`）の前で境界にならない。関数の呼び出しや語を正規表現で探すときは、`maskNonCode()` で、文字列・コメントと一緒にバッククォートの名前も伏せる。
 
 - **SQL パーサーは、文字列・数値・NULL・CASE 式・CAST・FROM 句のサブクエリに位置（`loc`）を返さない**。列の範囲は `fillMissingColumnSpans`、派生テーブルは `derivedTableSourceSpan` で補っている（parser.ts）。範囲や位置に頼る処理を足すときは、これらの形でもテストする。
 

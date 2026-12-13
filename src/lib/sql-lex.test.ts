@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readBalancedParenEnd } from './sql-lex';
+import { findQualifierReferences, readBalancedParenEnd } from './sql-lex';
 
 describe('sql-lex', () => {
   describe('readBalancedParenEnd', () => {
@@ -20,5 +20,22 @@ describe('sql-lex', () => {
       expect(readBalancedParenEnd('(idx', 0)).toBeNull();
       expect(readBalancedParenEnd('idx', 0)).toBeNull();
     });
+  });
+});
+
+describe('findQualifierReferences', () => {
+  const names = (text: string) => findQualifierReferences(text).map((reference) => reference.name);
+
+  it('引用符なしの名前・引用符で囲んだ名前・日本語の名前・データベース名付きの参照・「.」の前の空白を返す', () => {
+    expect(names('o.a = `E E`.b AND 売上.c = s.p.d AND q . e = 1')).toEqual(['o', 'E E', '売上', 's', 'p', 'q']);
+  });
+
+  it('文字列・コメント・引用符で囲んだ名前の中の「名前.」は返さない', () => {
+    expect(names("o.note = 'p.x' /* q.y */ AND `x r.y`.a = 1 -- t.z")).toEqual(['o', 'x r.y']);
+  });
+
+  it('範囲は名前（引用符を含む）を指す', () => {
+    const text = 'a = `E E`.b';
+    expect(findQualifierReferences(text).map((reference) => text.slice(reference.start, reference.end))).toEqual(['`E E`']);
   });
 });

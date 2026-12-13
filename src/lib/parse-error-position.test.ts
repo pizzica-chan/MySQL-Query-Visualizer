@@ -66,10 +66,11 @@ describe('構文エラーの文', () => {
   });
 
   it('語の先頭で解釈できなくなったときは、1 文字ではなく語全体を示す', () => {
-    const sql = 'VALUES ROW(1, 2)';
+    // VALUES ROW(…) は MySQL で書けるので、未対応と書く（構文の見本のテストで確かめる）。ここでは誤りのある SQL で確かめる
+    const sql = 'SELECT a FROM t WHERE x = 1 extra = 2';
     const error = errorOf(sql);
-    expect(error.message).toBe('1 行 8 列の「ROW」で構文を解釈できません');
-    expect(sql.slice(error.span!.start, error.span!.end)).toBe('ROW');
+    expect(error.message).toBe('1 行 29 列の「extra」で構文を解釈できません');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe('extra');
 
     // 引用符なしの識別子には U+0080 以降の文字も使える（MySQL 8.4 リファレンス 11.2）。
     // 前処理でバッククォートを足した識別子でも、元の SQL の語を示す

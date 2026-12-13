@@ -54,6 +54,15 @@ describe('join-condition', () => {
   });
 
   describe('collectTableIdsFromJoinCondition', () => {
+    it('引用符で囲んだ名前の中の「表の名前.」（`x p.y` の p.）を、その表の参照と読まない', () => {
+      const result = parseMySqlQuery('SELECT * FROM `x p.y` JOIN p ON 1 = 1 JOIN q ON q.a = `x p.y`.a');
+      if (!result.success) throw new Error(result.error.message);
+      const { tables, joins } = result.query;
+      const ids = new Set<string>();
+      collectTableIdsFromJoinCondition(joins[1]!, tables, ids);
+      expect([...ids].map((id) => tables.find((t) => t.id === id)!.table).sort()).toEqual(['q', 'x p.y']);
+    });
+
     it('サブクエリ内の相関参照テーブルを収集する', () => {
       const result = parseMySqlQuery(`
         SELECT u.id

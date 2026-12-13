@@ -1,0 +1,103 @@
+/**
+ * MySQL 8.4 で書ける SELECT・UPDATE・DELETE の書き方を、リファレンスマニュアルの構文から 1 つずつ拾った見本。
+ * npm run check:mysql が、本物の MySQL で構文の誤りにならないことと、このツールが「構文を解釈できません」のように
+ * 正しい SQL を直すよう案内しないこと（読めないなら未対応と書くこと）を確かめる。
+ * 結果の行は確かめないので、表と列は t1・o・p と a・b・c・k・v・id を使う
+ */
+export interface SyntaxSample {
+  name: string;
+  sql: string;
+}
+
+export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
+  // 15.2.13 SELECT Statement の修飾子と句
+  { name: 'DISTINCTROW', sql: 'SELECT DISTINCTROW a FROM t1' },
+  { name: 'HIGH_PRIORITY と SQL_NO_CACHE などの修飾子', sql: 'SELECT HIGH_PRIORITY SQL_SMALL_RESULT SQL_BUFFER_RESULT SQL_NO_CACHE SQL_CALC_FOUND_ROWS a FROM t1' },
+  { name: 'STRAIGHT_JOIN の修飾子', sql: 'SELECT STRAIGHT_JOIN t1.a FROM t1 JOIN o ON o.a = t1.a' },
+  { name: 'FROM DUAL', sql: 'SELECT 1 + 1 FROM DUAL' },
+  { name: 'FROM の無い SELECT', sql: 'SELECT 1, NOW()' },
+  { name: 'WINDOW 句', sql: 'SELECT a, SUM(b) OVER w FROM t1 WINDOW w AS (PARTITION BY c ORDER BY id)' },
+  { name: 'ウィンドウ枠（ROWS BETWEEN）', sql: 'SELECT a, AVG(b) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t1' },
+  { name: 'GROUP BY … WITH ROLLUP と GROUPING()', sql: 'SELECT a, GROUPING(a), SUM(b) FROM t1 GROUP BY a WITH ROLLUP' },
+  { name: 'LIMIT 行数, 件数', sql: 'SELECT a FROM t1 ORDER BY a LIMIT 10, 5' },
+  { name: 'LIMIT … OFFSET', sql: 'SELECT a FROM t1 ORDER BY a LIMIT 5 OFFSET 10' },
+  { name: 'FOR UPDATE NOWAIT', sql: 'SELECT a FROM t1 WHERE id = 1 FOR UPDATE NOWAIT' },
+  { name: 'FOR SHARE SKIP LOCKED', sql: 'SELECT a FROM t1 WHERE id = 1 FOR SHARE SKIP LOCKED' },
+  { name: 'LOCK IN SHARE MODE', sql: 'SELECT a FROM t1 WHERE id = 1 LOCK IN SHARE MODE' },
+  { name: 'FOR UPDATE OF 表', sql: 'SELECT t1.a FROM t1 JOIN o ON o.a = t1.a FOR UPDATE OF t1' },
+  // 15.2.13.2 JOIN Clause
+  { name: 'USING の結合', sql: 'SELECT * FROM t1 JOIN o USING (a)' },
+  { name: 'LEFT OUTER JOIN', sql: 'SELECT * FROM t1 LEFT OUTER JOIN o ON o.a = t1.a' },
+  { name: '括弧で囲んだ結合', sql: 'SELECT * FROM t1 JOIN (o JOIN p ON p.a = o.a) ON o.a = t1.a' },
+  { name: 'ON の無い INNER JOIN', sql: 'SELECT * FROM t1 INNER JOIN o' },
+  { name: 'LATERAL の派生テーブル', sql: 'SELECT * FROM t1, LATERAL (SELECT o.b FROM o WHERE o.a = t1.a) AS x' },
+  { name: '派生テーブルの列の別名', sql: 'SELECT x.m FROM (SELECT a FROM t1) AS x (m)' },
+  { name: 'インデックスのヒント', sql: 'SELECT a FROM t1 USE INDEX (PRIMARY) WHERE id = 1' },
+  { name: 'FORCE INDEX FOR JOIN', sql: 'SELECT * FROM t1 FORCE INDEX FOR JOIN (PRIMARY) JOIN o ON o.id = t1.id' },
+  { name: 'PARTITION の指定', sql: 'SELECT a FROM t1 PARTITION (p0)' },
+  // 15.2.15 Subqueries・15.2.20 WITH
+  { name: 'WITH RECURSIVE', sql: 'WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r' },
+  { name: 'CTE の列の名前', sql: 'WITH c (x, y) AS (SELECT a, b FROM t1) SELECT x, y FROM c' },
+  { name: '行のサブクエリの比較', sql: 'SELECT * FROM t1 WHERE (a, b) = (SELECT a, b FROM o WHERE id = 1)' },
+  { name: '行の値の IN', sql: 'SELECT * FROM t1 WHERE (a, b) IN ((1, 2), (3, 4))' },
+  { name: 'ALL のサブクエリ', sql: 'SELECT * FROM t1 WHERE a > ALL (SELECT a FROM o)' },
+  { name: 'SOME のサブクエリ', sql: 'SELECT * FROM t1 WHERE a <> SOME (SELECT a FROM o)' },
+  { name: 'TABLE 文', sql: 'TABLE t1' },
+  { name: 'VALUES 文', sql: 'VALUES ROW(1, 2), ROW(3, 4)' },
+  { name: 'FROM の VALUES', sql: 'SELECT * FROM (VALUES ROW(1, 2), ROW(3, 4)) AS v (x, y)' },
+  // 15.2.18 UNION・INTERSECT・EXCEPT
+  { name: 'UNION DISTINCT', sql: 'SELECT a FROM t1 UNION DISTINCT SELECT a FROM o' },
+  { name: 'INTERSECT ALL', sql: 'SELECT a FROM t1 INTERSECT ALL SELECT a FROM o' },
+  { name: 'EXCEPT ALL', sql: 'SELECT a FROM t1 EXCEPT ALL SELECT a FROM o' },
+  { name: 'UNION と TABLE', sql: 'SELECT a, b, c, k, v, id FROM t1 UNION TABLE o' },
+  // 14 Functions and Operators・11.1 Literals
+  { name: '<=> の比較', sql: 'SELECT * FROM t1 WHERE a <=> NULL' },
+  { name: 'IS NOT TRUE', sql: 'SELECT * FROM t1 WHERE (a > 1) IS NOT TRUE' },
+  { name: 'BETWEEN と NOT BETWEEN', sql: 'SELECT * FROM t1 WHERE a BETWEEN 1 AND 5 AND b NOT BETWEEN 2 AND 3' },
+  { name: 'LIKE … ESCAPE', sql: "SELECT * FROM t1 WHERE c LIKE 'a!%%' ESCAPE '!'" },
+  { name: 'REGEXP と RLIKE', sql: "SELECT * FROM t1 WHERE c REGEXP '^a' OR c RLIKE 'b$'" },
+  { name: 'SOUNDS LIKE', sql: "SELECT * FROM t1 WHERE c SOUNDS LIKE 'abc'" },
+  { name: 'DIV と MOD', sql: 'SELECT a DIV 2, a MOD 3, a % 4 FROM t1' },
+  { name: 'ビット演算', sql: 'SELECT a & 1, a | 2, a ^ 3, ~a, a << 1, a >> 1 FROM t1' },
+  { name: 'XOR を括弧で囲む', sql: 'SELECT * FROM t1 WHERE (a = 1) XOR (b = 2)' },
+  { name: 'NOT と !', sql: 'SELECT * FROM t1 WHERE NOT a = 1 AND !(b = 2)' },
+  { name: 'CASE の 2 つの形', sql: "SELECT CASE a WHEN 1 THEN 'x' ELSE 'y' END, CASE WHEN b > 1 THEN 1 END FROM t1" },
+  { name: 'IF と IFNULL と NULLIF', sql: 'SELECT IF(a > 1, 1, 0), IFNULL(b, 0), NULLIF(c, 0) FROM t1' },
+  { name: 'CAST と CONVERT', sql: 'SELECT CAST(a AS CHAR(10)), CONVERT(b, SIGNED), CONVERT(c USING utf8mb4) FROM t1' },
+  { name: 'BINARY 演算子', sql: "SELECT * FROM t1 WHERE BINARY c = 'A'" },
+  { name: 'COLLATE', sql: "SELECT * FROM t1 WHERE c COLLATE utf8mb4_bin = 'A'" },
+  { name: '文字セットの指定子付きの文字列', sql: "SELECT _utf8mb4'abc', N'xyz' FROM t1" },
+  { name: '16 進数とビットの値', sql: "SELECT X'4D', 0x4D, b'1010', 0b1010 FROM t1" },
+  { name: '日付と時刻のリテラル', sql: "SELECT DATE '2024-01-01', TIME '10:00:00', TIMESTAMP '2024-01-01 10:00:00' FROM t1" },
+  { name: 'INTERVAL', sql: 'SELECT NOW() + INTERVAL 1 DAY, DATE_ADD(NOW(), INTERVAL 2 HOUR) FROM t1' },
+  { name: 'EXTRACT', sql: 'SELECT EXTRACT(YEAR FROM NOW()) FROM t1' },
+  { name: 'TRIM の LEADING', sql: "SELECT TRIM(LEADING 'x' FROM c) FROM t1" },
+  { name: 'SUBSTRING … FROM … FOR', sql: 'SELECT SUBSTRING(c FROM 2 FOR 3) FROM t1' },
+  { name: 'POSITION … IN', sql: "SELECT POSITION('a' IN c) FROM t1" },
+  { name: 'GROUP_CONCAT の ORDER BY と SEPARATOR', sql: "SELECT GROUP_CONCAT(DISTINCT a ORDER BY a DESC SEPARATOR ';') FROM t1" },
+  { name: 'COUNT(DISTINCT 複数の列)', sql: 'SELECT COUNT(DISTINCT a, b) FROM t1' },
+  { name: 'JSON の -> と ->>', sql: "SELECT c->'$.x', c->>'$.y' FROM t1" },
+  { name: 'MEMBER OF', sql: "SELECT * FROM t1 WHERE 1 MEMBER OF (c->'$.ids')" },
+  { name: 'JSON_TABLE', sql: "SELECT j.x FROM t1, JSON_TABLE(t1.c, '$[*]' COLUMNS (x INT PATH '$')) AS j" },
+  { name: 'MATCH … AGAINST', sql: "SELECT * FROM t1 WHERE MATCH (c) AGAINST ('word' IN NATURAL LANGUAGE MODE)" },
+  { name: 'ユーザー変数', sql: 'SELECT @x, @x := a FROM t1' },
+  { name: 'システム変数', sql: 'SELECT @@session.sql_mode, @@version FROM t1' },
+  { name: 'ウィンドウ関数の LAG・ROW_NUMBER・NTILE', sql: 'SELECT LAG(a, 1) OVER (ORDER BY id), ROW_NUMBER() OVER (), NTILE(4) OVER (ORDER BY a) FROM t1' },
+  { name: '名前付きウィンドウの継承', sql: 'SELECT SUM(a) OVER (w ORDER BY id) FROM t1 WINDOW w AS (PARTITION BY b)' },
+  { name: 'ROW() の比較', sql: 'SELECT * FROM t1 WHERE ROW(a, b) = ROW(1, 2)' },
+  { name: 'EXISTS の中の TABLE', sql: 'SELECT * FROM t1 WHERE EXISTS (TABLE o)' },
+  { name: '式の別名の AS 省略', sql: 'SELECT a + 1 x FROM t1' },
+  { name: '文字列の別名', sql: "SELECT a AS 'the a' FROM t1" },
+  { name: '-- と # と /* */ のコメント', sql: 'SELECT a -- first\n, b # second\nFROM t1 /* third */' },
+  // 15.2.17 UPDATE・15.2.2 DELETE
+  { name: 'UPDATE LOW_PRIORITY IGNORE と ORDER BY・LIMIT', sql: 'UPDATE LOW_PRIORITY IGNORE t1 SET a = a + 1 ORDER BY id DESC LIMIT 10' },
+  { name: 'UPDATE の SET の DEFAULT', sql: 'UPDATE t1 SET a = DEFAULT WHERE id = 1' },
+  { name: 'UPDATE の複数の表のカンマ', sql: 'UPDATE t1, o SET t1.a = o.a, o.b = 1 WHERE o.id = t1.id' },
+  { name: 'UPDATE の WITH', sql: 'WITH c AS (SELECT id FROM o) UPDATE t1 SET a = 1 WHERE id IN (SELECT id FROM c)' },
+  { name: 'DELETE QUICK と ORDER BY・LIMIT', sql: 'DELETE LOW_PRIORITY QUICK IGNORE FROM t1 WHERE a = 1 ORDER BY id LIMIT 5' },
+  { name: 'DELETE … USING', sql: 'DELETE FROM t1 USING t1 JOIN o ON o.id = t1.id WHERE o.a = 1' },
+  { name: '複数の表の DELETE', sql: 'DELETE t1, o FROM t1 JOIN o ON o.id = t1.id' },
+  { name: 'DELETE の表の別名', sql: 'DELETE x FROM t1 AS x WHERE x.a = 1' },
+  { name: 'DELETE の単一の表の別名', sql: 'DELETE FROM t1 AS x WHERE x.a = 1' },
+  { name: 'DELETE の PARTITION', sql: 'DELETE FROM t1 PARTITION (p0) WHERE a = 1' },
+];

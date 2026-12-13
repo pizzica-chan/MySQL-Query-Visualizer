@@ -1,4 +1,4 @@
-import { displayIdentifier, maskLiteralsAndComments } from './sql-lex';
+import { displayIdentifier, findQualifierReferences } from './sql-lex';
 import type { ConditionNode, JoinEdge, ParsedQuery, SetClause, DeleteTarget, TableRef } from './types';
 
 export interface AliasResolutionOptions {
@@ -13,10 +13,6 @@ export interface AliasResolutionOptions {
    * 外側の別名でも置き換える。置き換えないと、実テーブル名で表示したときに、その別名だけが残る
    */
   outerAliases?: Map<string, string>;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function physicalTableName(table: TableRef): string {
@@ -66,34 +62,24 @@ export function buildAliasMap(
 export function resolveAliasesInText(text: string, aliasMap: Map<string, string>): string {
   if (!text || aliasMap.size === 0) return text;
 
-  // 式の表示は、引用符の要る別名を引用符で囲む（``E E`.id`）。その別名も探せるよう、引用符の中は伏せない
-  const masked = maskLiteralsAndComments(text);
-  const aliases = [...aliasMap.keys()].sort((a, b) => b.length - a.length);
+  // 式の表示は、引用符の要る別名を引用符で囲む（``E E`.id`）。その形も、別名の参照として置き換える。
+  // 文字列・コメントの中と、引用符で囲んだ名前の中（`` `x u.y` `` の `u.`）は置き換えない
+  // MySQL の別名参照は大文字小文字を区別しない（`u` と `U` は同じ別名）
+  const tableByAlias = new Map([...aliasMap].map(([alias, table]) => [alias.toLowerCase(), table]));
   const hits: Array<{ start: number; end: number; replacement: string }> = [];
-
-  for (const alias of aliases) {
-    const tableName = aliasMap.get(alias)!;
-    // MySQL の別名参照は大文字小文字を区別しない（`u` と `U` は同じ別名）
-    // 前の文字が名前に使える文字でないことを確かめる（`売上b.` の b を別名 b と読まない）
-    const quotedAlias = '`' + escapeRegExp(alias.replace(/`/g, '``')) + '`';
-    const qualified = new RegExp(
-      '(?<![\\w$\\u0080-\\uFFFF.`])(?:' + escapeRegExp(alias) + '|' + quotedAlias + ')\\.',
-      'gi',
-    );
-    let match: RegExpExecArray | null;
-    while ((match = qualified.exec(masked)) !== null) {
-      hits.push({
-        start: match.index,
-        end: match.index + match[0].length,
-        replacement: `${tableName}.`,
-      });
-    }
+  const references = findQualifierReferences(text);
+  for (const [index, reference] of references.entries()) {
+    const tableName = tableByAlias.get(reference.name.toLowerCase());
+    if (tableName === undefined) continue;
+    // データベース名付きの参照（`db.u.x`）の u は、別名ではなく表の名前なので置き換えない
+    const previous = references[index - 1];
+    if (previous && /^\s*\.\s*$/.test(text.slice(previous.end, reference.start))) continue;
+    hits.push({ start: reference.start, end: reference.end, replacement: tableName });
   }
 
   if (hits.length === 0) return text;
 
   // 置換で長さが変わるため後ろから適用する
-  // （別名同士は `<alias>.` 全体に一致するので範囲が重なることはない）
   hits.sort((a, b) => b.start - a.start);
   let result = text;
   for (const hit of hits) {

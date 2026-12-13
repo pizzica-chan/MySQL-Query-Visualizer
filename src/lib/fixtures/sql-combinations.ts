@@ -178,6 +178,13 @@ export const NAMINGS: readonly Naming[] = [
   { name: 'データベース名付き', rename: (table) => `s.${table}`, expected: (table) => table },
   { name: 'バッククォートで囲んだ名前', rename: (table) => `\`${table}\``, expected: (table) => table },
   { name: '日本語の名前', rename: (table) => `売上_${table}`, expected: (table) => `売上_${table}` },
+  // バッククォートの中の文字を SQL の一部と読み違えないか（括弧・カンマ・句の語・ほかの表の名前と「.」）。
+  // SET の項目の区切りを探すループが、バッククォートの中の WHERE や括弧で止まっていた
+  {
+    name: '括弧・カンマ・句の語を含むバッククォートの名前',
+    rename: (table) => `\`${table} (o.a), where\``,
+    expected: (table) => `${table} (o.a), where`,
+  },
 ];
 
 function applyNaming(sql: string, naming: Naming): string {
