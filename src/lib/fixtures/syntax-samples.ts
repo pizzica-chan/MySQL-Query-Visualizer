@@ -67,6 +67,10 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'BINARY 演算子', sql: "SELECT * FROM t1 WHERE BINARY c = 'A'" },
   { name: 'COLLATE', sql: "SELECT * FROM t1 WHERE c COLLATE utf8mb4_bin = 'A'" },
   { name: '文字セットの指定子付きの文字列', sql: "SELECT _utf8mb4'abc', N'xyz' FROM t1" },
+  {
+    name: '文字セットの指定子と別名・COLLATE',
+    sql: "SELECT _utf8mb4 'abc' AS x, _latin1'a' COLLATE latin1_bin, _utf8mb4 X'41' FROM t1 WHERE c = _utf8mb4'a'",
+  },
   { name: '16 進数とビットの値', sql: "SELECT X'4D', 0x4D, b'1010', 0b1010 FROM t1" },
   { name: '日付と時刻のリテラル', sql: "SELECT DATE '2024-01-01', TIME '10:00:00', TIMESTAMP '2024-01-01 10:00:00' FROM t1" },
   { name: 'INTERVAL', sql: 'SELECT NOW() + INTERVAL 1 DAY, DATE_ADD(NOW(), INTERVAL 2 HOUR) FROM t1' },

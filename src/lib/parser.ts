@@ -60,6 +60,8 @@ let straightJoinHintOriginalSpans: SourceSpan[] = [];
 let embeddedSubqueryAsts: any[] = [];
 /** 前処理で置き換えた関数名（大文字の仮の名前 → 元の名前） */
 let renamedFunctions = new Map<string, string>();
+/** 前処理で引数の無い関数の呼び出しに置き換えた値（大文字の仮の関数名 → 表示する書き方） */
+let literalPlaceholders = new Map<string, string>();
 /** maskedProcessedSql() の結果と、その元にした processedSqlForNatural */
 let maskedProcessed = '';
 let maskedProcessedFor = '';
@@ -77,6 +79,7 @@ function resetIds(): void {
   straightJoinHintOriginalSpans = [];
   embeddedSubqueryAsts = [];
   renamedFunctions = new Map();
+  literalPlaceholders = new Map();
   maskedProcessed = '';
   maskedProcessedFor = '';
 }
@@ -302,7 +305,8 @@ function formatOverClause(over: any): string {
 /** 式に付く COLLATE と、CONVERT(x USING charset) の USING。表示から外すと別の比較・変換が同じ式に見える */
 function formatExprSuffix(node: any): string {
   let out = '';
-  const collation = node?.collate?.collate?.name;
+  // 文字列（`'a' COLLATE utf8mb4_bin`）では、パーサーは COLLATE を collate ではなく suffix.collate に入れる
+  const collation = node?.collate?.collate?.name ?? node?.suffix?.collate?.collate?.name;
   if (collation) out += ` COLLATE ${formatIdentifier(collation)}`;
   if (typeof node?.suffix === 'string' && node.suffix) out += ` ${node.suffix}`;
   return out;
@@ -387,6 +391,8 @@ function exprToStringCore(node: any): string {
     case 'interval':
       return `INTERVAL ${exprToString(node.expr)} ${String(node.unit ?? '').toUpperCase()}`.trim();
     case 'function': {
+      const placeholder = literalPlaceholders.get(readFunctionName(node.name));
+      if (placeholder !== undefined && extractFunctionArgs(node).length === 0) return placeholder;
       const fnName = resolveFunctionName(node.name);
       const args = formatFunctionArgs(extractFunctionArgs(node), fnName);
       // `a > ALL (SELECT …)` や `EXISTS (SELECT …)`。サブクエリの要約は括弧付きなので、関数の括弧を重ねない
@@ -2000,6 +2006,7 @@ export function parseMySqlQuery(sql: string): ParseResult {
       straightJoinHintOriginalSpans: straightSpans,
       processedToOriginal,
       renamedFunctions: renamed,
+      literalPlaceholders: placeholders,
       lockingClause: strippedLocking,
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
@@ -2007,6 +2014,7 @@ export function parseMySqlQuery(sql: string): ParseResult {
     } = preprocessSqlForParser(trimmed);
     processedToInputForError = processedToOriginal.map(toInputOffset);
     renamedFunctions = renamed;
+    literalPlaceholders = placeholders;
 
     naturalJoinStarts = starts;
     straightJoinHintSelectStarts = straightStarts;

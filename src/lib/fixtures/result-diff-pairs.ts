@@ -39,6 +39,17 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
     'SELECT t.id FROM t WHERE t.n = t.m COLLATE utf8mb4_bin',
     'SELECT t.id FROM t WHERE t.n = t.m COLLATE utf8mb4_general_ci',
   ),
+  different(
+    '文字列の後ろの COLLATE',
+    "SELECT t.id FROM t WHERE t.n = 'a' COLLATE utf8mb4_bin",
+    "SELECT t.id FROM t WHERE t.n = 'a'",
+  ),
+  different(
+    '文字セットの指定子の違い',
+    "SELECT t.id FROM t WHERE t.n = _utf8mb4'a'",
+    "SELECT t.id FROM t WHERE t.n = _latin1'a'",
+  ),
+  different('0b の値の違い', 'SELECT t.id FROM t WHERE t.f = 0b1', 'SELECT t.id FROM t WHERE t.f = 0b10'),
   different('CONVERT の USING', 'SELECT CONVERT(t.x USING utf8mb4) FROM t', 'SELECT CONVERT(t.x USING latin1) FROM t'),
   // パーサーは引用符の中身だけを値に入れるので、接頭辞を落とすと等価性の証明で同じ定数に見えていた
   different('2 進のリテラル b\'101\'（値は 5）', "SELECT t.id FROM t WHERE t.a = b'101'", 'SELECT t.id FROM t WHERE t.a = 101'),

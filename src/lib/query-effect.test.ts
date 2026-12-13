@@ -1235,6 +1235,45 @@ describe('小計の行を作る GROUP BY・BINARY・LATERAL', () => {
     expect(parsed.query.where?.children?.map((c) => c.label)).toEqual(["u.code LIKE BINARY 'A%'", "u.n = _binary'x'"]);
   });
 
+  it('_binary 以外の文字セットの指定子も値として読み、書いたとおりに表示する（列と別名に読まない）', () => {
+    const parsed = parseMySqlQuery(
+      "SELECT _utf8mb4 'abc' AS x, _latin1'a', _utf8mb4 X'41', _ascii 0x41 FROM users u WHERE u.n = _UTF8 /* c */ 'b'",
+    );
+    if (!parsed.success) throw new Error(parsed.error.message);
+    expect(parsed.query.columns.map((c) => [c.expression, c.alias])).toEqual([
+      ["_utf8mb4'abc'", 'x'],
+      ["_latin1'a'", undefined],
+      ["_utf8mb4 X'41'", undefined],
+      ['_ascii 0x41', undefined],
+    ]);
+    expect(parsed.query.where?.label).toBe("u.n = _UTF8'b'");
+  });
+
+  it('文字セットに無い名前の _foo と、バッククォートで囲んだ名前は、これまでどおり列として読む', () => {
+    const parsed = parseMySqlQuery("SELECT _foo 'a', `_utf8mb4` 'b' FROM users u");
+    if (!parsed.success) throw new Error(parsed.error.message);
+    expect(parsed.query.columns.map((c) => [c.expression, c.alias])).toEqual([
+      ['_foo', 'a'],
+      ['_utf8mb4', 'b'],
+    ]);
+  });
+
+  it('0b1010 はビットの値として表示する（0B1010 は MySQL でも列の名前）', () => {
+    const parsed = parseMySqlQuery('SELECT 0b1010 AS v, 0B11 FROM users u WHERE u.flags = 0b1');
+    if (!parsed.success) throw new Error(parsed.error.message);
+    expect(parsed.query.columns.map((c) => c.expression)).toEqual(['0b1010', '`0B11`']);
+    expect(parsed.query.where?.label).toBe('u.flags = 0b1');
+  });
+
+  it('文字列の後ろの COLLATE を表示から落とさない', () => {
+    const parsed = parseMySqlQuery(
+      "SELECT 'a' COLLATE utf8mb4_bin AS x, _utf8mb4'b' COLLATE utf8mb4_bin FROM users u WHERE u.n = \"c\" COLLATE utf8mb4_bin",
+    );
+    if (!parsed.success) throw new Error(parsed.error.message);
+    expect(parsed.query.columns.map((c) => c.expression)).toEqual(["'a' COLLATE utf8mb4_bin", "_utf8mb4'b' COLLATE utf8mb4_bin"]);
+    expect(parsed.query.where?.label).toBe('u.n = "c" COLLATE utf8mb4_bin');
+  });
+
   it('LATERAL の派生テーブルは、直積ではなく前の表の行ごとに作り直すと書く', () => {
     const sql = 'SELECT u.id FROM users u, LATERAL (SELECT o.id FROM orders o WHERE o.user_id = u.id LIMIT 1) x';
     expect(effectLines(sql).some((t) => t.startsWith('u の行ごとに x（派生テーブル） を作り直して組み合わせる'))).toBe(true);

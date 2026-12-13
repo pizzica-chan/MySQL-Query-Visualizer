@@ -54,6 +54,11 @@ export interface PreprocessResult {
   processedToOriginal: number[];
   /** 前処理で置き換えた関数名（大文字の仮の名前 → 元の名前）。表示では元の名前に戻す */
   renamedFunctions: Map<string, string>;
+  /**
+   * 前処理で引数の無い関数の呼び出しに置き換えた値（大文字の仮の関数名 → 表示する書き方）。
+   * パーサーが読めない `_utf8mb4'abc'` と `0b1010` を置き換える。表示では元の書き方に戻す
+   */
+  literalPlaceholders: Map<string, string>;
 }
 
 interface ProcessState {
@@ -485,6 +490,84 @@ function renameReservedAggregates(state: ProcessState, recorded: RecordedStarts)
   return renamed;
 }
 
+/**
+ * 文字セットの指定子に書ける名前。MySQL 8.4 の information_schema.CHARACTER_SETS の全件と、utf8mb3 の別名の utf8。
+ * MySQL はここに無い名前の `_foo'a'` を列の `_foo` として読む（どちらも MySQL 8.4 で確かめた）
+ */
+const CHARSET_INTRODUCER_RE =
+  /(?<![\w$.`@\u0080-\uFFFF])_(?:armscii8|ascii|big5|binary|cp1250|cp1251|cp1256|cp1257|cp850|cp852|cp866|cp932|dec8|eucjpms|euckr|gb18030|gb2312|gbk|geostd8|greek|hebrew|hp8|keybcs2|koi8r|koi8u|latin1|latin2|latin5|latin7|macce|macroman|sjis|swe7|tis620|ucs2|ujis|utf16|utf16le|utf32|utf8mb3|utf8mb4|utf8)(?![\w$\u0080-\uFFFF])/giu;
+
+/** `0b1010` のビットの値。`0B1010` は MySQL でも列の名前になる（MySQL 8.4 リファレンス 11.1.5 Bit-Value Literals） */
+const ZERO_B_BIT_LITERAL_RE = /(?<![\w$.`@\u0080-\uFFFF])0b[01]+(?![\w$\u0080-\uFFFF])/gu;
+
+/** 位置 pos から空白とコメントを読み飛ばした位置 */
+function skipSpaceAndComments(sql: string, pos: number): number {
+  let i = pos;
+  while (i < sql.length) {
+    if (/\s/.test(sql[i]!)) i += 1;
+    else if (sql.startsWith('/*', i) && sql[i + 2] !== '!') i = readBlockCommentEnd(sql, i);
+    else if (isDashLineCommentStart(sql, i)) i = readLineCommentEnd(sql, i);
+    else if (sql[i] === '#') i = readHashLineCommentEnd(sql, i);
+    else break;
+  }
+  return i;
+}
+
+/**
+ * 位置 pos から始まる、文字セットの指定子の後ろに書ける値（'abc'、"abc"、X'41'、b'101'、0x41、0b101）の終わり。
+ * 値でなければ null（MySQL 8.4 リファレンス 12.3.8 Character Set Introducers）
+ */
+function readIntroducedLiteralEnd(sql: string, pos: number): { end: number; quoted: boolean } | null {
+  const ch = sql[pos];
+  if (ch === "'" || ch === '"') return { end: readQuotedStringEnd(sql, pos, ch), quoted: true };
+  if ((ch === 'x' || ch === 'X' || ch === 'b' || ch === 'B') && sql[pos + 1] === "'") {
+    return { end: readQuotedStringEnd(sql, pos + 1, "'"), quoted: false };
+  }
+  const number = /^(?:0x[0-9A-Fa-f]+|0b[01]+)(?![\w$\u0080-\uFFFF])/u.exec(sql.slice(pos, pos + 200));
+  return number ? { end: pos + number[0].length, quoted: false } : null;
+}
+
+/**
+ * node-sql-parser が読めない値を、引数の無い関数の呼び出し（仮の名前）に置き換える。
+ * - 文字セットの指定子（`_utf8mb4'abc'`）。パーサーは `_binary` と `_latin1` の一部の形しか読めず、
+ *   ほかは `_utf8mb4` を列、'abc' を別名として読み、`AS` を続けると構文の誤りにする
+ * - `0b1010` のビットの値。パーサーは列の名前として読む
+ * 結果の行も SQL の作用も変えない（値はそのまま残り、表示では元の書き方に戻す）。
+ * 戻り値は大文字の仮の名前 → 表示する書き方
+ */
+function replaceUnreadableLiterals(state: ProcessState, recorded: RecordedStarts): Map<string, string> {
+  const placeholders = new Map<string, string>();
+  const masked = maskNonCode(state.sql);
+  const replacements: Array<{ start: number; end: number; display: string }> = [];
+  for (const match of masked.matchAll(CHARSET_INTRODUCER_RE)) {
+    const introducerEnd = match.index + match[0].length;
+    const literalStart = skipSpaceAndComments(state.sql, introducerEnd);
+    const literal = readIntroducedLiteralEnd(state.sql, literalStart);
+    if (!literal) continue;
+    const literalText = state.sql.slice(literalStart, literal.end);
+    replacements.push({
+      start: match.index,
+      end: literal.end,
+      display: `${match[0]}${literal.quoted ? '' : ' '}${literalText}`,
+    });
+  }
+  for (const match of masked.matchAll(ZERO_B_BIT_LITERAL_RE)) {
+    if (replacements.some((r) => match.index >= r.start && match.index < r.end)) continue;
+    replacements.push({ start: match.index, end: match.index + match[0].length, display: match[0] });
+  }
+  if (replacements.length === 0) return placeholders;
+  replacements.sort((a, b) => a.start - b.start);
+  const upperSql = state.sql.toUpperCase();
+  const withNames = replacements.map((replacement, index) => {
+    let name = `QV_LITERAL_${index}_`;
+    while (upperSql.includes(name)) name += '_';
+    placeholders.set(name, replacement.display);
+    return { ...replacement, text: `${name}()` };
+  });
+  for (const { start, end, text } of withNames.reverse()) spliceProcessed(state, start, end, text, recorded);
+  return placeholders;
+}
+
 const SET_CLAUSE_END_WORDS = new Set(['WHERE', 'ORDER', 'LIMIT']);
 
 /**
@@ -778,6 +861,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
 
   parenthesizeAggregateDistinct(state, recorded);
   const renamedFunctions = renameReservedAggregates(state, recorded);
+  const literalPlaceholders = replaceUnreadableLiterals(state, recorded);
   quoteNonAsciiIdentifiers(state, recorded);
 
   return {
@@ -791,6 +875,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     straightJoinHintOriginalSpans,
     processedToOriginal: state.processedToOriginal,
     renamedFunctions,
+    literalPlaceholders,
   };
 }
 
