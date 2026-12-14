@@ -698,8 +698,8 @@ function describeJoinJapanese(
   const sourcesText = sourceLabels.join('、');
   const right = tableName(join, tables, join.targetId);
   const left = sourceLabels.length === 1 ? sourceLabels[0]! : sourcesText;
-  // 表の説明文は実際の結合の種類で選ぶ。表示用の名前（NATURAL LEFT JOIN）で引くと、どの行にも当たらず、
-  // 行を残す側を示さない JOIN の説明になる（NATURAL LEFT JOIN と NATURAL RIGHT JOIN の説明から LEFT と RIGHT が消えていた）
+  // 結合の説明文は、実際の結合の種類（join.type）で選ぶ。表示用の名前（NATURAL LEFT JOIN）で引くと説明文に当たらず、
+  // 行を残す側を書かない JOIN の説明になる（NATURAL LEFT JOIN と NATURAL RIGHT JOIN の説明から LEFT と RIGHT が消えていた）
   const joinType = join.type;
   const condition = join.condition;
 

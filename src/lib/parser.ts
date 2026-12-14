@@ -2346,7 +2346,7 @@ const LIMIT_OPERAND_RE = /^\s*(?:\d+(?![\p{L}\p{N}_$.])|\?|:[\p{L}_][\p{L}\p{N}_
 /**
  * SQL パーサーが受け付けるが、MySQL では構文エラーになる書き方。受け付けると、MySQL では動かない SQL を
  * 「最大 -1 行」のように説明してしまう。
- * - LIMIT と OFFSET の値は、符号の無い整数（またはプリペアドステートメントの ?）に限る。
+ * - LIMIT と OFFSET の値は符号の無い整数（またはプリペアドステートメントの ?）に限る。
  *   -1・1.5・1+1・'1' は書けない。LIMIT を 2 回書くこともできない（MySQL 8.4 リファレンス 15.2.13 SELECT Statement）。
  *   本物の MySQL 8.0 で、LIMIT -1・LIMIT 1.5・LIMIT 1 LIMIT 2・LIMIT 1, -1・OFFSET 1.0 が構文エラー（1064）になることを確かめた
  * - `式::型` は PostgreSQL のキャスト。MySQL には無い（CAST(式 AS 型) と書く）
@@ -2371,7 +2371,7 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
       const operand = LIMIT_OPERAND_RE.exec(masked.slice(at));
       if (!operand) {
         const start = at + (masked.slice(at).length - masked.slice(at).trimStart().length);
-        return fail(start, Math.min(sql.length, start + 1), 'LIMIT と OFFSET には、符号の無い整数（0 以上）を書きます。MySQL では -1・1.5・式・文字列を書けません');
+        return fail(start, Math.min(sql.length, start + 1), 'LIMIT と OFFSET には符号の無い整数（0 以上）を書きます。MySQL では -1・1.5・式・文字列を書けません');
       }
       operands.push(operand[0]);
       at += operand[0].length;
@@ -2602,7 +2602,7 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   // 11.1.1 Numeric Literals: 整数部を省いた小数（.5）。直前が名前や数字なら、表の列の参照（t.5a）か小数の途中（1.5）なので除く
   { pattern: /(?<![\p{L}\p{N}_$`.])\.\d/gu, label: '整数部を省いた小数（.5）', hint: '0.5 と書くと解析できます' },
   // 14.8 String Functions: CHAR(N, … [USING charset_name])
-  { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット)の書き方' },
+  { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット) の書き方' },
   // 11.1.3 / 11.2.2 ODBC のエスケープ: {d '2020-01-01'}・{t …}・{ts …}
   { pattern: /\{\s*(?:d|t|ts)\b/giu, label: 'ODBC の日付・時刻のリテラル（{d \'…\'}）', hint: "DATE '2020-01-01' と書くと解析できます" },
   // 14.4.2 Comparison Functions and Operators: BETWEEN … AND … と IN (…) は、あとに比較演算子を続けて書ける

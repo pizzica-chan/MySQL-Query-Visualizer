@@ -202,13 +202,13 @@ describe('NATURAL LEFT JOIN と NATURAL RIGHT JOIN の作用説明', () => {
     return line.text;
   }
 
-  it.each(['NATURAL LEFT JOIN', 'NATURAL LEFT OUTER JOIN'])('%s は、左の表の行をすべて残すと書く', (join) => {
+  it.each(['NATURAL LEFT JOIN', 'NATURAL LEFT OUTER JOIN'])('%s は左の表の行をすべて残すと書く', (join) => {
     const text = joinScopeLine(`SELECT * FROM a ${join} b`);
     expect(text).toContain('a の行をすべて残し b を LEFT JOIN');
     expect(text).not.toContain('を満たす組み合わせのみ残る');
   });
 
-  it.each(['NATURAL RIGHT JOIN', 'NATURAL RIGHT OUTER JOIN'])('%s は、右の表の行をすべて残すと書く', (join) => {
+  it.each(['NATURAL RIGHT JOIN', 'NATURAL RIGHT OUTER JOIN'])('%s は右の表の行をすべて残すと書く', (join) => {
     const text = joinScopeLine(`SELECT * FROM a ${join} b`);
     expect(text).toContain('b の行をすべて残し a を RIGHT JOIN');
   });
