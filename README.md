@@ -195,7 +195,7 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - NULL 安全な等価演算子 `<=>` — SQL パーサーが読めないため、エラーにします
 - 中身が SQL として実行されるコメント `/*! … */`（`/*!80000 … */` のようにバージョンを付けた形も）— SQL パーサーが普通のコメントとして読み飛ばし、中に書いた条件が無い文として解析してしまうため、エラーにします
 - `||`（OR）と `XOR` を括弧なしで比較と並べる書き方（`a = 1 || b = 2`）— SQL パーサーが比較より先に結び付けて MySQL と違う意味になるため、エラーにします。`(a = 1) OR (b = 2)` のように括弧で囲むと解析できます
-- `COUNT (*)` のように、特別な構文を持つ組み込み関数（COUNT・MAX・SUM・NOW・DATE_SUB など 32 個）の名前と `(` の間に空白を入れる書き方 — MySQL の既定では書けないため、エラーにします。`sql_mode` に `IGNORE_SPACE` を入れていると書けますが、このツールは既定の動作に合わせます。`COUNT(*)` と空白なしで書くと解析できます
+- `sql_mode` を変えると書ける SQL はエラーにしません（`ONLY_FULL_GROUP_BY` を外したときの `SELECT DISTINCT a … ORDER BY b`、`IGNORE_SPACE` を入れたときの `COUNT (*)`、`HIGH_NOT_PRECEDENCE` を入れたときの `a = NOT (b)` など）。モードで意味が変わる書き方は、既定の `sql_mode` の意味で解析します。SQL パーサーが読めない書き方（`ANSI_QUOTES` の `"表"."列"`、`a = NOT b`、`NO_BACKSLASH_ESCAPES` の `'a\'`）は、未対応と書きます
 - SQL パーサーが読めない一部の書き方（`SUBSTRING(a FROM 2 FOR 3)`、`.5` のように 0 を省いた小数、WHERE の中の `BINARY a`、`SOUNDS LIKE` など）— 構文エラーとして位置を示します
 - ウィンドウ関数の専用説明
 - オプティマイザヒントコメント（`/*+ STRAIGHT_JOIN */` 等）

@@ -300,7 +300,10 @@ export function findExecutableComment(sql: string): { start: number; end: number
  * 閉じていない文字列（' と "）・バッククォート・ブロックコメントの開始位置。どれも閉じていれば null。
  * 読み取りの関数は閉じていないときも末尾の位置を返すので、閉じたかどうかはここで確かめ直す
  */
-export function findUnclosedLiteral(sql: string): { start: number; opener: "'" | '"' | '`' | '/*' } | null {
+export function findUnclosedLiteral(
+  sql: string,
+  { backslashEscapes = true }: { backslashEscapes?: boolean } = {},
+): { start: number; opener: "'" | '"' | '`' | '/*' } | null {
   let i = 0;
   while (i < sql.length) {
     const ch = sql[i];
@@ -325,8 +328,8 @@ export function findUnclosedLiteral(sql: string): { start: number; opener: "'" |
           j += 1;
           break;
         }
-        // バッククォートの中ではバックスラッシュは普通の文字
-        j += ch !== '`' && sql[j] === '\\' ? 2 : 1;
+        // バッククォートの中ではバックスラッシュは普通の文字。sql_mode の NO_BACKSLASH_ESCAPES では、文字列の中でも普通の文字
+        j += backslashEscapes && ch !== '`' && sql[j] === '\\' ? 2 : 1;
       }
       if (!closed) return { start: i, opener: ch };
       i = j;

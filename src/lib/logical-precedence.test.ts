@@ -88,16 +88,13 @@ describe('NOT (x) の後ろの比較と計算（MySQL 8.4 リファレンス 14.
     expect(sql.slice(span.start, span.end)).toBe('NOT (t.a IS NULL) = t.b');
   });
 
+  // 比較や計算の右側の NOT は、既定の MySQL では構文エラー。sql_mode に HIGH_NOT_PRECEDENCE を入れると書けて、
+  // NOT が比較や計算より先に結び付く（MySQL 8.4 で確かめた）。書ける設定があるので、エラーにせずその意味で読む
   it.each([
-    't.a = NOT (t.b)',
-    't.a + NOT (t.b) = 1',
-    't.a BETWEEN NOT (t.b) AND 3',
-    "t.a LIKE NOT ('x')",
-    '- NOT (t.a) = 1',
-  ])('MySQL で書けない %s はエラーにする', (condition) => {
-    const result = parseMySqlQuery(`SELECT t.a FROM t WHERE ${condition}`);
-    expect(result.success).toBe(false);
-    if (result.success) return;
-    expect(result.error.message).toContain('「NOT」は、比較や計算の右側に書けません');
+    ['t.a = NOT (t.b)', 't.a = NOT(t.b)'],
+    ['t.a + NOT (t.b) = 1', 't.a + NOT(t.b) = 1'],
+    ["t.a LIKE NOT ('x')", "t.a LIKE NOT('x')"],
+  ])('比較や計算の右側の WHERE %s は、NOT を先に求める', (condition, expected) => {
+    expect(whereOf(`SELECT t.a FROM t WHERE ${condition}`)).toBe(expected);
   });
 });

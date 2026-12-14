@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { DISTINCT_ORDER_BY_ACCEPTED, DISTINCT_ORDER_BY_ERRORS, DISTINCT_ORDER_BY_TABLES } from './fixtures/distinct-order-by-cases';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
+import { SQL_MODE_CASES, SQL_MODE_TABLES } from './fixtures/sql-mode-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
 import { parseMySqlQuery } from './parser';
 
@@ -134,19 +134,26 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     ).toEqual([]);
   }, 600_000);
 
-  it('DISTINCT の SELECT で、SELECT の列に無い列で並べ替える SQL を、このツールと同じく MySQL もエラーにする', () => {
+  // このツールは sql_mode を変えると書ける SQL をエラーにしない（fixtures/sql-mode-cases.ts）。
+  // 一覧の SQL が、既定の sql_mode ではエラーになり、そのモードでは実行できることを確かめる
+  it('sql_mode を変えると書ける SQL は、既定ではエラーになり、そのモードでは実行できる', () => {
     ensureMySql();
-    const setup = ['DROP TABLE IF EXISTS g1, g2;', ...DISTINCT_ORDER_BY_TABLES.map((sql) => `${sql};`)];
-    const statements = [
-      ...DISTINCT_ORDER_BY_ERRORS.map(([sql]) => ({ name: `エラー: ${sql}`, sql })),
-      ...DISTINCT_ORDER_BY_ACCEPTED.map((sql) => ({ name: `受け付ける: ${sql}`, sql })),
-    ];
-    const errors = new Map(runStatements(setup, statements).map((f) => [f.name, f.error]));
-    const mismatched = statements.filter((statement) => {
-      const error = errors.get(statement.name);
-      // 3065: ER_FIELD_IN_ORDER_NOT_SELECT
-      return statement.name.startsWith('エラー') ? !error?.startsWith('3065:') : error !== undefined;
+    const setup = ['DROP TABLE IF EXISTS g1, g2, t;', ...SQL_MODE_TABLES.map((sql) => `${sql};`)];
+    const statements: Statement[] = [];
+    SQL_MODE_CASES.forEach(({ sql, add, remove }, index) => {
+      // 「\」で終わる文字列は、既定では閉じず、後ろの文まで文字列として読むので、既定では実行しない
+      if (add !== 'NO_BACKSLASH_ESCAPES') {
+        statements.push({ name: `${index}: 既定に戻す`, sql: 'SET SESSION sql_mode = DEFAULT' }, { name: `${index}: 既定`, sql });
+      }
+      const mode = add ? `CONCAT(@@GLOBAL.sql_mode, ',${add}')` : `REPLACE(@@GLOBAL.sql_mode, '${remove}', '')`;
+      statements.push({ name: `${index}: モードを変える`, sql: `SET SESSION sql_mode = ${mode}` }, { name: `${index}: ${add ?? `${remove} を外す`}`, sql });
     });
-    expect(mismatched.map((s) => `${s.name}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
+    statements.push({ name: '既定に戻す', sql: 'SET SESSION sql_mode = DEFAULT' });
+    const errors = new Map(runStatements(setup, statements).map((f) => [f.name, f.error]));
+    const mismatched = statements.filter(({ name }) => {
+      if (/: (?:既定に戻す|モードを変える)$|^既定に戻す$/.test(name)) return errors.has(name);
+      return name.endsWith(': 既定') ? !errors.has(name) : errors.has(name);
+    });
+    expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
 });

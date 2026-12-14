@@ -58,7 +58,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 これまでの不具合の多くは、次のどれかを確かめずに直したことから出ている。直したら、報告する前に 1 つずつ確かめる。
 
-1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。`npm run check:mysql` が、ケース集の成功する SQL と、構文の見本と、下の部品の組み合わせの全件を、本物の MySQL 8.4 で実行する。
+1. **MySQL で書ける SQL か**。MySQL Reference Manual の構文と、その構文の説明にある制限を確かめる。どの sql_mode でも書けない形はエラーにする（`FULL JOIN` を受け付け、ケース集にも成功する SQL として載っていた）。ケース集に `expectSuccess: true` で足す SQL も、MySQL で動くかを確かめる。`npm run check:mysql` が、ケース集の成功する SQL と、構文の見本と、下の部品の組み合わせの全件を、本物の MySQL 8.4 で実行する。
 2. **前処理で取り除いたものを、作用説明から消していないか**。修飾子や句を取り除くときは、`REMOVED_MODIFIER_HANDLING`（sql-preprocess.ts）に扱いを書く。記録して作用説明に出すか、結果の行も SQL の作用も変えない理由を書く。`preprocess-removed.test.ts` が、取り除く修飾子のすべてに扱いが決まっていることと、出すと決めたものが作用説明に出ていることを確かめている（`UPDATE IGNORE` の IGNORE と、表の後ろの `PARTITION (…)` を黙って取り除いていた）。
 3. **SQL を渡して確かめたか**。作用説明のテストは、`ParsedQuery` を手で組み立てずに、`parseMySqlQuery` に SQL を渡して書く。説明の文を用意しても、パーサーがその SQL を読めず、文まで届かないことがある（`FOR SHARE` と `FOR UPDATE OF` の説明の文があったのに、構文エラーになっていた）。
 4. **同じ仕組みの、別の形でも試したか**。1 つの形で直したら、次の形も試す。
@@ -74,7 +74,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 ## 変更時に踏みやすい落とし穴
 
-- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、エラーにしている。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直し、比較や計算の右側の `NOT (x)`（MySQL では構文エラー）はエラーにしている。
+- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、エラーにしている。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直す。比較や計算の右側の `NOT (x)` は、sql_mode に HIGH_NOT_PRECEDENCE を入れると書けるので、パーサーの読みどおり NOT を先に求める。
 
 - **`parser.ts` はモジュールレベルの可変状態を持つ**（`nodeCounter` / `naturalJoinStarts` / `processedSqlForNatural` / `straightJoinHint*` / `embeddedSubqueryAsts` / `renamedFunctions` / `literalPlaceholders` / `maskedProcessed` / `maskedProcessedFor`）。`parseMySqlQuery` の先頭の `resetIds()` で毎回全消しする前提なので、解析を並行化したり再入させたりすると壊れる。変数を足したら、`resetIds()` とこの一覧の両方に足す。
 
@@ -115,7 +115,9 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 - **SQL パーサーは、文字列・数値・NULL・CASE 式・CAST・FROM 句のサブクエリに位置（`loc`）を返さない**。列の範囲は `fillMissingColumnSpans`、派生テーブルは `derivedTableSourceSpan` で補っている（parser.ts）。範囲や位置に頼る処理を足すときは、これらの形でもテストする。
 
-- **SQL パーサーは、MySQL では書けない SQL も受け付ける**（ON の無い `LEFT JOIN`、MySQL には無い `FULL JOIN` など）。受け付けたまま説明すると、MySQL では動かない SQL の作用を見せてしまう。新しい書き方に対応するときは、MySQL Reference Manual の構文で書けるかを確かめ、書けない形はエラーにする。
+- **SQL パーサーは、MySQL では書けない SQL も受け付ける**（ON の無い `LEFT JOIN`、MySQL には無い `FULL JOIN` など）。受け付けたまま説明すると、MySQL では動かない SQL の作用を見せてしまう。新しい書き方に対応するときは、MySQL Reference Manual の構文で書けるかを確かめ、どの sql_mode でも書けない形はエラーにする。
+
+- **sql_mode を変えると書ける SQL は、エラーにしない**。エラーにするのは、どの sql_mode でも MySQL が受け付けない SQL だけにする。既定の sql_mode ではエラーになっても、モードを変えると書ける SQL は受け付ける（ONLY_FULL_GROUP_BY を外したときの `SELECT DISTINCT a … ORDER BY b`、IGNORE_SPACE を入れたときの `COUNT (*)`、HIGH_NOT_PRECEDENCE を入れたときの `a = NOT (b)` など）。SQL パーサーが読めない書き方（ANSI_QUOTES の `"表"."列"` など）は、SQL の誤りとは言わずに未対応と書く。モードで意味が変わる書き方（`||`、`NOT (x) = b`、二重引用符の文字列）は、既定の sql_mode の意味で解析する。見つけた SQL は `src/lib/fixtures/sql-mode-cases.ts` に足す。`npm run check:mysql` が、既定の sql_mode ではエラーになり、そのモードでは実行できることを確かめる。
 
 - **作用説明に、SQL の結果についての説明（NULL の扱い・小計の行・行ロックなど）を足すときは、公式のリファレンスで確かめ、コードのコメントに出典を書く**。ページの文を文言どおりに確かめられないときは、確かめられた範囲だけを書き、コメントにもそう書く。
 

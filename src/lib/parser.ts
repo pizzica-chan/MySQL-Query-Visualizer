@@ -15,11 +15,9 @@ import {
   type ExprPiece,
   type ExprText,
 } from './expr-text';
-import { findDistinctOrderByOutsideSelect } from './distinct-order-by';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
 import {
   findMisboundLogicalOperator,
-  findMisplacedNotCall,
   fixLogicalOperatorPrecedence,
   fixNotCallPrecedence,
 } from './logical-precedence';
@@ -2187,15 +2185,6 @@ export function parseMySqlQuery(sql: string): ParseResult {
     });
     // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、MySQL の優先順位で組み直す
     fixLogicalOperatorPrecedence(ast);
-    const misplacedNot = findMisplacedNotCall(ast);
-    if (misplacedNot) {
-      return nodeError(
-        misplacedNot,
-        sql,
-        processedToInputForError,
-        '「NOT」は、比較や計算の右側に書けません。(NOT 式) のように括弧で囲んでください',
-      );
-    }
     // パーサーは NOT (x) = b を (NOT x) = b と読むので、MySQL と同じ NOT ((x) = b) に組み直す
     const maskedForNot = maskNonCode(preprocessed);
     fixNotCallPrecedence(ast, (notOffset) => {
@@ -2219,18 +2208,6 @@ export function parseMySqlQuery(sql: string): ParseResult {
             (misbound === '||' ? '。文字列を連結するつもりなら、CONCAT() で書いてください' : ''),
         },
       };
-    }
-    const unselected = findDistinctOrderByOutsideSelect(ast);
-    if (unselected) {
-      const column = typeof unselected.column === 'string' ? unselected.column : String(unselected.column?.expr?.value ?? '');
-      const name = unselected.table ? `${unselected.table}.${column}` : column;
-      return nodeError(
-        unselected,
-        sql,
-        processedToInputForError,
-        `「${name}」は SELECT の列に無いので、DISTINCT の SELECT では ORDER BY に書けません。` +
-          'MySQL の既定の設定（sql_mode の ONLY_FULL_GROUP_BY）では、エラーになります。この列を SELECT に足すか、SELECT に書いた列で並べ替えてください',
-      );
     }
     // 先頭 `;` などで astify が type を持たない空要素を返すことがある。文数に数えない
     const statements = (Array.isArray(ast) ? ast : [ast]).filter((statement) => statement?.type);
@@ -2452,17 +2429,6 @@ export function parseMySqlQuery(sql: string): ParseResult {
   }
 }
 
-/**
- * 名前と ( の間に空白を書けない組み込み関数（MySQL 8.4 リファレンス 11.2.5 Function Name Parsing and Resolution）。
- * 本物の MySQL 8.0 で、この 32 個だけが空白でエラーになり、AVG・CONCAT・IFNULL・IF などは空白があっても通ることを確かめた。
- * sql_mode の IGNORE_SPACE を有効にしていると書けるが、既定は無効なので、既定に合わせてエラーにする
- */
-const SPACE_SENSITIVE_FUNCTIONS = [
-  'ADDDATE', 'BIT_AND', 'BIT_OR', 'BIT_XOR', 'CAST', 'COUNT', 'CURDATE', 'CURTIME', 'DATE_ADD', 'DATE_SUB', 'EXTRACT',
-  'GROUP_CONCAT', 'MAX', 'MID', 'MIN', 'NOW', 'POSITION', 'SESSION_USER', 'STD', 'STDDEV', 'STDDEV_POP', 'STDDEV_SAMP',
-  'SUBDATE', 'SUBSTR', 'SUBSTRING', 'SUM', 'SYSDATE', 'SYSTEM_USER', 'TRIM', 'VARIANCE', 'VAR_POP', 'VAR_SAMP',
-];
-
 /** LIMIT と OFFSET の値に書ける形: 符号の無い整数、プリペアドステートメントの ? */
 const LIMIT_OPERAND_RE = /^\s*(?:\d+(?![\p{L}\p{N}_$.])|\?|:[\p{L}_][\p{L}\p{N}_$]*)/u;
 
@@ -2483,14 +2449,6 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
       error: { message: `${at.line} 行 ${at.column} 列: ${text}`, position: start, span: { start, end } },
     };
   };
-  // 特別な構文を持つ組み込み関数は、名前と ( の間に空白を書けない（sql_mode に IGNORE_SPACE が無いとき）。
-  // 空白があると MySQL は名前を関数として読まず、COUNT (*) は構文エラー、MAX (x) は「関数 MAX が無い」エラーになる。
-  // 受け付けると、MySQL では動かない SQL の作用を、集約として説明してしまう
-  const spaced = new RegExp(`(?<![\\p{L}\\p{N}_$.@])(${SPACE_SENSITIVE_FUNCTIONS.join('|')})(?=\\s+\\()`, 'iu').exec(masked);
-  if (spaced) {
-    const name = spaced[1]!.toUpperCase();
-    return fail(spaced.index, spaced.index + spaced[1]!.length, `「${name}」と「(」の間に空白は書けません。${name}( と続けて書いてください`);
-  }
   const cast = /::/.exec(masked);
   if (cast) {
     return fail(cast.index, cast.index + 2, '「::」（PostgreSQL のキャスト）は MySQL では書けません。CAST(式 AS 型) と書いてください');
@@ -2620,8 +2578,14 @@ function likelySyntaxErrorCause(
       const at = lineColumnAt(sql, unclosed.start);
       const what =
         unclosed.opener === '/*' ? 'コメント' : unclosed.opener === '`' ? 'バッククォートの名前' : '文字列';
+      // 「\」を普通の文字として読むと閉じる文字列（'a\'）。sql_mode に NO_BACKSLASH_ESCAPES を入れた MySQL では書けるので、
+      // 誤りとは言わず、読み方に対応していないと書く（MySQL 8.4 リファレンス 11.1.1 String Literals）
+      const noBackslashEscapes = what === '文字列' && findUnclosedLiteral(sql, { backslashEscapes: false }) === null;
       return {
-        message: `${at.line} 行 ${at.column} 列の「${unclosed.opener}」で始まる${what}が閉じていません`,
+        message: noBackslashEscapes
+          ? `${at.line} 行 ${at.column} 列の「${unclosed.opener}」で始まる文字列が閉じていません（「\\」と次の文字を組で読んだとき）。` +
+            'sql_mode に NO_BACKSLASH_ESCAPES を入れた MySQL では「\\」を 1 文字として読むので閉じますが、その読み方には対応していません'
+          : `${at.line} 行 ${at.column} 列の「${unclosed.opener}」で始まる${what}が閉じていません`,
         span: { start: unclosed.start, end: unclosed.start + unclosed.opener.length },
       };
     }
@@ -2789,6 +2753,13 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   { pattern: /\b(?:AND|OR|XOR)\b/giu, label: 'この位置の論理演算子（AND・OR・XOR）', hint: 'CASE WHEN … THEN 1 ELSE 0 END で書くと解析できます' },
   // 14.4.1 Logical Operators: AND と && は同じ。式のどこにでも書けるが、SQL パーサーは WHERE・ON・HAVING の条件の中でしか読めない
   { pattern: /&&/gu, label: 'この位置の「&&」', hint: 'AND と書くと解析できます' },
+  // 14.4.1 Operator Precedence: 比較や計算の右側の NOT（a = NOT b）は、既定の MySQL では構文エラーだが、sql_mode に
+  // HIGH_NOT_PRECEDENCE を入れると書ける（NOT が ! と同じく強く結び付く。MySQL 8.4 で確かめた）。SQL パーサーは括弧の無い NOT を読めない
+  {
+    pattern: /(?:<=>|<>|!=|<=|>=|=|<|>|\+|-|\*|\/|%|\b(?:DIV|MOD|LIKE)\b)\s*NOT\s+[^\s(),;]+/giu,
+    label: '比較や計算の右側の、括弧の無い「NOT」（a = NOT b）',
+    hint: '「!」で書くと解析できます（例: a = !b）',
+  },
   // OR と || は同じ（PIPES_AS_CONCAT が無いとき）。書ける位置は && と同じ
   { pattern: /\|\|/gu, label: 'この位置の「||」', hint: 'OR と書くと解析できます（文字列を連結するなら CONCAT() で書きます）' },
   // 15.2.15.1 Subqueries: (SELECT (col) FROM …) の列は括弧で囲める。WHERE の中のサブクエリで、SQL パーサーが読めない
@@ -2807,6 +2778,25 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   { pattern: /@[\p{L}\p{N}_$.]+\s*:=/giu, label: 'ユーザー変数への代入（@var := 式）' },
 ];
 
+/**
+ * pos より前にある、名前の位置に書いた二重引用符の語（"t"."a"、FROM "t"）。sql_mode に ANSI_QUOTES を入れた MySQL では、
+ * 二重引用符で囲んだ語は名前になる（MySQL 8.4 リファレンス 11.2 Schema Object Names）。既定では文字列なので、
+ * SQL パーサーはこの位置で読めなくなる
+ */
+function doubleQuotedNameBefore(sql: string, masked: string, pos: number): SourceSpan | null {
+  for (const match of sql.matchAll(/"(?:[^"\\]|\\.|"")*"/gu)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start > pos) break;
+    // 文字列やコメントの中の " ではなく、二重引用符の文字列そのもの（maskNonCode は文字列を空白にする）
+    if (masked[start] !== ' ' || /[^ \n]/.test(masked.slice(start, end))) continue;
+    const before = masked.slice(0, start).trimEnd();
+    const after = masked.slice(end).trimStart();
+    if (after.startsWith('.') || before.endsWith('.') || /\b(?:FROM|JOIN|UPDATE|INTO)$/iu.test(before)) return { start, end };
+  }
+  return null;
+}
+
 /** pos でエラーになったとき、pos を含む UNSUPPORTED_CONSTRUCTS の書き方 */
 function unsupportedConstructAt(sql: string, pos: number): { label: string; hint?: string; span: SourceSpan } | null {
   const masked = maskNonCode(sql);
@@ -2821,6 +2811,14 @@ function unsupportedConstructAt(sql: string, pos: number): { label: string; hint
   }
   const chained = chainedPredicateAt(sql, masked, pos);
   if (chained) return chained;
+  const quotedName = doubleQuotedNameBefore(sql, masked, pos);
+  if (quotedName) {
+    return {
+      label: '二重引用符で囲んだ名前（"表"."列"）',
+      hint: '名前はバッククォートで囲むと解析できます（例: `表`.`列`）',
+      span: quotedName,
+    };
+  }
   for (const { pattern, label, hint } of UNSUPPORTED_CONSTRUCTS) {
     for (const match of masked.matchAll(pattern)) {
       const span = { start: match.index, end: match.index + match[0].length };

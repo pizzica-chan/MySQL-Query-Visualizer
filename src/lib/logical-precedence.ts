@@ -168,41 +168,6 @@ export function fixNotCallPrecedence(root: unknown, openParenOffset: (notOffset:
   visit(root);
 }
 
-/**
- * MySQL では、NOT を比較や算術の右側（`a = NOT b`・`a + NOT b`・`- NOT a`・`BETWEEN NOT 1 AND 2`）に書けない（構文エラー）。
- * SQL パーサーは `NOT (x)` を関数の呼び出しとして読むので、この位置でも受け付けてしまう。見つけたら、その NOT の node を返す
- */
-export function findMisplacedNotCall(root: unknown): AstNode | null {
-  const seen = new WeakSet<object>();
-  let found: AstNode | null = null;
-  const visit = (value: unknown): void => {
-    if (found || !value || typeof value !== 'object' || seen.has(value)) return;
-    seen.add(value);
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    const node = value as AstNode;
-    if (isNonLogicalBinary(node)) {
-      const right = node.right as AstNode | undefined;
-      // BETWEEN の範囲は、2 つの値の expr_list
-      const operands = isNode(right) && right.type === 'expr_list' && /BETWEEN/i.test(String(node.operator)) ? (right.value as unknown[]) : [right];
-      const hit = operands.find(isBareNotCall);
-      if (hit) {
-        found = hit as AstNode;
-        return;
-      }
-    }
-    if (isNode(node) && node.type === 'unary_expr' && node.operator !== 'NOT' && isBareNotCall(node.expr)) {
-      found = node.expr as AstNode;
-      return;
-    }
-    for (const child of Object.values(node)) visit(child);
-  };
-  visit(root);
-  return found;
-}
-
 const COMPARISON_OR_ARITHMETIC =/^(?:=|<=>|<>|!=|<|<=|>|>=|\+|-|\*|\/|%|DIV|MOD|LIKE|NOT LIKE|REGEXP|NOT REGEXP|RLIKE|IS|IS NOT|IN|NOT IN)$/i;
 
 /**
