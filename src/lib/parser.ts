@@ -2549,11 +2549,39 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
     pattern: /\bOVER\s*\(\s*[\p{L}_$][\p{L}\p{N}_$]*\s+(?:ORDER\s+BY|PARTITION\s+BY|ROWS|RANGE)\b/giu,
     label: '名前付きウィンドウを引き継ぐ書き方（OVER (w ORDER BY …)）',
   },
+  // 11.1.1 Numeric Literals: 整数部を省いた小数（.5）。直前が名前や数字なら、表の列の参照（t.5a）か小数の途中（1.5）なので除く
+  { pattern: /(?<![\p{L}\p{N}_$`.])\.\d/gu, label: '整数部を省いた小数（.5）', hint: '0.5 と書くと解析できます' },
+  // 14.8 String Functions: CHAR(N, … [USING charset_name])
+  { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット)の書き方' },
+  // 11.1.3 / 11.2.2 ODBC のエスケープ: {d '2020-01-01'}・{t …}・{ts …}
+  { pattern: /\{\s*(?:d|t|ts)\b/giu, label: 'ODBC の日付・時刻のリテラル（{d \'…\'}）', hint: "DATE '2020-01-01' と書くと解析できます" },
+  // 14.4.2 Comparison Functions and Operators: BETWEEN … AND … と IN (…) は、あとに比較演算子を続けて書ける
+  {
+    pattern: /\bBETWEEN\s+[^()]*?\s+AND\s+[\p{L}\p{N}_$.@]+\s*(?:<=>|<>|!=|<=|>=|=|<|>)/giu,
+    label: 'BETWEEN … AND … の結果をさらに比較する書き方',
+    hint: '(a BETWEEN 1 AND 2) = 1 のように括弧で囲むと解析できます',
+  },
+  {
+    pattern: /\bIN\s*\((?:[^()]|\([^()]*\))*\)\s*(?:<=>|<>|!=|<=|>=|=|<|>)/giu,
+    label: 'IN (…) の結果をさらに比較する書き方',
+    hint: '(a IN (1, 2)) = 1 のように括弧で囲むと解析できます',
+  },
+  // 11.4 User-Defined Variables: @var := expr
+  { pattern: /@[\p{L}\p{N}_$.]+\s*:=/giu, label: 'ユーザー変数への代入（@var := 式）' },
 ];
 
 /** pos でエラーになったとき、pos を含む UNSUPPORTED_CONSTRUCTS の書き方 */
 function unsupportedConstructAt(sql: string, pos: number): { label: string; hint?: string; span: SourceSpan } | null {
   const masked = maskNonCode(sql);
+  // 隣り合う文字列リテラル（'a' 'b'）は、MySQL では 1 つの文字列になる（11.1.1 String Literals）。
+  // 文字列は masked で空白にされるので、パターンでは探せず、元の SQL の引用符で決める
+  if (/['"]/.test(sql[pos] ?? '') && masked[pos] === ' ') {
+    let before = pos - 1;
+    while (before >= 0 && /\s/.test(sql[before]!)) before -= 1;
+    if (before >= 0 && /['"]/.test(sql[before]!) && masked[before] === ' ') {
+      return { label: '隣り合う文字列リテラル（\'a\' \'b\'）', hint: "CONCAT('a', 'b') と書くと解析できます", span: { start: pos, end: pos + 1 } };
+    }
+  }
   for (const { pattern, label, hint } of UNSUPPORTED_CONSTRUCTS) {
     for (const match of masked.matchAll(pattern)) {
       const span = { start: match.index, end: match.index + match[0].length };
