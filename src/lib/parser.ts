@@ -15,6 +15,7 @@ import {
   type ExprPiece,
   type ExprText,
 } from './expr-text';
+import { findDistinctOrderByOutsideSelect } from './distinct-order-by';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
 import {
   findMisboundLogicalOperator,
@@ -2218,6 +2219,18 @@ export function parseMySqlQuery(sql: string): ParseResult {
             (misbound === '||' ? '。文字列を連結するつもりなら、CONCAT() で書いてください' : ''),
         },
       };
+    }
+    const unselected = findDistinctOrderByOutsideSelect(ast);
+    if (unselected) {
+      const column = typeof unselected.column === 'string' ? unselected.column : String(unselected.column?.expr?.value ?? '');
+      const name = unselected.table ? `${unselected.table}.${column}` : column;
+      return nodeError(
+        unselected,
+        sql,
+        processedToInputForError,
+        `「${name}」は SELECT の列に無いので、DISTINCT の SELECT では ORDER BY に書けません。` +
+          'MySQL の既定の設定（sql_mode の ONLY_FULL_GROUP_BY）では、エラーになります。この列を SELECT に足すか、SELECT に書いた列で並べ替えてください',
+      );
     }
     // 先頭 `;` などで astify が type を持たない空要素を返すことがある。文数に数えない
     const statements = (Array.isArray(ast) ? ast : [ast]).filter((statement) => statement?.type);

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { DISTINCT_ORDER_BY_ACCEPTED, DISTINCT_ORDER_BY_ERRORS, DISTINCT_ORDER_BY_TABLES } from './fixtures/distinct-order-by-cases';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
@@ -131,5 +132,21 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(
       accepted.map((s) => `${s.name}\n    ${s.sql}\n    → このツール: ${s.message}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`),
     ).toEqual([]);
+  }, 600_000);
+
+  it('DISTINCT の SELECT で、SELECT の列に無い列で並べ替える SQL を、このツールと同じく MySQL もエラーにする', () => {
+    ensureMySql();
+    const setup = ['DROP TABLE IF EXISTS g1, g2;', ...DISTINCT_ORDER_BY_TABLES.map((sql) => `${sql};`)];
+    const statements = [
+      ...DISTINCT_ORDER_BY_ERRORS.map(([sql]) => ({ name: `エラー: ${sql}`, sql })),
+      ...DISTINCT_ORDER_BY_ACCEPTED.map((sql) => ({ name: `受け付ける: ${sql}`, sql })),
+    ];
+    const errors = new Map(runStatements(setup, statements).map((f) => [f.name, f.error]));
+    const mismatched = statements.filter((statement) => {
+      const error = errors.get(statement.name);
+      // 3065: ER_FIELD_IN_ORDER_NOT_SELECT
+      return statement.name.startsWith('エラー') ? !error?.startsWith('3065:') : error !== undefined;
+    });
+    expect(mismatched.map((s) => `${s.name}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
 });
