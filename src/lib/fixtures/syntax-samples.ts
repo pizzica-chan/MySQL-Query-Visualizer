@@ -104,6 +104,12 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'BETWEEN の結果の比較', sql: 'SELECT a FROM t1 WHERE a BETWEEN 1 AND 2 = 1' },
   { name: 'IN の結果の比較', sql: 'SELECT a FROM t1 WHERE a IN (1, 2) = 1' },
   { name: 'ユーザー変数への代入', sql: 'SELECT (@v := a) FROM t1' },
+  { name: 'SELECT 項目の BINARY と別名', sql: 'SELECT BINARY a AS z FROM t1' },
+  { name: 'ORDER BY の中の AND', sql: 'SELECT a FROM t1 ORDER BY a >= 1 AND b <= 2' },
+  { name: 'GROUP BY の中の OR', sql: 'SELECT a FROM t1 GROUP BY a = 1 OR b = 2' },
+  { name: 'IN の項目の AND', sql: 'SELECT a FROM t1 WHERE a IN (a >= 1 AND b <= 2, 1)' },
+  { name: 'UPDATE の SET の値の OR', sql: 'UPDATE t1 SET a = a = 1 OR b = 2' },
+  { name: '括弧で囲んだサブクエリから始まる WHERE のサブクエリ', sql: 'SELECT a FROM t1 WHERE a = (SELECT (SELECT MAX(x) FROM o WHERE o.k = t1.k) FROM o LIMIT 1)' },
   { name: '-- と # と /* */ のコメント', sql: 'SELECT a -- first\n, b # second\nFROM t1 /* third */' },
   // 15.2.17 UPDATE・15.2.2 DELETE
   { name: 'UPDATE LOW_PRIORITY IGNORE と ORDER BY・LIMIT', sql: 'UPDATE LOW_PRIORITY IGNORE t1 SET a = a + 1 ORDER BY id DESC LIMIT 10' },
