@@ -197,6 +197,24 @@ WHERE a.deleted_at IS NULL AND b.score > 0`,
     expectSuccess: false,
     errorContains: 'FULL JOIN は、MySQL では書けません',
   },
+  ...(
+    [
+      ['LIMIT の値が負', 'SELECT a.id FROM t a LIMIT -1', '符号の無い整数'],
+      ['LIMIT の値が小数', 'SELECT a.id FROM t a LIMIT 1.5', '符号の無い整数'],
+      ['LIMIT の OFFSET が負', 'SELECT a.id FROM t a LIMIT 1 OFFSET -2', '符号の無い整数'],
+      ['LIMIT のカンマの後ろが負', 'SELECT a.id FROM t a LIMIT 1, -1', '符号の無い整数'],
+      ['UPDATE の LIMIT が負', 'UPDATE t SET a = 1 LIMIT -1', '符号の無い整数'],
+      ['DELETE の LIMIT が小数', 'DELETE FROM t LIMIT 1.5', '符号の無い整数'],
+      ['LIMIT を 2 回', 'SELECT a.id FROM t a LIMIT 1 LIMIT 2', '1 回しか書けません'],
+      ['PostgreSQL のキャスト（::）', 'SELECT a.id FROM t a WHERE a.x::int = 1', 'PostgreSQL のキャスト'],
+    ] as const
+  ).map(([what, sql, errorContains]) => ({
+    name: `MySQL では構文エラーになる形（${what}）はエラーにする`,
+    category: 'error' as const,
+    sql,
+    expectSuccess: false,
+    errorContains,
+  })),
   {
     name: '深くネストした WHERE（AND/OR/NOT）',
     category: 'complex',

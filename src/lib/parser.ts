@@ -2106,6 +2106,8 @@ export function parseMySqlQuery(sql: string): ParseResult {
     fixLogicalOperatorPrecedence(ast);
     const misplaced = misplacedFunctionError(ast, sql, processedToInputForError);
     if (misplaced) return misplaced;
+    const notMySql = notMySqlSyntaxError(sql);
+    if (notMySql) return notMySql;
     const misbound = findMisboundLogicalOperator(ast);
     if (misbound) {
       return {
@@ -2336,6 +2338,54 @@ export function parseMySqlQuery(sql: string): ParseResult {
       },
     };
   }
+}
+
+/** LIMIT と OFFSET の値に書ける形: 符号の無い整数、プリペアドステートメントの ? */
+const LIMIT_OPERAND_RE = /^\s*(?:\d+(?![\p{L}\p{N}_$.])|\?|:[\p{L}_][\p{L}\p{N}_$]*)/u;
+
+/**
+ * SQL パーサーが受け付けるが、MySQL では構文エラーになる書き方。受け付けると、MySQL では動かない SQL を
+ * 「最大 -1 行」のように説明してしまう。
+ * - LIMIT と OFFSET の値は、符号の無い整数（またはプリペアドステートメントの ?）に限る。
+ *   -1・1.5・1+1・'1' は書けない。LIMIT を 2 回書くこともできない（MySQL 8.4 リファレンス 15.2.13 SELECT Statement）。
+ *   本物の MySQL 8.0 で、LIMIT -1・LIMIT 1.5・LIMIT 1 LIMIT 2・LIMIT 1, -1・OFFSET 1.0 が構文エラー（1064）になることを確かめた
+ * - `式::型` は PostgreSQL のキャスト。MySQL には無い（CAST(式 AS 型) と書く）
+ */
+function notMySqlSyntaxError(sql: string): ParseResult | null {
+  const masked = maskNonCode(sql);
+  const fail = (start: number, end: number, text: string): ParseResult => {
+    const at = lineColumnAt(sql, start);
+    return {
+      success: false,
+      error: { message: `${at.line} 行 ${at.column} 列: ${text}`, position: start, span: { start, end } },
+    };
+  };
+  const cast = /::/.exec(masked);
+  if (cast) {
+    return fail(cast.index, cast.index + 2, '「::」（PostgreSQL のキャスト）は MySQL では書けません。CAST(式 AS 型) と書いてください');
+  }
+  for (const match of masked.matchAll(/\bLIMIT\b/giu)) {
+    let at = match.index + match[0].length;
+    const operands: string[] = [];
+    for (let count = 0; count < 2; count += 1) {
+      const operand = LIMIT_OPERAND_RE.exec(masked.slice(at));
+      if (!operand) {
+        const start = at + (masked.slice(at).length - masked.slice(at).trimStart().length);
+        return fail(start, Math.min(sql.length, start + 1), 'LIMIT と OFFSET には、符号の無い整数（0 以上）を書きます。MySQL では -1・1.5・式・文字列を書けません');
+      }
+      operands.push(operand[0]);
+      at += operand[0].length;
+      const next = /^\s*(,|\bOFFSET\b)/iu.exec(masked.slice(at));
+      if (!next || count === 1) break;
+      at += next[0].length;
+    }
+    const repeated = /^\s*LIMIT\b/iu.exec(masked.slice(at));
+    if (repeated) {
+      const start = at + repeated[0].length - 5;
+      return fail(start, start + 5, 'LIMIT は 1 つの文に 1 回しか書けません');
+    }
+  }
+  return null;
 }
 
 /**
