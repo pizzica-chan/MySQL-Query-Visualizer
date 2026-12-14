@@ -207,6 +207,12 @@ WHERE a.deleted_at IS NULL AND b.score > 0`,
       ['DELETE の LIMIT が小数', 'DELETE FROM t LIMIT 1.5', '符号の無い整数'],
       ['LIMIT を 2 回', 'SELECT a.id FROM t a LIMIT 1 LIMIT 2', '1 回しか書けません'],
       ['PostgreSQL のキャスト（::）', 'SELECT a.id FROM t a WHERE a.x::int = 1', 'PostgreSQL のキャスト'],
+      ['IN の左に式が無い', 'SELECT a.id FROM t a WHERE IN (1, 2)', 'IN の左に'],
+      ['AND の後ろの IN の左に式が無い', 'SELECT a.id FROM t a WHERE a.x = 1 AND NOT IN (1, 2)', 'IN の左に'],
+      ['削除するテーブルの間にカンマが無い', 'DELETE u o FROM users u JOIN orders o ON o.user_id = u.id', 'カンマで区切って'],
+      ['削除するテーブルを FROM の前に書く DELETE の LIMIT', 'DELETE t FROM t WHERE t.id = 1 LIMIT 5', 'ORDER BY と LIMIT を書けません'],
+      ['削除するテーブルを FROM の前に書く DELETE の ORDER BY', 'DELETE x FROM t x WHERE x.id = 1 ORDER BY x.id', 'ORDER BY と LIMIT を書けません'],
+      ['DELETE … USING の LIMIT', 'DELETE FROM t USING t WHERE t.id = 1 LIMIT 5', 'ORDER BY と LIMIT を書けません'],
     ] as const
   ).map(([what, sql, errorContains]) => ({
     name: `MySQL では構文エラーになる形（${what}）はエラーにする`,

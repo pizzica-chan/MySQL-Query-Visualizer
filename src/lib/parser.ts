@@ -2364,6 +2364,21 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
   if (cast) {
     return fail(cast.index, cast.index + 2, '「::」（PostgreSQL のキャスト）は MySQL では書けません。CAST(式 AS 型) と書いてください');
   }
+  // IN の左に式が無い（`WHERE IN (1, 2)`）。SQL パーサーは IN という名前の関数の呼び出しとして読む。
+  // IN は予約語なので、MySQL では関数の名前にできず、構文エラーになる（本物の MySQL 8.0 で確かめた）
+  const missingLeft = /(?:\b(?:WHERE|AND|OR|XOR|ON|HAVING|WHEN|THEN|ELSE)\s+|[(,]\s*)(?:NOT\s+)?IN\s*\(/iu.exec(masked);
+  if (missingLeft) {
+    const start = missingLeft.index + missingLeft[0].search(/\bIN\s*\($/iu);
+    return fail(start, start + 2, 'IN の左に、比べる式がありません。例: WHERE a IN (1, 2)');
+  }
+  // 削除するテーブルを複数書くときは、カンマで区切る（`DELETE u o FROM …` は構文エラー）
+  const deleteTargets = new RegExp(`\\bDELETE\\s+${DELETE_MODIFIERS_RE}${NOT_DELETE_TARGET}([^]*?)\\bFROM\\b`, 'iu').exec(masked);
+  if (deleteTargets && /[\p{L}\p{N}_$*]\s+[\p{L}\p{N}_$]/u.test(deleteTargets[1]!)) {
+    const base = deleteTargets.index + deleteTargets[0].length - 'FROM'.length - deleteTargets[1]!.length;
+    const gap = /[\p{L}\p{N}_$*]\s+(?=[\p{L}\p{N}_$])/u.exec(deleteTargets[1]!)!;
+    const at = base + gap.index + 1;
+    return fail(at, at + 1, '削除するテーブルを複数書くときは、カンマで区切ってください（例: DELETE a, b FROM …）');
+  }
   for (const match of masked.matchAll(/\bLIMIT\b/giu)) {
     let at = match.index + match[0].length;
     const operands: string[] = [];
@@ -2388,13 +2403,26 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
   return null;
 }
 
+const DELETE_MODIFIERS_RE = '(?:(?:LOW_PRIORITY|QUICK|IGNORE)\\s+)*';
+const NOT_DELETE_TARGET = '(?!(?:FROM|LOW_PRIORITY|QUICK|IGNORE)\\b)';
+const MULTI_TABLE_DELETE_TARGETS_RE = new RegExp(`\\bDELETE\\s+${DELETE_MODIFIERS_RE}${NOT_DELETE_TARGET}[^\\s]`, 'iu');
+const MULTI_TABLE_DELETE_USING_RE = new RegExp(`\\bDELETE\\s+${DELETE_MODIFIERS_RE}FROM\\s+[\\p{L}\\p{N}_$.,\\s*]+?\\bUSING\\b`, 'iu');
+
+/** DELETE の書き方が複数のテーブル用か（`DELETE t FROM …` と `DELETE FROM t USING …`）。`DELETE FROM t …` は単一のテーブル用 */
+function usesMultiTableDeleteSyntax(sql: string): boolean {
+  const masked = maskNonCode(sql);
+  return MULTI_TABLE_DELETE_TARGETS_RE.test(masked) || MULTI_TABLE_DELETE_USING_RE.test(masked);
+}
+
 /**
  * 複数のテーブルを使う UPDATE と DELETE には、ORDER BY と LIMIT を書けない（MySQL 8.4 リファレンス 15.2.17、15.2.2）。
  * SQL パーサーはそのまま読むので、MySQL では実行できない文を「最大 500 行を更新」のように説明してしまう。
- * テーブルが 1 つの `DELETE t FROM t … LIMIT 1` は、エラーになるかをリファレンスで確かめられないので、そのまま通す
+ * DELETE は、書き方が複数のテーブル用（削除するテーブルを DELETE の直後か USING の前に書く形）なら、
+ * テーブルが 1 つの `DELETE t FROM t … LIMIT 1` も構文エラーになる。本物の MySQL 8.0 で確かめた（1064）。
+ * `DELETE FROM t … LIMIT 1` は書ける
  */
 function multiTableOrderLimitError(query: ParsedQuery, sql: string): ParseResult | null {
-  if (query.tables.length < 2) return null;
+  if (query.tables.length < 2 && !usesMultiTableDeleteSyntax(sql)) return null;
   const clause = query.orderBy.length > 0 ? 'ORDER BY' : query.limit ? 'LIMIT' : null;
   if (!clause) return null;
   const span = clause === 'ORDER BY' ? query.orderBy[0]?.sourceSpan : query.limitSpan;
@@ -2402,7 +2430,11 @@ function multiTableOrderLimitError(query: ParsedQuery, sql: string): ParseResult
   return {
     success: false,
     error: {
-      message: `${at ? `${at.line} 行 ${at.column} 列: ` : ''}複数のテーブルを使う ${query.statementType} には、ORDER BY と LIMIT を書けません。MySQL では実行するとエラーになります`,
+      message:
+        `${at ? `${at.line} 行 ${at.column} 列: ` : ''}` +
+        (query.tables.length < 2
+          ? '削除するテーブルを DELETE の直後や USING の前に書く形には、ORDER BY と LIMIT を書けません'
+          : `複数のテーブルを使う ${query.statementType} には、ORDER BY と LIMIT を書けません。MySQL では実行するとエラーになります`),
       ...(span ? { position: span.start, span } : {}),
     },
   };
