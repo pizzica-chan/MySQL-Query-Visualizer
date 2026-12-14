@@ -185,3 +185,27 @@ describe('IS NOT で終わる SQL', () => {
     expect(errorOf('SELECT e.id FROM emp e WHERE e.x IS').message).toBe('1 行 34 列の「IS」の後ろに NULL などがありません');
   });
 });
+
+describe('空白のように見えて SQL の区切りにならない文字', () => {
+  // MySQL は U+0080〜U+FFFF を名前の文字として読むので、NBSP などは前後の語とつながる（MySQL 8.4 リファレンス 11.2）
+  it.each([
+    ['NBSP', ' ', 'U+00A0'],
+    ['幅の無い空白', '​', 'U+200B'],
+    ['細い空白', ' ', 'U+2009'],
+    ['狭い NBSP', ' ', 'U+202F'],
+  ])('%s が区切りの位置にあれば、その位置と文字を案内する', (_name, ch, code) => {
+    const sql = `SELECT a.id${ch}FROM a WHERE a.x = 1`;
+    const result = parseMySqlQuery(sql);
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.message).toContain(code);
+    expect(result.error.message).toContain('1 行 12 列');
+    expect(sql.slice(result.error.span!.start, result.error.span!.end)).toBe(ch);
+  });
+
+  it('文字列・コメント・バッククォートの名前の中にあるなら、誤りにしない', () => {
+    expect(parseMySqlQuery("SELECT a.id FROM a WHERE a.n = 'x y'").success).toBe(true);
+    expect(parseMySqlQuery('SELECT a.id /* x y */ FROM a').success).toBe(true);
+    expect(parseMySqlQuery('SELECT `a b`.id FROM a `a b`').success).toBe(true);
+  });
+});
