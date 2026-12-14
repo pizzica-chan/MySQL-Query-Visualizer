@@ -191,3 +191,31 @@ describe('NATURAL JOIN', () => {
     expect(result.query.joins).toHaveLength(0);
   });
 });
+
+describe('NATURAL LEFT JOIN と NATURAL RIGHT JOIN の作用説明', () => {
+  function joinScopeLine(sql: string): string {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    const lines = buildQueryEffect(result.query, 'japanese').sections.flatMap((s) => s.lines ?? []);
+    const line = lines.find((l) => l.text.includes('NATURAL JOIN'));
+    if (!line) throw new Error(lines.map((l) => l.text).join('\n'));
+    return line.text;
+  }
+
+  it.each(['NATURAL LEFT JOIN', 'NATURAL LEFT OUTER JOIN'])('%s は、左の表の行をすべて残すと書く', (join) => {
+    const text = joinScopeLine(`SELECT * FROM a ${join} b`);
+    expect(text).toContain('a の行をすべて残し b を LEFT JOIN');
+    expect(text).not.toContain('を満たす組み合わせのみ残る');
+  });
+
+  it.each(['NATURAL RIGHT JOIN', 'NATURAL RIGHT OUTER JOIN'])('%s は、右の表の行をすべて残すと書く', (join) => {
+    const text = joinScopeLine(`SELECT * FROM a ${join} b`);
+    expect(text).toContain('b の行をすべて残し a を RIGHT JOIN');
+  });
+
+  it('結合の途中にある NATURAL LEFT JOIN も、行を残す側を書く', () => {
+    const text = joinScopeLine('SELECT * FROM a JOIN b ON a.id = b.aid NATURAL LEFT JOIN c');
+    expect(text).toContain('LEFT JOIN');
+    expect(text).not.toContain('を満たす組み合わせのみ残る');
+  });
+});
