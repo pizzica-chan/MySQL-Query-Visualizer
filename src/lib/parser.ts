@@ -16,7 +16,12 @@ import {
   type ExprText,
 } from './expr-text';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
-import { findMisboundLogicalOperator, fixLogicalOperatorPrecedence } from './logical-precedence';
+import {
+  findMisboundLogicalOperator,
+  findMisplacedNotCall,
+  fixLogicalOperatorPrecedence,
+  fixNotCallPrecedence,
+} from './logical-precedence';
 import {
   displayIdentifier,
   findExecutableComment,
@@ -407,8 +412,18 @@ function exprToTextCore(node: any): ExprText {
           x`${exprToText(node.left)} ${node.operator} ${exprToText(betweenBounds[0])} AND ${exprToText(betweenBounds[1])}`,
         );
       }
+      // IN の値の並びには parentheses が付かないので、括弧を書き足す。落とすと `IF(a IN (1, 2), 1, 0)` が
+      // `IF(a IN 1, 2, 1, 0)` になり、引数の数まで違って見える。サブクエリ 1 つなら、要約が括弧付きなので足さない
+      const inValues =
+        /^(?:NOT\s+)?IN$/i.test(String(node.operator ?? '')) && node.right?.type === 'expr_list' && !node.right.parentheses
+          ? toArray<any>(node.right.value)
+          : null;
+      const right =
+        inValues && !(inValues.length === 1 && extractSubquerySelectAst(inValues[0]))
+          ? x`(${joinExpr(inValues.map((a: any) => exprToText(a)), ', ')})`
+          : exprToText(node.right);
       // ESCAPE を落とすと LIKE の意味が変わって見える
-      return wrap(x`${exprToText(node.left)} ${node.operator} ${exprToText(node.right)}${formatEscapeClause(node)}`);
+      return wrap(x`${exprToText(node.left)} ${node.operator} ${right}${formatEscapeClause(node)}`);
     }
     case 'unary_expr':
       return wrap(x`${node.operator} ${exprToText(node.expr)}`);
@@ -424,6 +439,8 @@ function exprToTextCore(node: any): ExprText {
       const args = formatFunctionArgs(extractFunctionArgs(node), fnName);
       // `a > ALL (SELECT …)` や `EXISTS (SELECT …)`。サブクエリの要約は括弧付きなので、関数の括弧を重ねない
       if (/^(?:ALL|ANY|SOME|EXISTS)$/.test(fnName) && /^\(SELECT .*\)$/.test(args.text)) return x`${fnName} ${args}`;
+      // `(NOT (a)) = b` の括弧。落とすと `NOT(a) = b` になり、MySQL では NOT (a = b) と読む形に見える
+      if (fnName === 'NOT') return wrap(x`${fnName}(${args})`);
       return x`${fnName}(${args})${formatOverClause(node.over)}`;
     }
     case 'aggr_func': {
@@ -2005,7 +2022,11 @@ function notMySqlExpressionError(ast: any, sql: string, processedToInput: number
   };
   const found = visit(ast);
   if (!found) return null;
-  const { node, message } = found;
+  return nodeError(found.node, sql, processedToInput, found.message);
+}
+
+/** AST の node の位置を示して、message のエラーにする */
+function nodeError(node: any, sql: string, processedToInput: number[], message: string): ParseResult {
   const start = processedToInput[node.loc?.start?.offset ?? -1];
   const last = processedToInput[(node.loc?.end?.offset ?? 0) - 1];
   if (start === undefined || last === undefined) return { success: false, error: { message } };
@@ -2165,6 +2186,21 @@ export function parseMySqlQuery(sql: string): ParseResult {
     });
     // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、MySQL の優先順位で組み直す
     fixLogicalOperatorPrecedence(ast);
+    const misplacedNot = findMisplacedNotCall(ast);
+    if (misplacedNot) {
+      return nodeError(
+        misplacedNot,
+        sql,
+        processedToInputForError,
+        '「NOT」は、比較や計算の右側に書けません。(NOT 式) のように括弧で囲んでください',
+      );
+    }
+    // パーサーは NOT (x) = b を (NOT x) = b と読むので、MySQL と同じ NOT ((x) = b) に組み直す
+    const maskedForNot = maskNonCode(preprocessed);
+    fixNotCallPrecedence(ast, (notOffset) => {
+      const open = maskedForNot.indexOf('(', notOffset);
+      return open < 0 ? null : open;
+    });
     const misplaced = misplacedFunctionError(ast, sql, processedToInputForError);
     if (misplaced) return misplaced;
     const notMySql = notMySqlSyntaxError(sql);
@@ -2714,7 +2750,12 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   // 14.8 String Functions: expr1 SOUNDS LIKE expr2 は SOUNDEX(expr1) = SOUNDEX(expr2) と同じ
   { pattern: /\bSOUNDS\s+LIKE\b/giu, label: '「SOUNDS LIKE」', hint: 'SOUNDEX(式1) = SOUNDEX(式2) と書くと解析できます' },
   // 14.10 Cast Functions and Operators: BINARY expr は CAST(expr AS BINARY) と同じ
-  { pattern: /\bBINARY\s+[\p{L}\p{N}_$]+(?:\s+AS\b)?/giu, label: '「BINARY」演算子', hint: 'CAST(式 AS BINARY) と書くと解析できます' },
+  // SELECT の列では、パーサーは BINARY の後ろの比較演算子か AS でエラーにする
+  {
+    pattern: /\bBINARY\s+[\p{L}\p{N}_$]+(?:\s+AS\b|\s*(?:<=>|<>|!=|<=|>=|=|<|>))?/giu,
+    label: '「BINARY」演算子',
+    hint: 'CAST(式 AS BINARY) と書くと解析できます',
+  },
   // 14.8 String Functions: SUBSTRING(str FROM pos FOR len) は SUBSTRING(str, pos, len) と同じ
   {
     pattern: /\b(?:SUBSTRING|SUBSTR|MID)\s*\([^()]*?\bFROM\b/giu,
@@ -2749,17 +2790,6 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット) の書き方' },
   // 11.1.3 / 11.2.2 ODBC のエスケープ: {d '2020-01-01'}・{t …}・{ts …}
   { pattern: /\{\s*(?:d|t|ts)\b/giu, label: 'ODBC の日付・時刻のリテラル（{d \'…\'}）', hint: "DATE '2020-01-01' と書くと解析できます" },
-  // 14.4.2 Comparison Functions and Operators: BETWEEN … AND … と IN (…) は、あとに比較演算子を続けて書ける
-  {
-    pattern: /\bBETWEEN\s+[^()]*?\s+AND\s+[\p{L}\p{N}_$.@]+\s*(?:<=>|<>|!=|<=|>=|=|<|>)/giu,
-    label: 'BETWEEN … AND … の結果をさらに比較する書き方',
-    hint: '(a BETWEEN 1 AND 2) = 1 のように括弧で囲むと解析できます',
-  },
-  {
-    pattern: /\bIN\s*\((?:[^()]|\([^()]*\))*\)\s*(?:<=>|<>|!=|<=|>=|=|<|>)/giu,
-    label: 'IN (…) の結果をさらに比較する書き方',
-    hint: '(a IN (1, 2)) = 1 のように括弧で囲むと解析できます',
-  },
   // 11.4 User-Defined Variables: @var := expr
   { pattern: /@[\p{L}\p{N}_$.]+\s*:=/giu, label: 'ユーザー変数への代入（@var := 式）' },
 ];
@@ -2776,6 +2806,8 @@ function unsupportedConstructAt(sql: string, pos: number): { label: string; hint
       return { label: '隣り合う文字列リテラル（\'a\' \'b\'）', hint: "CONCAT('a', 'b') と書くと解析できます", span: { start: pos, end: pos + 1 } };
     }
   }
+  const chained = chainedPredicateAt(sql, masked, pos);
+  if (chained) return chained;
   for (const { pattern, label, hint } of UNSUPPORTED_CONSTRUCTS) {
     for (const match of masked.matchAll(pattern)) {
       const span = { start: match.index, end: match.index + match[0].length };
@@ -2783,6 +2815,90 @@ function unsupportedConstructAt(sql: string, pos: number): { label: string; hint
     }
   }
   return null;
+}
+
+/** 比較や IS・LIKE・IN・BETWEEN などの述語を始める語（pos にあれば、その前の述語の結果を、さらに調べる形） */
+const PREDICATE_START_RE = /^(?:<=>|<>|!=|<=|>=|=|<|>|(?:IS|LIKE|REGEXP|RLIKE|BETWEEN|IN|MEMBER|SOUNDS|NOT\s+(?:LIKE|REGEXP|RLIKE|BETWEEN|IN))\b)/i;
+/** 述語の演算子 */
+const PREDICATE_OPERATOR_RE = /<=>|<>|!=|<=|>=|=|<|>|\b(?:IS|LIKE|REGEXP|RLIKE|BETWEEN|IN|MEMBER\s+OF|SOUNDS\s+LIKE)\b/i;
+/** 式の区切り。これより前は、pos の述語の左辺にならない */
+const PREDICATE_BOUNDARY_WORDS = new Set(['OR', 'XOR', 'AND', 'NOT', 'WHERE', 'ON', 'HAVING', 'SELECT', 'SET', 'WHEN', 'THEN', 'ELSE', 'BY', 'CASE']);
+/** 項の終わりにならない語（`a = IS NULL` の左辺は終わっていない） */
+const NOT_OPERAND_END_WORDS = new Set([...PREDICATE_BOUNDARY_WORDS, 'IS', 'LIKE', 'REGEXP', 'RLIKE', 'BETWEEN', 'IN', 'ESCAPE', 'OF', 'DISTINCT', 'ALL', 'ANY', 'SOME']);
+
+/**
+ * `a = 1 IS TRUE`・`a IN (1) IS NULL`・`a LIKE 'x' = 1`・`a BETWEEN 1 AND 2 IN (1)` のように、述語の結果をさらに
+ * 比較や IS・LIKE・IN・BETWEEN で調べる書き方。MySQL では書ける（MySQL 8.4 リファレンス 11.5 Expressions の構文:
+ * boolean_primary IS [NOT] NULL、boolean_primary comparison_operator predicate など）が、SQL パーサーは 2 つ目の述語の語で
+ * エラーにする。pos がその語で、同じ括弧の中の、区切りまでの左側に述語があり、その述語の右辺が終わっていれば、この書き方とみなす
+ */
+function chainedPredicateAt(sql: string, masked: string, errorPos: number): { label: string; hint: string; span: SourceSpan } | null {
+  let pos = errorPos;
+  let head = PREDICATE_START_RE.exec(masked.slice(pos));
+  if (!head) {
+    // SELECT の列では、パーサーが述語の語（IS）の後ろの空白でエラーにする。直前の語に戻して確かめる
+    let back = pos;
+    while (back > 0 && /\s/.test(masked[back - 1]!) && /\s/.test(masked[back] ?? ' ')) back -= 1;
+    while (back > 0 && /[\p{L}\p{N}_$]/u.test(masked[back - 1]!)) back -= 1;
+    head = PREDICATE_START_RE.exec(masked.slice(back));
+    if (!head || back + head[0].length < pos - 1) return null;
+    pos = back;
+  }
+  // IS と比較演算子は、どの述語の後ろにも書ける（boolean_primary IS NULL、boolean_primary comparison_operator predicate）。
+  // LIKE・IN・BETWEEN などは、左辺が値（bit_expr）のときだけ書ける。`a = 1 LIKE 'x'`（a = (1 LIKE 'x')）や
+  // `a BETWEEN 1 AND 2 LIKE 'x'`（BETWEEN の上限は述語）は書けるが、`a IN (1) LIKE 'x'` は MySQL でも構文エラー
+  const needsValueOperand = !/^(?:IS\b|[<>=!])/i.test(head[0]);
+  // 直前の字句が項の終わり（名前・数・閉じ括弧・文字列）か
+  let last = pos - 1;
+  while (last >= 0 && /\s/.test(sql[last]!)) last -= 1;
+  if (last < 0) return null;
+  if (masked[last] !== ' ' || !/['"`]/.test(sql[last]!)) {
+    if (!/[\p{L}\p{N}_$)`]/u.test(masked[last]!)) return null;
+    const word = /[\p{L}\p{N}_$]+$/u.exec(masked.slice(0, last + 1))?.[0];
+    if (word && NOT_OPERAND_END_WORDS.has(word.toUpperCase())) return null;
+  }
+  // 同じ括弧の中で、区切りの語・カンマ・開き括弧まで戻る。BETWEEN … AND の AND は区切りにしない
+  let depth = 0;
+  let start = 0;
+  let pendingBetween = 0;
+  for (let i = pos - 1; i >= 0; i -= 1) {
+    const ch = masked[i]!;
+    if (ch === ')') depth += 1;
+    else if (ch === '(') {
+      if (depth === 0) {
+        start = i + 1;
+        break;
+      }
+      depth -= 1;
+    } else if (depth === 0 && ch === ',') {
+      start = i + 1;
+      break;
+    } else if (depth === 0 && /[\p{L}_]/u.test(ch) && !/[\p{L}\p{N}_$]/u.test(masked[i - 1] ?? '')) {
+      const word = /^[\p{L}\p{N}_$]+/u.exec(masked.slice(i))![0].toUpperCase();
+      if (word === 'BETWEEN' && pendingBetween > 0) pendingBetween -= 1;
+      else if (word === 'AND' && /\bBETWEEN\b/i.test(masked.slice(0, i).replace(/\([^()]*\)/g, ' ').split(/\b(?:AND|OR|XOR|WHERE|ON|HAVING|SELECT|SET|WHEN|THEN)\b|,/i).pop() ?? '')) {
+        pendingBetween += 1;
+      } else if (word === 'NOT' && (/\bIS\s*$/i.test(masked.slice(0, i)) || /^NOT\s+(?:LIKE|REGEXP|RLIKE|BETWEEN|IN)\b/i.test(masked.slice(i)))) {
+        // IS NOT NULL・NOT LIKE などの NOT は、述語の一部
+      } else if (PREDICATE_BOUNDARY_WORDS.has(word)) {
+        start = i + word.length;
+        break;
+      }
+    }
+  }
+  const operators = [...masked.slice(start, pos).matchAll(new RegExp(PREDICATE_OPERATOR_RE.source, 'giu'))];
+  const lastOperator = operators[operators.length - 1]?.[0];
+  if (!lastOperator) return null;
+  if (needsValueOperand && !/^(?:<=>|<>|!=|<=|>=|=|<|>|BETWEEN)$/i.test(lastOperator)) return null;
+  // IS TRUE・IS FALSE・IS UNKNOWN は式の全体に付くので、後ろに述語を続けられない（`a IS TRUE = 1` は MySQL でも構文エラー）
+  if (/\bIS\s+(?:NOT\s+)?(?:TRUE|FALSE|UNKNOWN)\s*$/i.test(masked.slice(start, pos))) return null;
+  let spanStart = start;
+  while (spanStart < pos && /\s/.test(masked[spanStart]!)) spanStart += 1;
+  return {
+    label: '比較・IS・LIKE・IN・BETWEEN の結果を、括弧で囲まずにさらに比較などで調べる書き方',
+    hint: '先に調べる部分を括弧で囲むと解析できます（例: (a = 1) IS TRUE）',
+    span: { start: spanStart, end: pos + head[0].length },
+  };
 }
 
 const SET_OPERAND_PREFIX_RE = /(?:^|\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?)\s*$/i;

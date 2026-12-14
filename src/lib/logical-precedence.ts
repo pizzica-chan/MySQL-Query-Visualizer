@@ -100,7 +100,110 @@ export function fixLogicalOperatorPrecedence(root: unknown): void {
   visit(root);
 }
 
-const COMPARISON_OR_ARITHMETIC = /^(?:=|<=>|<>|!=|<|<=|>|>=|\+|-|\*|\/|%|DIV|MOD|LIKE|NOT LIKE|REGEXP|NOT REGEXP|RLIKE|IS|IS NOT|IN|NOT IN)$/i;
+/** `NOT (x)` を、SQL パーサーが NOT という名前の関数の呼び出しとして読んだもの（括弧で囲んでいないもの） */
+export function isBareNotCall(node: unknown): node is AstNode & { args: { value: AstNode[] } } {
+  if (!isNode(node) || node.type !== 'function' || node.parentheses) return false;
+  const parts = (node.name as { name?: Array<{ type?: string; value?: unknown }> } | undefined)?.name;
+  const args = (node.args as { value?: unknown } | undefined)?.value;
+  return (
+    Array.isArray(parts) &&
+    parts.length === 1 &&
+    parts[0]?.type === 'default' &&
+    String(parts[0]?.value).toUpperCase() === 'NOT' &&
+    Array.isArray(args) &&
+    args.length === 1
+  );
+}
+
+/** 論理演算子（AND・OR・XOR）でない二項演算。比較・算術・IS・LIKE・IN・BETWEEN など、どれも NOT より強く結び付く */
+function isNonLogicalBinary(node: unknown): node is AstNode {
+  return isNode(node) && node.type === 'binary_expr' && typeof node.operator === 'string' && logicalOperator(node) === null;
+}
+
+/**
+ * `NOT (x) = b` を MySQL と同じく `NOT ((x) = b)` に組み直す（node をその場で書き換える）。
+ * SQL パーサーは `NOT (x)` を関数の呼び出しとして読み、`(NOT x) = b` の木にする。
+ * MySQL では NOT は比較や算術より弱く結び付く（MySQL 8.4 リファレンス 14.4.1 Operator Precedence。
+ * HIGH_NOT_PRECEDENCE を有効にしたときだけ強くなる）。`SELECT NOT (1) = 2` は MySQL 8.4 で 1 を返し、
+ * `(NOT 1) = 2` の 0 とは違う。
+ * openParenOffset は、NOT の位置から、その後ろの「(」の位置を返す（組み直した比較の範囲を「(」から始めるため）
+ */
+export function fixNotCallPrecedence(root: unknown, openParenOffset: (notOffset: number) => number | null): void {
+  const seen = new WeakSet<object>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const node = value as AstNode;
+    if (isNonLogicalBinary(node)) {
+      // 括弧の無い左側をたどり、いちばん左の項を探す（`NOT (a) + 1 = b` の NOT (a)）
+      let lowest: AstNode = node;
+      while (isNonLogicalBinary(lowest.left) && !(lowest.left as AstNode).parentheses) lowest = lowest.left as AstNode;
+      const notCall = lowest.left;
+      if (isBareNotCall(notCall)) {
+        const operand = notCall.args.value[0]!;
+        operand.parentheses = true;
+        lowest.left = operand;
+        const notStart = notCall.loc?.start;
+        const parenOffset = notStart ? openParenOffset(notStart.offset) : null;
+        // 括弧で囲んでいたのは、NOT を含む全体（`(NOT (a) = b) + 1` の括弧は NOT の外側）
+        const wrapped = Boolean(node.parentheses);
+        const inner: AstNode = { ...node, parentheses: false };
+        if (node.loc && parenOffset !== null) inner.loc = { start: { offset: parenOffset }, end: node.loc.end };
+        for (const key of Object.keys(node)) delete node[key];
+        Object.assign(node, {
+          type: 'unary_expr',
+          operator: 'NOT',
+          expr: inner,
+          ...(wrapped ? { parentheses: true } : {}),
+          loc: notStart && inner.loc ? { start: notStart, end: inner.loc.end } : inner.loc,
+        });
+      }
+    }
+    for (const child of Object.values(node)) visit(child);
+  };
+  visit(root);
+}
+
+/**
+ * MySQL では、NOT を比較や算術の右側（`a = NOT b`・`a + NOT b`・`- NOT a`・`BETWEEN NOT 1 AND 2`）に書けない（構文エラー）。
+ * SQL パーサーは `NOT (x)` を関数の呼び出しとして読むので、この位置でも受け付けてしまう。見つけたら、その NOT の node を返す
+ */
+export function findMisplacedNotCall(root: unknown): AstNode | null {
+  const seen = new WeakSet<object>();
+  let found: AstNode | null = null;
+  const visit = (value: unknown): void => {
+    if (found || !value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const node = value as AstNode;
+    if (isNonLogicalBinary(node)) {
+      const right = node.right as AstNode | undefined;
+      // BETWEEN の範囲は、2 つの値の expr_list
+      const operands = isNode(right) && right.type === 'expr_list' && /BETWEEN/i.test(String(node.operator)) ? (right.value as unknown[]) : [right];
+      const hit = operands.find(isBareNotCall);
+      if (hit) {
+        found = hit as AstNode;
+        return;
+      }
+    }
+    if (isNode(node) && node.type === 'unary_expr' && node.operator !== 'NOT' && isBareNotCall(node.expr)) {
+      found = node.expr as AstNode;
+      return;
+    }
+    for (const child of Object.values(node)) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+const COMPARISON_OR_ARITHMETIC =/^(?:=|<=>|<>|!=|<|<=|>|>=|\+|-|\*|\/|%|DIV|MOD|LIKE|NOT LIKE|REGEXP|NOT REGEXP|RLIKE|IS|IS NOT|IN|NOT IN)$/i;
 
 /**
  * `||` `&&` `XOR` を、比較や算術より強く結び付けた木を見つける。MySQL ではこれらは比較より弱いので、

@@ -369,3 +369,17 @@ describe('引用符の要る名前の表示（SET の左辺・式の中のサブ
     expect(result.query.columns[0]?.expression).toBe('(SELECT 1列 FROM `x c.y`)');
   });
 });
+
+describe('式の中の IN (…) と NOT (…) の表示', () => {
+  it.each([
+    ['IF(t.a IN (1, 2), 1, 0)', 'IF(t.a IN (1, 2), 1, 0)'],
+    ['COALESCE(t.a IN (1, 2), 3)', 'COALESCE(t.a IN (1, 2), 3)'],
+    ['(t.a IN (1, 2)) = 1', '(t.a IN (1, 2)) = 1'],
+    ['(t.a NOT IN (1, 2)) = 1', '(t.a NOT IN (1, 2)) = 1'],
+    ['(NOT (t.a)) = t.b', '(NOT(t.a)) = t.b'],
+  ])('SELECT %s', (expr, expected) => {
+    const result = parseMySqlQuery(`SELECT ${expr} AS v FROM t`);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.columns[0]?.expression).toBe(expected);
+  });
+});

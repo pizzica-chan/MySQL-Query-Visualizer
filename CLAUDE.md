@@ -74,7 +74,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 ## 変更時に踏みやすい落とし穴
 
-- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、エラーにしている。
+- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、エラーにしている。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直し、比較や計算の右側の `NOT (x)`（MySQL では構文エラー）はエラーにしている。
 
 - **`parser.ts` はモジュールレベルの可変状態を持つ**（`nodeCounter` / `naturalJoinStarts` / `processedSqlForNatural` / `straightJoinHint*` / `embeddedSubqueryAsts` / `renamedFunctions` / `literalPlaceholders` / `maskedProcessed` / `maskedProcessedFor`）。`parseMySqlQuery` の先頭の `resetIds()` で毎回全消しする前提なので、解析を並行化したり再入させたりすると壊れる。変数を足したら、`resetIds()` とこの一覧の両方に足す。
 

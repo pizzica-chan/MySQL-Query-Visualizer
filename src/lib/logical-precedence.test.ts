@@ -61,3 +61,43 @@ describe('AND と OR の優先順位（MySQL 8.4 リファレンス 14.4.1）', 
     expect(parseMySqlQuery('SELECT t.a FROM t WHERE (t.a = 1) XOR (t.b = 2)').success).toBe(true);
   });
 });
+
+describe('NOT (x) の後ろの比較と計算（MySQL 8.4 リファレンス 14.4.1）', () => {
+  // MySQL の NOT は比較や計算より弱く結び付くので、NOT (x) = b は NOT ((x) = b) になる。
+  // パーサーは NOT (x) を関数の呼び出しとして読み、(NOT x) = b にしていた。
+  it.each([
+    ['NOT (t.a IS NULL) = t.b', 'NOT((t.a IS NULL) = t.b)'],
+    ['NOT (t.a) = t.b', 'NOT(t.a = t.b)'],
+    ['NOT (t.a) + 1 = t.b', 'NOT(t.a + 1 = t.b)'],
+    ['NOT (t.a) LIKE t.b', 'NOT(t.a LIKE t.b)'],
+    ['NOT (t.a) IS NULL', 'NOT(t.a IS NULL)'],
+    ['NOT (t.a) = t.b OR t.c = 1', 'OR(NOT(t.a = t.b), t.c = 1)'],
+  ])('WHERE %s', (condition, expected) => {
+    expect(whereOf(`SELECT t.a FROM t WHERE ${condition}`)).toBe(expected);
+  });
+
+  it('括弧で囲んだ (NOT (x)) = b は、NOT の結果を比べる', () => {
+    expect(whereOf('SELECT t.a FROM t WHERE (NOT (t.a)) = t.b')).toBe('(NOT(t.a)) = t.b');
+  });
+
+  it('組み直した NOT の範囲は、NOT から比較の終わりまでを指す', () => {
+    const sql = 'SELECT t.a FROM t WHERE NOT (t.a IS NULL) = t.b';
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    const span = result.query.where!.sourceSpan!;
+    expect(sql.slice(span.start, span.end)).toBe('NOT (t.a IS NULL) = t.b');
+  });
+
+  it.each([
+    't.a = NOT (t.b)',
+    't.a + NOT (t.b) = 1',
+    't.a BETWEEN NOT (t.b) AND 3',
+    "t.a LIKE NOT ('x')",
+    '- NOT (t.a) = 1',
+  ])('MySQL で書けない %s はエラーにする', (condition) => {
+    const result = parseMySqlQuery(`SELECT t.a FROM t WHERE ${condition}`);
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.message).toContain('「NOT」は、比較や計算の右側に書けません');
+  });
+});

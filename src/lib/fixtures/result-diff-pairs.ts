@@ -451,4 +451,23 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
     'SELECT t.a FROM t JOIN u ON u.id = t.id OR u.k = 1 AND u.j = 2',
     'SELECT t.a FROM t JOIN u ON (u.id = t.id OR u.k = 1) AND u.j = 2',
   ),
+
+  // --- NOT (x) = b（MySQL では NOT ((x) = b)。SQL パーサーが (NOT x) = b と読んでいた） ---
+  different(
+    'NOT (x) = b と (NOT x) = b',
+    'SELECT t.id FROM t WHERE NOT (t.a IS NULL) = t.b',
+    'SELECT t.id FROM t WHERE (NOT (t.a IS NULL)) = t.b',
+  ),
+  same(
+    'NOT (x) = b と NOT ((x) = b)',
+    'SELECT t.id FROM t WHERE NOT (t.a IS NULL) = t.b',
+    'SELECT t.id FROM t WHERE NOT ((t.a IS NULL) = t.b)',
+  ),
+
+  // --- 式の中の IN (…)（項目の並びの括弧が表示から消え、項目の数の違いを見落としていた） ---
+  different(
+    '関数の引数の IN の項目の数だけが違う',
+    'SELECT COALESCE(t.a IN (1, 2), 3) AS v FROM t',
+    'SELECT COALESCE(t.a IN (1), 2, 3) AS v FROM t',
+  ),
 ];
