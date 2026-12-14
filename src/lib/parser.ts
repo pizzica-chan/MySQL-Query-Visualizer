@@ -1955,6 +1955,67 @@ function misplacedFunctionError(ast: any, sql: string, processedToInput: number[
 }
 
 /**
+ * 関数の名前にできない予約語。`WHERE (…)` のように括弧の前に書くと、SQL パーサーは関数の呼び出しとして読む。
+ * 式の中の語を打ち間違えたり、消し忘れたりしたときに起きる（`AND FROM (b = 2)`・`HAVING BETWEEN (x) > 1`）。
+ * IF・LEFT・RIGHT・REPLACE・MOD・CHAR・INSERT など、予約語でも関数として書けるものは含めない（MySQL 8.4 リファレンス 11.3）。
+ * DISTINCT も含めない。前処理が `SUM(DISTINCT a)` を `DISTINCT(a)` に書き換えるので、書き換えた形と見分けられない
+ */
+const NOT_FUNCTION_NAMES = new Set([
+  'WHERE', 'HAVING', 'BETWEEN', 'END', 'WHEN', 'THEN', 'ELSE', 'ON', 'FROM', 'GROUP', 'ORDER', 'SELECT',
+  'IS', 'IN', 'LIKE', 'UNION', 'LIMIT', 'JOIN', 'CASE', 'USING', 'AS', 'AND', 'OR', 'XOR', 'BY', 'INTO', 'FOR',
+]);
+
+/** 式の中の `*`。`COUNT(*)` と `表.*` と SELECT の列の `*` 以外には書けない（`ON a.id = *`・`HAVING (*) > 1`） */
+function isStarOperand(node: any): boolean {
+  const column = node?.type === 'column_ref' ? node : node?.expr?.type === 'column_ref' ? node.expr : null;
+  return Boolean(column) && column.column === '*' && !column.table;
+}
+
+/**
+ * SQL パーサーが受け付けるが、MySQL では構文エラーになる式。受け付けると、MySQL では動かない SQL の作用を説明してしまう。
+ * - 予約語を名前にした関数の呼び出し（NOT_FUNCTION_NAMES）
+ * - 比較や演算の相手に書いた `*`
+ * 本物の MySQL 8.0 で、`WHERE a = 1 AND FROM (b = 2)` と `HAVING (*) > 1`、`ON a.id = *` が構文エラー（1064）になることを確かめた
+ */
+function notMySqlExpressionError(ast: any, sql: string, processedToInput: number[]): ParseResult | null {
+  const visit = (node: any): { node: any; message: string } | null => {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = visit(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (node.type === 'function') {
+      const parts = node.name?.name;
+      const name = Array.isArray(parts) && parts.length === 1 ? String(parts[0]?.value ?? '') : '';
+      if (parts?.[0]?.type === 'default' && NOT_FUNCTION_NAMES.has(name.toUpperCase())) {
+        return { node, message: `「${name}」は予約語で、関数の名前にできません。式の途中に不要な語が残っていないか確かめてください` };
+      }
+    }
+    if (node.type === 'binary_expr' && (isStarOperand(node.left) || isStarOperand(node.right))) {
+      return { node, message: '式の中に「*」は書けません。「*」を書けるのは、SELECT の列、COUNT(*)、表名.* だけです' };
+    }
+    for (const value of Object.values(node)) {
+      const found = visit(value);
+      if (found) return found;
+    }
+    return null;
+  };
+  const found = visit(ast);
+  if (!found) return null;
+  const { node, message } = found;
+  const start = processedToInput[node.loc?.start?.offset ?? -1];
+  const last = processedToInput[(node.loc?.end?.offset ?? 0) - 1];
+  if (start === undefined || last === undefined) return { success: false, error: { message } };
+  let end = last + 1;
+  while (end > start + 1 && /\s/.test(sql[end - 1] ?? '')) end -= 1;
+  const at = lineColumnAt(sql, start);
+  return { success: false, error: { message: `${at.line} 行 ${at.column} 列: ${message}`, position: start, span: { start, end } } };
+}
+
+/**
  * Oracle の書き方で、MySQL には無いもの。SQL パーサーは原因の分からない構文エラーにするか、MINUS のように受け付けてしまう。
  * - 行制限は LIMIT だけ（MySQL 8.4 Reference Manual の SELECT の構文。FETCH FIRST と OFFSET … ROWS は無い）
  * - MINUS は無い（「Set Operations」: Some database systems, such as Oracle, use MINUS … This is not supported in MySQL）
@@ -2108,6 +2169,8 @@ export function parseMySqlQuery(sql: string): ParseResult {
     if (misplaced) return misplaced;
     const notMySql = notMySqlSyntaxError(sql);
     if (notMySql) return notMySql;
+    const notMySqlExpression = notMySqlExpressionError(ast, sql, processedToInputForError);
+    if (notMySqlExpression) return notMySqlExpression;
     const misbound = findMisboundLogicalOperator(ast);
     if (misbound) {
       return {
