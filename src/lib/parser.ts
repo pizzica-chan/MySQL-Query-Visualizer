@@ -2711,6 +2711,16 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
     pattern: /\bOVER\s*\(\s*[\p{L}_$][\p{L}\p{N}_$]*\s+(?:ORDER\s+BY|PARTITION\s+BY|ROWS|RANGE)\b/giu,
     label: '名前付きウィンドウを引き継ぐ書き方（OVER (w ORDER BY …)）',
   },
+  // 14.4.1 Logical Operators: AND と && は同じ。式のどこにでも書けるが、SQL パーサーは WHERE・ON・HAVING の条件の中でしか読めない
+  { pattern: /&&/gu, label: 'この位置の「&&」', hint: 'AND と書くと解析できます' },
+  // OR と || は同じ（PIPES_AS_CONCAT が無いとき）。書ける位置は && と同じ
+  { pattern: /\|\|/gu, label: 'この位置の「||」', hint: 'OR と書くと解析できます（文字列を連結するなら CONCAT() で書きます）' },
+  // 15.2.15.1 Subqueries: (SELECT (col) FROM …) の列は括弧で囲める。WHERE の中のサブクエリで、SQL パーサーが読めない
+  {
+    pattern: /\(\s*SELECT\s+(?:DISTINCT\s+|ALL\s+)?\([^()]*\)[^()]*?\bFROM\b/giu,
+    label: '括弧で囲んだ列から始まるサブクエリ（(SELECT (列) FROM …)）',
+    hint: '(SELECT 列 FROM …) と列の括弧を外すと解析できます',
+  },
   // 11.1.1 Numeric Literals: 整数部を省いた小数（.5）。直前が名前や数字なら、表の列の参照（t.5a）か小数の途中（1.5）なので除く
   { pattern: /(?<![\p{L}\p{N}_$`.])\.\d/gu, label: '整数部を省いた小数（.5）', hint: '0.5 と書くと解析できます' },
   // 14.8 String Functions: CHAR(N, … [USING charset_name])
