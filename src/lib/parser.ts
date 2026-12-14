@@ -2403,6 +2403,17 @@ export function parseMySqlQuery(sql: string): ParseResult {
   }
 }
 
+/**
+ * 名前と ( の間に空白を書けない組み込み関数（MySQL 8.4 リファレンス 11.2.5 Function Name Parsing and Resolution）。
+ * 本物の MySQL 8.0 で、この 32 個だけが空白でエラーになり、AVG・CONCAT・IFNULL・IF などは空白があっても通ることを確かめた。
+ * sql_mode の IGNORE_SPACE を有効にしていると書けるが、既定は無効なので、既定に合わせてエラーにする
+ */
+const SPACE_SENSITIVE_FUNCTIONS = [
+  'ADDDATE', 'BIT_AND', 'BIT_OR', 'BIT_XOR', 'CAST', 'COUNT', 'CURDATE', 'CURTIME', 'DATE_ADD', 'DATE_SUB', 'EXTRACT',
+  'GROUP_CONCAT', 'MAX', 'MID', 'MIN', 'NOW', 'POSITION', 'SESSION_USER', 'STD', 'STDDEV', 'STDDEV_POP', 'STDDEV_SAMP',
+  'SUBDATE', 'SUBSTR', 'SUBSTRING', 'SUM', 'SYSDATE', 'SYSTEM_USER', 'TRIM', 'VARIANCE', 'VAR_POP', 'VAR_SAMP',
+];
+
 /** LIMIT と OFFSET の値に書ける形: 符号の無い整数、プリペアドステートメントの ? */
 const LIMIT_OPERAND_RE = /^\s*(?:\d+(?![\p{L}\p{N}_$.])|\?|:[\p{L}_][\p{L}\p{N}_$]*)/u;
 
@@ -2423,6 +2434,14 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
       error: { message: `${at.line} 行 ${at.column} 列: ${text}`, position: start, span: { start, end } },
     };
   };
+  // 特別な構文を持つ組み込み関数は、名前と ( の間に空白を書けない（sql_mode に IGNORE_SPACE が無いとき）。
+  // 空白があると MySQL は名前を関数として読まず、COUNT (*) は構文エラー、MAX (x) は「関数 MAX が無い」エラーになる。
+  // 受け付けると、MySQL では動かない SQL の作用を、集約として説明してしまう
+  const spaced = new RegExp(`(?<![\\p{L}\\p{N}_$.@])(${SPACE_SENSITIVE_FUNCTIONS.join('|')})(?=\\s+\\()`, 'iu').exec(masked);
+  if (spaced) {
+    const name = spaced[1]!.toUpperCase();
+    return fail(spaced.index, spaced.index + spaced[1]!.length, `「${name}」と「(」の間に空白は書けません。${name}( と続けて書いてください`);
+  }
   const cast = /::/.exec(masked);
   if (cast) {
     return fail(cast.index, cast.index + 2, '「::」（PostgreSQL のキャスト）は MySQL では書けません。CAST(式 AS 型) と書いてください');
