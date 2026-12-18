@@ -1,0 +1,221 @@
+/**
+ * DDL の解析を確かめる SQL。ddl-parser.test.ts が解析し、mysql-real.verify.test.ts が本物の MySQL 8.4 で実行する。
+ * - valid: MySQL で実行できる DDL。setup は前もって実行する SQL（参照する表など）
+ * - invalid: どの sql_mode でも MySQL が構文の誤り（ERROR 1064）にする DDL。errorIncludes はこのツールのエラー文に入る語
+ */
+export interface DdlValidSample {
+  name: string;
+  sql: string;
+  setup?: string;
+}
+
+export interface DdlInvalidSample {
+  name: string;
+  sql: string;
+  setup?: string;
+  errorIncludes: string;
+}
+
+import { DDL_SAMPLE_SQL } from '../ddl-parser';
+
+const PARENT = 'CREATE TABLE parent (id INT PRIMARY KEY, code VARCHAR(10) UNIQUE);';
+const USERS =
+  'CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50), email VARCHAR(100), age INT, pid INT, ' +
+  'KEY idx_name (name), CONSTRAINT chk_age CHECK (age >= 0), CONSTRAINT fk_parent FOREIGN KEY (pid) REFERENCES parent (id));';
+
+export const DDL_VALID_SAMPLES: readonly DdlValidSample[] = [
+  { name: '画面で読み込めるサンプル', sql: DDL_SAMPLE_SQL },
+  {
+    name: 'CREATE TABLE の基本',
+    sql: `CREATE TABLE users (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  email VARCHAR(255) NOT NULL COMMENT 'メールアドレス',
+  name VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
+  status ENUM('active', 'deleted') NOT NULL DEFAULT 'active',
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_email (email),
+  KEY idx_name_created (name(10), created_at DESC)
+) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COMMENT='利用者'`,
+  },
+  {
+    name: '外部キーと CHECK',
+    setup: PARENT,
+    sql: `CREATE TABLE orders (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  parent_id INT NOT NULL,
+  parent_code VARCHAR(10),
+  amount DECIMAL(10,2) NOT NULL CHECK (amount >= 0),
+  CONSTRAINT fk_orders_parent FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE ON UPDATE RESTRICT,
+  FOREIGN KEY (parent_code) REFERENCES parent (code) ON DELETE SET NULL,
+  CONSTRAINT chk_amount CHECK (amount < 1000000) NOT ENFORCED
+)`,
+  },
+  {
+    name: '列に書いた REFERENCES',
+    setup: PARENT,
+    sql: 'CREATE TABLE child (pid INT REFERENCES parent (id) ON DELETE CASCADE, code VARCHAR(10) REFERENCES parent)',
+  },
+  {
+    name: '列の属性の順番',
+    sql: 'CREATE TABLE t (a INT DEFAULT NULL NULL, b INT NOT NULL DEFAULT 1 COMMENT \'x\' UNIQUE KEY, c INT KEY, d INT COMMENT \'y\' NOT NULL AUTO_INCREMENT UNIQUE)',
+  },
+  {
+    name: '型の別名',
+    sql: `CREATE TABLE t (
+  a INT1, b INT8, c MIDDLEINT, d FLOAT4, e FLOAT8, f LONG, g LONG VARCHAR, h LONG VARBINARY,
+  i NATIONAL CHAR(3), j NCHAR VARCHAR(3), k NATIONAL CHARACTER VARYING(3), l CHAR VARYING(3), m VARCHARACTER(3),
+  n REAL(10,2), o DOUBLE PRECISION(10,2) UNSIGNED, p FIXED(3,1), q DEC, r GEOMCOLLECTION, s BOOL, u INTEGER(3) ZEROFILL,
+  v FLOAT(10), w FLOAT(10,2), x DECIMAL(10), y BIT, z YEAR(4), aa TEXT(100), ab BLOB(100), ac CHAR, ad BINARY,
+  ae SERIAL, af INT ZEROFILL UNSIGNED SIGNED, ag CHAR(3) BYTE, ah CHAR(3) ASCII, ai VARCHAR(4) BINARY,
+  aj VARCHAR(10) BINARY CHARACTER SET utf8mb4, ak VARCHAR(10) CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_bin',
+  al ENUM('a', 'b') CHARACTER SET latin1, am SET('x', 'y'), an JSON, ao POINT NOT NULL SRID 0, ap LONG VARCHAR BINARY,
+  aq FLOAT4(10,2), ar NVARCHAR(3)
+)`,
+  },
+  { name: 'SERIAL DEFAULT VALUE', sql: 'CREATE TABLE t (a INT SERIAL DEFAULT VALUE, b INT)' },
+  {
+    name: '既定値の書き方',
+    sql: `CREATE TABLE t (
+  a INT DEFAULT -1, b INT DEFAULT +2, c BINARY(2) DEFAULT 0x4142, d BIT(3) DEFAULT b'101', e VARCHAR(5) DEFAULT _utf8mb4'x' COLLATE utf8mb4_bin,
+  f DATETIME DEFAULT CURRENT_TIMESTAMP(), g INT DEFAULT (1 + 1), h JSON DEFAULT (JSON_ARRAY()), i TEXT DEFAULT ('x'),
+  j DATETIME(6) DEFAULT NOW(6) ON UPDATE LOCALTIMESTAMP(6), k BOOL DEFAULT TRUE, l VARCHAR(3) DEFAULT N'abc'
+)`,
+  },
+  {
+    name: '生成列と見えない列',
+    sql: 'CREATE TABLE t (a INT, b INT AS (a * 2) VIRTUAL NOT NULL, c INT GENERATED ALWAYS AS (a + 1) STORED UNIQUE COMMENT \'c\', d INT INVISIBLE)',
+  },
+  {
+    name: '索引の書き方',
+    sql: `CREATE TABLE t (
+  a INT, b VARCHAR(20), \`order\` INT, g POINT NOT NULL SRID 0,
+  CONSTRAINT pk PRIMARY KEY (a),
+  CONSTRAINT u UNIQUE KEY ux (b),
+  INDEX USING BTREE (b),
+  KEY k2 TYPE BTREE (\`order\` DESC, b(5)),
+  INDEX ((a + 1)),
+  UNIQUE INDEX ux2 USING HASH (\`order\`) COMMENT 'x' INVISIBLE,
+  FULLTEXT (b) WITH PARSER ngram,
+  SPATIAL INDEX (g)
+)`,
+  },
+  {
+    name: '予約語の名前とデータベース名',
+    sql: 'CREATE TABLE ddl_other.`select` (`order` INT, `key` VARCHAR(3), `date` DATE, status INT)',
+    setup: 'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other;',
+  },
+  {
+    name: '表のオプションの区切り',
+    sql: 'CREATE TABLE IF NOT EXISTS t (a INT) ENGINE InnoDB, COMMENT \'x\' CHARSET utf8mb4 ROW_FORMAT=DYNAMIC STATS_PERSISTENT=DEFAULT DEFAULT COLLATE utf8mb4_bin',
+  },
+  { name: '一時表', sql: 'CREATE TEMPORARY TABLE tmp (a INT) ENGINE=MEMORY' },
+  { name: 'パーティション', sql: 'CREATE TABLE t (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)' },
+  { name: 'CREATE TABLE … LIKE', setup: PARENT, sql: 'CREATE TABLE p2 LIKE parent' },
+  { name: 'CREATE TABLE … (LIKE)', setup: PARENT, sql: 'CREATE TABLE p2 (LIKE parent)' },
+  { name: 'CREATE TABLE … SELECT', setup: PARENT, sql: 'CREATE TABLE p2 (extra INT) IGNORE SELECT id, code FROM parent' },
+  { name: 'CREATE TABLE … AS SELECT', setup: PARENT, sql: 'CREATE TABLE p2 AS SELECT id FROM parent WHERE id > 0' },
+  { name: 'CREATE TABLE (SELECT)', sql: 'CREATE TABLE t (SELECT 1 AS a)' },
+  {
+    name: 'ALTER TABLE の列',
+    setup: PARENT + USERS + 'ALTER TABLE users ADD c1 INT DEFAULT 3, ADD c2 INT, ADD c3 INT;',
+    sql: `ALTER TABLE users
+  ADD COLUMN phone VARCHAR(20) NOT NULL DEFAULT '' AFTER name,
+  ADD nickname VARCHAR(30) FIRST,
+  ADD (x INT, y INT),
+  DROP COLUMN age,
+  MODIFY name VARCHAR(100) NOT NULL,
+  CHANGE COLUMN email mail VARCHAR(200) NULL,
+  ALTER COLUMN pid SET DEFAULT 1,
+  ALTER c1 DROP DEFAULT,
+  ALTER COLUMN c2 SET INVISIBLE,
+  RENAME COLUMN c3 TO c4`,
+  },
+  {
+    name: 'ALTER TABLE の索引と制約',
+    setup: PARENT + USERS + 'CREATE INDEX idx_age ON users (age); CREATE INDEX idx_email2 ON users (email);',
+    sql: `ALTER TABLE users
+  ADD INDEX idx_email (email),
+  ADD UNIQUE (name),
+  ADD CONSTRAINT FOREIGN KEY (age) REFERENCES parent (id),
+  ADD CHECK (age < 200),
+  DROP INDEX idx_name,
+  DROP FOREIGN KEY fk_parent,
+  DROP CHECK chk_age,
+  ALTER INDEX idx_age INVISIBLE,
+  RENAME INDEX idx_email2 TO idx_mail`,
+  },
+  {
+    name: 'ALTER TABLE の表の指定',
+    setup: PARENT + USERS,
+    sql: "ALTER TABLE users ENGINE=InnoDB, COMMENT 'x', AUTO_INCREMENT 5, ALGORITHM=INPLACE, LOCK=NONE",
+  },
+  { name: 'ALTER TABLE の名前を変える', setup: PARENT, sql: 'ALTER TABLE parent RENAME TO parent2' },
+  { name: 'ALTER TABLE の文字セット', setup: PARENT, sql: 'ALTER TABLE parent CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' },
+  { name: 'ALTER TABLE の主キー', setup: 'CREATE TABLE t (a INT NOT NULL);', sql: 'ALTER TABLE t ADD PRIMARY KEY (a), ORDER BY a' },
+  { name: 'ALTER TABLE の主キーを消す', setup: PARENT, sql: 'ALTER TABLE parent DROP PRIMARY KEY, FORCE' },
+  { name: 'ALTER TABLE のパーティション', setup: 'CREATE TABLE t (a INT);', sql: 'ALTER TABLE t ADD COLUMN b INT PARTITION BY HASH (a) PARTITIONS 2' },
+  {
+    name: 'ALTER TABLE の CHECK',
+    setup: PARENT + USERS,
+    sql: 'ALTER TABLE users ALTER CHECK chk_age NOT ENFORCED, DISABLE KEYS',
+  },
+  { name: '何もしない ALTER TABLE', setup: PARENT, sql: 'ALTER TABLE parent' },
+  {
+    name: 'CREATE INDEX と DROP INDEX',
+    setup: PARENT + USERS,
+    sql: 'CREATE UNIQUE INDEX uk_mail USING BTREE ON users (email(20), name DESC) COMMENT \'x\' ALGORITHM = INPLACE LOCK DEFAULT; DROP INDEX idx_name ON users ALGORITHM=COPY',
+  },
+  {
+    name: 'DROP TABLE と TRUNCATE と RENAME',
+    setup: PARENT + USERS + 'CREATE TABLE a (x INT); CREATE TABLE b (x INT);',
+    sql: 'TRUNCATE users; TRUNCATE TABLE a; RENAME TABLE a TO a2, b TO b2; DROP TABLES IF EXISTS a2, b2, missing RESTRICT; DROP TEMPORARY TABLE IF EXISTS tmp',
+  },
+  {
+    name: 'CREATE DATABASE と DROP DATABASE',
+    sql: "CREATE DATABASE IF NOT EXISTS shop DEFAULT CHARACTER SET utf8mb4 COLLATE = utf8mb4_bin ENCRYPTION 'N'; DROP SCHEMA IF EXISTS shop",
+  },
+  {
+    name: 'mysqldump の出力',
+    sql: `/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50503 SET NAMES utf8mb4 */;
+DROP TABLE IF EXISTS \`items\`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+CREATE TABLE \`items\` (
+  \`id\` int NOT NULL AUTO_INCREMENT,
+  \`hidden\` int DEFAULT NULL /*!80023 INVISIBLE */,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+LOCK TABLES \`items\` WRITE;
+INSERT INTO \`items\` (\`id\`, \`hidden\`) VALUES (1,NULL);
+UNLOCK TABLES;`,
+  },
+];
+
+export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
+  { name: '予約語の列名', sql: 'CREATE TABLE t (order INT)', errorIncludes: '予約語' },
+  { name: '予約語の表名', sql: 'CREATE TABLE select (a INT)', errorIncludes: '予約語' },
+  { name: 'VARCHAR の長さが無い', sql: 'CREATE TABLE t (a VARCHAR)', errorIncludes: 'VARCHAR には長さが必要です' },
+  { name: 'VARBINARY の長さが無い', sql: 'CREATE TABLE t (a VARBINARY NOT NULL)', errorIncludes: 'VARBINARY には長さが必要です' },
+  { name: 'DOUBLE の桁数が 1 つ', sql: 'CREATE TABLE t (a DOUBLE(10))', errorIncludes: '2 つを書きます' },
+  { name: 'FLOAT8 の桁数が 1 つ', sql: 'CREATE TABLE t (a FLOAT8(10))', errorIncludes: '2 つを書きます' },
+  { name: 'JSON に長さ', sql: 'CREATE TABLE t (a JSON(10))', errorIncludes: '括弧で長さや桁数を書けません' },
+  { name: 'BOOL に UNSIGNED', sql: 'CREATE TABLE t (a BOOL UNSIGNED)', errorIncludes: '「UNSIGNED」で構文を解釈できません' },
+  { name: 'NOT NULL のあとの UNSIGNED', sql: 'CREATE TABLE t (a INT NOT NULL UNSIGNED)', errorIncludes: '「UNSIGNED」' },
+  { name: '属性のあとの CHARACTER SET', sql: 'CREATE TABLE t (a VARCHAR(10) NOT NULL CHARACTER SET utf8mb4)', errorIncludes: '「CHARACTER」' },
+  { name: 'COLLATE を 2 回', sql: 'CREATE TABLE t (a VARCHAR(10) COLLATE utf8mb4_bin NOT NULL COLLATE utf8mb4_bin)', errorIncludes: 'COLLATE は 1 つの列に 1 回だけ' },
+  { name: '型が無い', sql: 'CREATE TABLE t (a NOT NULL)', errorIncludes: 'データ型を書く位置です' },
+  { name: '空の列の一覧', sql: 'CREATE TABLE t ()', errorIncludes: '「)」で構文を解釈できません' },
+  { name: '最後の列の後ろの「,」', sql: 'CREATE TABLE t (a INT,)', errorIncludes: '「)」で構文を解釈できません' },
+  { name: '閉じていない括弧', sql: 'CREATE TABLE t (a INT', errorIncludes: '途中で終わっています' },
+  { name: 'SERIAL DEFAULT VALUE を型に', sql: 'CREATE TABLE t (a SERIAL DEFAULT VALUE)', errorIncludes: '「VALUE」' },
+  { name: '二重引用符の名前', sql: 'CREATE TABLE "t" (a INT)', errorIncludes: 'ANSI_QUOTES' },
+  { name: 'ALTER IGNORE TABLE', sql: 'ALTER IGNORE TABLE t ADD x INT', errorIncludes: '「IGNORE」' },
+  { name: 'ALTER TABLE の「,,」', sql: 'ALTER TABLE t ADD COLUMN x INT,, ADD y INT', errorIncludes: '「,」で構文を解釈できません' },
+  { name: 'ON DELETE が無い動作', sql: 'CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE NOTHING)', errorIncludes: '「NOTHING」' },
+  { name: 'CREATE INDEX の ON が無い', sql: 'CREATE INDEX i t (a)', errorIncludes: '「t」' },
+  { name: 'DROP INDEX の ON が無い', sql: 'DROP INDEX i', errorIncludes: '途中で終わっています' },
+  { name: 'RENAME TABLE の TO が無い', sql: 'RENAME TABLE a b', errorIncludes: '「b」' },
+];

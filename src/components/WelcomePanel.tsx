@@ -5,6 +5,7 @@ interface WelcomePanelProps {
   onUnion: () => void;
   onUpdate: () => void;
   onDelete: () => void;
+  onDdl: () => void;
 }
 
 /** サンプルの中身を一言で示す。説明は src/lib/parser.ts のサンプル SQL に合わせる */
@@ -13,6 +14,7 @@ const SAMPLES = [
   { id: 'union', label: 'UNION', desc: 'ブランチごとの JOIN・集約・サブクエリ', handler: 'onUnion' },
   { id: 'update', label: 'UPDATE', desc: 'JOIN した 3 テーブルの列を一度に更新', handler: 'onUpdate' },
   { id: 'delete', label: 'DELETE', desc: 'JOIN した 2 テーブルから一度に削除', handler: 'onDelete' },
+  { id: 'ddl', label: 'DDL', desc: 'CREATE TABLE・外部キー・ALTER TABLE', handler: 'onDdl' },
 ] as const;
 
 const FEATURES = [
@@ -45,7 +47,7 @@ export function WelcomePanel(props: WelcomePanelProps) {
         </svg>
         <h2 className="welcome-title">SQL を入力して解析を始めましょう</h2>
         <p className="welcome-hint">
-          左のエディタに SELECT / UPDATE / DELETE を貼り付けるか、サンプルを読み込んでください。SQL はブラウザの外へ送りません。
+          左のエディタに SELECT / UPDATE / DELETE か DDL（CREATE TABLE など）を貼り付けるか、サンプルを読み込んでください。SQL はブラウザの外へ送りません。
         </p>
       </div>
 

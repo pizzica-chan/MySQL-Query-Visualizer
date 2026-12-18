@@ -8,6 +8,7 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react';
+import { DDL_SAMPLE_SQL } from '../lib/ddl-parser';
 import { computeIndentEdit, type IndentEdit } from '../lib/editor-indent';
 import {
   DELETE_SAMPLE_SQL,
@@ -32,6 +33,8 @@ interface SqlEditorProps {
   label?: string;
   /** サンプル読込ボタンを表示するか（デフォルト true） */
   showSamples?: boolean;
+  /** サンプルに DDL を入れるか。SQL 前後比較では DDL を比べないので入れない */
+  showDdlSample?: boolean;
   /** 比較モードの上下配置向けに余白を詰める */
   compact?: boolean;
   /** カーソル位置（選択の始点）が動いたとき */
@@ -65,6 +68,7 @@ export function SqlEditor({
   focusSpan = null,
   label,
   showSamples = true,
+  showDdlSample = false,
   compact = false,
   onCaretChange,
   onRunNow,
@@ -279,6 +283,7 @@ export function SqlEditor({
               onUpdate={() => loadSample(UPDATE_SAMPLE_SQL)}
               onUnion={() => loadSample(UNION_SAMPLE_SQL)}
               onDelete={() => loadSample(DELETE_SAMPLE_SQL)}
+              onDdl={showDdlSample ? () => loadSample(DDL_SAMPLE_SQL) : undefined}
             />
           )}
         </div>

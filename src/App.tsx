@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnalysisResult, type TabId } from './components/AnalysisResult';
+import { DdlResult } from './components/DdlResult';
 import { QueryResultDiffPanel } from './components/QueryResultDiffPanel';
 import {
   IconAnalyze,
@@ -38,6 +39,9 @@ import {
 import { compareQueryResults } from './lib/query-result-diff';
 import { collectSubqueryRefsExcludingUnionBranches, type SubqueryRef } from './lib/query-utils';
 import { canOfferLocalDownload, LOCAL_HTML_FILE_NAME } from './lib/local-html';
+import { DdlSyntaxError } from './lib/ddl-lexer';
+import { DDL_SAMPLE_SQL, containsDdlStatement, parseDdl } from './lib/ddl-parser';
+import type { DdlScript } from './lib/ddl-types';
 import { handleTabListKeyDown } from './lib/tab-keys';
 import { setThemePreference, type ThemePreference } from './lib/theme';
 import type { ParseError, ParsedQuery, SourceSpan } from './lib/types';
@@ -69,10 +73,16 @@ interface ParseOutcome {
   /** 解析した SQL。入力と一致するときだけ結果を使う（デバウンス中の stale 防止） */
   from: string;
   query: ParsedQuery | null;
+  /** DDL（CREATE TABLE など）を解析した結果。SELECT / UPDATE / DELETE のときは null */
+  ddl: DdlScript | null;
   error?: ParseError;
 }
 
-const EMPTY_OUTCOME: ParseOutcome = { from: '', query: null };
+const EMPTY_OUTCOME: ParseOutcome = { from: '', query: null, ddl: null };
+
+/** SQL 前後比較に DDL を入れたときのエラー。DDL どうしの比較はしない */
+const COMPARE_DDL_MESSAGE =
+  'SQL 前後比較では DDL（CREATE TABLE など）を比べられません。DDL は「解析」で見られます';
 
 /** エディタの下のステータスバーに出す解析の状態 */
 function editorStatus(sql: string, outcome: ParseOutcome): EditorStatus {
@@ -84,10 +94,31 @@ function editorStatus(sql: string, outcome: ParseOutcome): EditorStatus {
 /** 未入力は解析エラーではない。エラーにすると、サンプル読み込みの案内が「解析エラー」に置き換わる */
 function parseOutcome(sql: string): ParseOutcome {
   if (!sql.trim()) return EMPTY_OUTCOME;
+  if (containsDdlStatement(sql)) {
+    try {
+      return { from: sql, query: null, ddl: parseDdl(sql) };
+    } catch (e) {
+      if (!(e instanceof DdlSyntaxError)) throw e;
+      return {
+        from: sql,
+        query: null,
+        ddl: null,
+        error: { message: e.message, position: e.span.start, span: e.span.end > e.span.start ? e.span : undefined },
+      };
+    }
+  }
   const result = parseMySqlQuery(sql);
   return result.success
-    ? { from: sql, query: result.query }
-    : { from: sql, query: null, error: result.error };
+    ? { from: sql, query: result.query, ddl: null }
+    : { from: sql, query: null, ddl: null, error: result.error };
+}
+
+/** SQL 前後比較の片方の SQL を解析する。DDL は比べないので、エラーにする */
+function parseCompareOutcome(sql: string): ParseOutcome {
+  if (sql.trim() && containsDdlStatement(sql)) {
+    return { from: sql, query: null, ddl: null, error: { message: COMPARE_DDL_MESSAGE } };
+  }
+  return parseOutcome(sql);
 }
 
 export default function App() {
@@ -110,10 +141,10 @@ export default function App() {
   const [sqlA, setSqlA] = useState(initialState.sqlA ?? '');
   const [sqlB, setSqlB] = useState(initialState.sqlB ?? '');
   const [outcomeA, setOutcomeA] = useState<ParseOutcome>(() =>
-    initialState.mode === 'compare' ? parseOutcome(initialState.sqlA ?? '') : EMPTY_OUTCOME,
+    initialState.mode === 'compare' ? parseCompareOutcome(initialState.sqlA ?? '') : EMPTY_OUTCOME,
   );
   const [outcomeB, setOutcomeB] = useState<ParseOutcome>(() =>
-    initialState.mode === 'compare' ? parseOutcome(initialState.sqlB ?? '') : EMPTY_OUTCOME,
+    initialState.mode === 'compare' ? parseCompareOutcome(initialState.sqlB ?? '') : EMPTY_OUTCOME,
   );
 
   const [shareStatus, setShareStatus] = useState<string | null>(null);
@@ -132,6 +163,7 @@ export default function App() {
   latestStateRef.current = { mode, sql, sqlA, sqlB, resolveAliases };
 
   const parsed = single.query;
+  const ddl = single.ddl;
   const error = single.error;
 
   const handleSourceSpanSelect: OnSourceSpanSelect = useCallback((span) => {
@@ -180,8 +212,8 @@ export default function App() {
   // 解析済みの SQL と同じなら解析し直さない。Ctrl+Enter で解析したあとや、起動時に復元した SQL を解析したあとにも、
   // 入力の待ち時間（400ms）が過ぎるとまた解析するので、同じ SQL を 2 回解析することになる
   const runParse = useCallback(() => setSingle((prev) => (prev.from === sql ? prev : parseOutcome(sql))), [sql]);
-  const runParseA = useCallback(() => setOutcomeA((prev) => (prev.from === sqlA ? prev : parseOutcome(sqlA))), [sqlA]);
-  const runParseB = useCallback(() => setOutcomeB((prev) => (prev.from === sqlB ? prev : parseOutcome(sqlB))), [sqlB]);
+  const runParseA = useCallback(() => setOutcomeA((prev) => (prev.from === sqlA ? prev : parseCompareOutcome(sqlA))), [sqlA]);
+  const runParseB = useCallback(() => setOutcomeB((prev) => (prev.from === sqlB ? prev : parseCompareOutcome(sqlB))), [sqlB]);
   const runCompareNow = useCallback(() => {
     runParseA();
     runParseB();
@@ -432,6 +464,7 @@ export default function App() {
             <SqlEditor
               value={sql}
               onChange={setSql}
+              showDdlSample
               error={error?.message}
               errorSpan={single.from === sql ? error?.span : undefined}
               focusSpan={activeSourceSpan}
@@ -446,15 +479,16 @@ export default function App() {
               解析前の案内は SQL が空のときだけ出す。「解析結果もエラーも無い」で判断すると、
               入力し始めた直後やモードを切り替えた直後の解析待ち（400ms）にも案内が一瞬出る
             */}
-            {!parsed && !error && !sql.trim() && (
+            {!parsed && !ddl && !error && !sql.trim() && (
               <WelcomePanel
                 onSelect={() => setSql(SAMPLE_SQL)}
                 onUpdate={() => setSql(UPDATE_SAMPLE_SQL)}
                 onUnion={() => setSql(UNION_SAMPLE_SQL)}
                 onDelete={() => setSql(DELETE_SAMPLE_SQL)}
+                onDdl={() => setSql(DDL_SAMPLE_SQL)}
               />
             )}
-            {!parsed && !error && sql.trim() && (
+            {!parsed && !ddl && !error && sql.trim() && (
               <div className="pending-state" role="status">
                 <IconSpinner size={18} />
                 解析中…
@@ -475,6 +509,14 @@ export default function App() {
               />
             )}
 
+            {ddl && (
+              <DdlResult
+                script={ddl}
+                activeSourceSpan={activeSourceSpan}
+                onSourceSpanSelect={handleSourceSpanSelect}
+              />
+            )}
+
             {error && !parsed && (
               <div className="error-state">
                 <h2>解析エラー</h2>
@@ -486,7 +528,7 @@ export default function App() {
                   </details>
                 )}
                 <p className="error-hint">
-                  MySQL 形式の SELECT / UPDATE / DELETE 文を入力してください。INSERT など上記以外の文種は未対応です。
+                  MySQL 形式の SELECT / UPDATE / DELETE 文か、DDL（CREATE TABLE・ALTER TABLE・CREATE INDEX など）を入力してください。INSERT などのほかの文には対応していません。
                 </p>
               </div>
             )}

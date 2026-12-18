@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { DDL_INVALID_SAMPLES, DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
 import { SQL_MODE_CASES, SQL_MODE_TABLES } from './fixtures/sql-mode-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
+import { parseDdl } from './ddl-parser';
 import { parseMySqlQuery } from './parser';
 
 /**
@@ -156,4 +158,29 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     });
     expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
+  // DDL の見本（fixtures/ddl-samples.ts）。見本ごとに空のデータベースで実行する
+  it('DDL の見本のうち、実行できるとしたものは実行でき、誤りとしたものは構文の誤りになる', () => {
+    ensureMySql();
+    const reset = 'DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; SET foreign_key_checks = 0';
+    const statements: Statement[] = [];
+    DDL_VALID_SAMPLES.forEach(({ name, sql, setup }, index) => {
+      statements.push({ name: `${index}: 準備`, sql: setup ? `${reset}; ${setup}` : reset }, { name: `${index}: ${name}`, sql });
+    });
+    DDL_INVALID_SAMPLES.forEach(({ name, sql, setup }, index) => {
+      statements.push({ name: `誤り ${index}: 準備`, sql: setup ? `${reset}; ${setup}` : reset }, { name: `誤り ${index}: ${name}`, sql });
+    });
+    statements.push({ name: '後片付け', sql: 'DROP DATABASE IF EXISTS ddl_check; DROP DATABASE IF EXISTS ddl_other' });
+    const errors = new Map(runStatements([], statements).map((f) => [f.name, f.error]));
+    const mismatched = statements.filter(({ name }) => {
+      if (name.endsWith(': 準備') || name === '後片付け') return errors.has(name);
+      const error = errors.get(name);
+      return name.startsWith('誤り ') ? error?.split(':')[0] !== '1064' : error !== undefined;
+    });
+    expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
+  }, 600_000);
+
+  it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
+    for (const { sql } of DDL_VALID_SAMPLES) expect(() => parseDdl(sql)).not.toThrow();
+    for (const { sql } of DDL_INVALID_SAMPLES) expect(() => parseDdl(sql)).toThrow();
+  });
 });

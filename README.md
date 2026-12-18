@@ -1,6 +1,6 @@
 # MySQL Query Visualizer
 
-MySQL の **SELECT / UPDATE / DELETE** をブラウザ内で解析し、JOIN・条件・クエリの作用を視覚的に表示する Web UI です。  
+MySQL の **SELECT / UPDATE / DELETE** をブラウザ内で解析し、JOIN・条件・クエリの作用を視覚的に表示する Web UI です。**DDL**（CREATE TABLE・ALTER TABLE など）も、表の定義と作用を表示します。  
 SQL の送信や外部 API 通信は行わず、**完全オフライン**で動作します。
 
 ## 機能
@@ -13,7 +13,7 @@ SQL の送信や外部 API 通信は行わず、**完全オフライン**で動�
 - Tab で字下げ、Shift+Tab で字下げを戻す（Esc を押してから Tab で、次の項目へフォーカスを移す）
 - 構文エラーのときは、行と列を表示し、該当箇所に波線を引く。「該当箇所へ移動」でカーソルをそこへ移す。パーサーが期待していた字句の一覧は、右側の「パーサーの詳細」を開くと読める
 - 入力した SQL・モード・表示オプションはブラウザ（localStorage）に保存し、リロードしても残る
-- サンプル読み込み（SELECT / UPDATE / DELETE / UNION）
+- サンプル読み込み（SELECT / UPDATE / DELETE / UNION / DDL）
   - SELECT: 多段 JOIN・派生テーブル・相関 EXISTS / IN / NOT IN
   - UNION: ブランチごとに JOIN・集約・派生テーブル・サブクエリ
   - 入力していた SQL をサンプルで置き換えたときは、エディタの下の「元に戻す」か Ctrl+Z で前の SQL に戻せる
@@ -33,6 +33,17 @@ SQL の送信や外部 API 通信は行わず、**完全オフライン**で動�
 | **作用説明** | SQL が苦手な方向けの自然言語説明。JOIN を文章で説明し、要約・WHERE・集約を日本語で表示 |
 | **JOIN 図** | テーブル間の結合をインタラクティブなグラフで表示。UNION 時はブランチごとの JOIN 図 |
 | **サブクエリ** | IN / EXISTS / 派生テーブルなどネストした SELECT を個別に解析（該当時のみ表示） |
+
+### DDL（単一解析）
+
+単一解析に DDL を入れると、上のタブの代わりに次のタブを出します。SQL前後比較では DDL を比べません。
+
+| タブ | 内容 |
+|------|------|
+| **表の定義** | CREATE TABLE ごとに、列（型・NULL・既定値・主キーなどの印）、索引、外部キー、CHECK 制約、表のオプション、その表を参照する外部キーを表示。クリックで左の SQL と連動（CREATE TABLE があるときだけ表示） |
+| **作用説明** | 文ごとに、何を作る・変える・消すかを日本語で説明。行や表を消す文と、今ある行によっては失敗する変更に印を付ける。外部キーの ON DELETE / ON UPDATE の動作、MODIFY で書かなかった属性が消えること、列に書いた REFERENCES が外部キーにならないことなども説明 |
+
+読める文は CREATE TABLE・ALTER TABLE・CREATE INDEX・DROP INDEX・DROP TABLE・RENAME TABLE・TRUNCATE TABLE・CREATE DATABASE・DROP DATABASE です。`;` で区切った複数の文を読み、mysqldump の出力のように SET や INSERT が混ざっていても、DDL の文だけを解析します（解析しなかった文は一覧に出します）。
 
 タブとモードの切り替えは、キーボードでは選んでいるタブにフォーカスを置き、← → / Home / End で切り替えられます。
 
@@ -174,6 +185,8 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - **UPDATE**（JOIN 付き、SET 句。列を既定値に戻す `SET a = DEFAULT` も読む。複数のテーブルを使う UPDATE の ORDER BY と LIMIT は、MySQL と同じくエラーにする）
 - **DELETE**（複数テーブル指定。`DELETE t1 FROM …` と `DELETE FROM t1 USING …` のどちらの書き方も読む。削除するテーブルを書かない `DELETE FROM t1 JOIN t2 …` と、複数のテーブルを使う DELETE の ORDER BY と LIMIT は、MySQL と同じくエラーにする）
 
+- **DDL**（CREATE TABLE・ALTER TABLE・CREATE INDEX・DROP INDEX・DROP TABLE・RENAME TABLE・TRUNCATE TABLE・CREATE DATABASE・DROP DATABASE）。構文は MySQL 8.4 リファレンスに合わせ、`npm run check:mysql` で、読める見本が MySQL 8.4 で実行でき、誤りとした見本を MySQL 8.4 も構文の誤りにすることを確かめています。予約語をそのまま名前に使う書き方、二重引用符の名前（`sql_mode` の `ANSI_QUOTES`）は、位置を示してエラーにします。CREATE VIEW・CREATE TRIGGER などのほかの DDL には対応していません
+
 ### SQL 構文（主要）
 
 - JOIN: INNER / LEFT / RIGHT / FULL / CROSS / **STRAIGHT_JOIN**、**NATURAL JOIN**、**JOIN USING**、暗黙 JOIN（カンマ区切り）。ON の無い結合は、すべての行の組み合わせ（直積）として説明します
@@ -187,7 +200,7 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 
 ### 未対応・制限
 
-- INSERT / REPLACE など上記以外の文種
+- INSERT / REPLACE など上記以外の文種（DDL に混ざった INSERT などは、解析しない文として一覧に出します）
 - 複数文（`;` 区切りで 2 文以上）— 1 文目だけ解析して残りを黙って捨てないよう、エラーにします
 - 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`）— 括弧の中のテーブルを図に出せないため、エラーにします
 - UNION の右側だけを括弧で囲む書き方（`SELECT … UNION (SELECT …)`）— SQL パーサが右側のブランチを読み飛ばすため、エラーにします。両側を括弧で囲むか、括弧を外すと解析できます

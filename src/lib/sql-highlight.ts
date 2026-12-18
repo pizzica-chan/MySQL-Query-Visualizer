@@ -97,6 +97,28 @@ const KEYWORDS = [
   'FALSE',
   'ALL',
   'BY',
+  // DDL。名前に使えない予約語だけを入れる（予約語でない ENGINE や MODIFY は、列の名前にも使える）
+  'PRIMARY KEY',
+  'FOREIGN KEY',
+  'CREATE',
+  'ALTER',
+  'DROP',
+  'TABLE',
+  'INDEX',
+  'KEY',
+  'REFERENCES',
+  'CONSTRAINT',
+  'UNIQUE',
+  'DEFAULT',
+  'ADD',
+  'COLUMN',
+  'CHANGE',
+  'RENAME',
+  'DATABASE',
+  'CHECK',
+  'CASCADE',
+  'FULLTEXT',
+  'SPATIAL',
 ].sort((a, b) => b.length - a.length);
 
 const OPERATORS = ['<=>', '<<', '>>', '>=', '<=', '<>', '!=', ':=', '||', '&&', '->', '->>'].sort(

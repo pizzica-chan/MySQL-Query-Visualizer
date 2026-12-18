@@ -1,0 +1,727 @@
+import type { SourceSpan } from './types';
+import type {
+  DdlAlterAction,
+  DdlAlterTable,
+  DdlCheck,
+  DdlColumn,
+  DdlColumnPosition,
+  DdlCreateTable,
+  DdlForeignKey,
+  DdlIndex,
+  DdlName,
+  DdlReference,
+  DdlReferenceAction,
+  DdlStatement,
+} from './ddl-types';
+
+/*
+ * DDL の作用説明。動作の説明は MySQL 8.4 リファレンスの次の節で確かめ、MySQL 8.4.13 で実行して確かめた。
+ * - 15.1.20 CREATE TABLE、15.1.20.5 FOREIGN KEY Constraints、15.1.20.6 CHECK Constraints、15.1.9 ALTER TABLE、
+ *   15.1.37 TRUNCATE TABLE、15.1.32 DROP TABLE、15.1.24 DROP DATABASE、15.3.3 Statements That Cause an Implicit Commit
+ */
+
+/**
+ * 説明の 1 行の重さ。
+ * - info: 定義を作る・変える
+ * - caution: 今ある行によっては失敗する、値が変わることがある
+ * - danger: 行や列の値、表そのものを消す
+ */
+export type DdlEffectTone = 'info' | 'caution' | 'danger';
+
+export interface DdlEffectLine {
+  text: string;
+  tone: DdlEffectTone;
+  sourceSpan?: SourceSpan;
+}
+
+export interface DdlStatementEffect {
+  /** 文の種類と対象（「CREATE TABLE users」など） */
+  title: string;
+  /** 文の作用の要約 */
+  summary: string;
+  /** 文の中で、いちばん重い説明の重さ */
+  tone: DdlEffectTone;
+  lines: DdlEffectLine[];
+  sourceSpan: SourceSpan;
+}
+
+/** DDL の文は実行の前と後で暗黙にコミットする（15.3.3 Statements That Cause an Implicit Commit） */
+export const DDL_IMPLICIT_COMMIT_NOTE =
+  'DDL の文は実行の前と後で暗黙にコミットします。実行したあとで ROLLBACK しても元に戻りません。';
+
+export function tableLabel(name: DdlName): string {
+  return name.schema ? `${name.schema}.${name.name}` : name.name;
+}
+
+function joinNames(names: readonly string[]): string {
+  return names.join(', ');
+}
+
+function maxTone(lines: readonly DdlEffectLine[]): DdlEffectTone {
+  if (lines.some((l) => l.tone === 'danger')) return 'danger';
+  if (lines.some((l) => l.tone === 'caution')) return 'caution';
+  return 'info';
+}
+
+export function describeDdlStatements(statements: readonly DdlStatement[]): DdlStatementEffect[] {
+  return statements.map(describeStatement);
+}
+
+function describeStatement(statement: DdlStatement): DdlStatementEffect {
+  const lines: DdlEffectLine[] = [];
+  let title: string;
+  let summary: string;
+  switch (statement.kind) {
+    case 'createTable': {
+      const table = tableLabel(statement.table);
+      title = `CREATE ${statement.temporary ? 'TEMPORARY ' : ''}TABLE ${table}`;
+      summary = createTableSummary(statement);
+      lines.push(...createTableLines(statement));
+      break;
+    }
+    case 'alterTable': {
+      const table = tableLabel(statement.table);
+      title = `ALTER TABLE ${table}`;
+      summary =
+        statement.actions.length === 0
+          ? `表 ${table} を変えません（変更の指定がありません）。`
+          : `表 ${table} の定義を変えます。`;
+      lines.push(...alterTableLines(statement));
+      break;
+    }
+    case 'createIndex': {
+      const table = tableLabel(statement.table);
+      title = `CREATE ${statement.index.kind === 'INDEX' ? '' : `${statement.index.kind} `}INDEX ${statement.index.name ?? ''}`.trim();
+      summary = `表 ${table} に${spaced(indexLabel(statement.index))}を作ります（${keyPartsLabel(statement.index)}）。`;
+      lines.push(...indexLines(statement.index, true));
+      for (const option of statement.options) lines.push({ text: algorithmLockText(option), tone: 'info' });
+      break;
+    }
+    case 'dropIndex': {
+      const table = tableLabel(statement.table);
+      title = `DROP INDEX ${statement.index.name}`;
+      summary = `表 ${table} から索引 ${statement.index.name} を削除します。`;
+      lines.push(...dropIndexLines(statement.index.name, statement.index.sourceSpan));
+      for (const option of statement.options) lines.push({ text: algorithmLockText(option), tone: 'info' });
+      break;
+    }
+    case 'dropTable': {
+      const tables = joinNames(statement.tables.map(tableLabel));
+      title = `DROP ${statement.temporary ? 'TEMPORARY ' : ''}TABLE ${tables}`;
+      summary = `表 ${tables} を削除します。表の行もすべて失われます。`;
+      lines.push({ text: summary, tone: 'danger', sourceSpan: statement.sourceSpan });
+      if (statement.ifExists) {
+        lines.push({ text: 'IF EXISTS を書いたので、無い表があってもエラーにせず、警告だけを出します。', tone: 'info' });
+      }
+      if (statement.temporary) {
+        lines.push({ text: 'TEMPORARY を書いたので、一時表だけを削除します。同じ名前の普通の表は削除しません。', tone: 'info' });
+      }
+      break;
+    }
+    case 'renameTable': {
+      title = `RENAME TABLE ${joinNames(statement.renames.map((r) => tableLabel(r.from)))}`;
+      summary = '表の名前を変えます。';
+      for (const { from, to } of statement.renames) {
+        lines.push({ text: `表 ${tableLabel(from)} の名前を ${tableLabel(to)} に変えます。`, tone: 'info' });
+      }
+      if (statement.renames.length > 1) {
+        lines.push({ text: '書いた順に名前を変えます。どれかに失敗すると、すべて元の名前に戻します。', tone: 'info' });
+      }
+      break;
+    }
+    case 'truncateTable': {
+      const table = tableLabel(statement.table);
+      title = `TRUNCATE TABLE ${table}`;
+      summary = `表 ${table} の行をすべて削除します。`;
+      lines.push(
+        { text: summary, tone: 'danger', sourceSpan: statement.sourceSpan },
+        { text: 'AUTO_INCREMENT の値は最初の値に戻ります。', tone: 'caution' },
+        {
+          text: 'DELETE と違って、DELETE のトリガーは動きません。ほかの表から外部キーで参照されている InnoDB の表は、foreign_key_checks が 1 のときエラーになり、空にできません。',
+          tone: 'info',
+        },
+      );
+      break;
+    }
+    case 'createDatabase': {
+      title = `CREATE DATABASE ${statement.name.name}`;
+      summary = `データベース ${statement.name.name} を作ります。`;
+      if (statement.ifNotExists) {
+        lines.push({ text: 'IF NOT EXISTS を書いたので、同じ名前のデータベースがあれば、何もせずに警告だけを出します。', tone: 'info' });
+      }
+      for (const option of statement.options) {
+        lines.push({ text: `${option.name} を ${option.value} にします。`, tone: 'info', sourceSpan: option.sourceSpan });
+      }
+      break;
+    }
+    case 'dropDatabase': {
+      title = `DROP DATABASE ${statement.name.name}`;
+      summary = `データベース ${statement.name.name} を削除します。中の表と、表の行もすべて失われます。`;
+      lines.push({ text: summary, tone: 'danger', sourceSpan: statement.sourceSpan });
+      if (statement.ifExists) {
+        lines.push({ text: 'IF EXISTS を書いたので、データベースが無くてもエラーにせず、警告だけを出します。', tone: 'info' });
+      }
+      break;
+    }
+  }
+  return { title, summary, tone: maxTone(lines), lines, sourceSpan: statement.sourceSpan };
+}
+
+// --- CREATE TABLE ---
+
+function createTableSummary(statement: DdlCreateTable): string {
+  const table = tableLabel(statement.table);
+  if (statement.like) return `表 ${tableLabel(statement.like)} と同じ列と索引で、空の表 ${table} を作ります。`;
+  if (statement.asQuery) {
+    return statement.columns.length > 0
+      ? `表 ${table} を作り、SELECT の結果の行を入れます。列は、書いた列と SELECT の結果の列です。`
+      : `表 ${table} を作り、SELECT の結果の行を入れます。列は SELECT の結果から決まります。`;
+  }
+  const parts = [`列 ${statement.columns.length} 個`];
+  const indexCount = statement.indexes.length;
+  if (indexCount > 0) parts.push(`索引 ${indexCount} 個`);
+  if (statement.foreignKeys.length > 0) parts.push(`外部キー ${statement.foreignKeys.length} 個`);
+  if (statement.checks.length > 0) parts.push(`CHECK 制約 ${statement.checks.length} 個`);
+  return `${statement.temporary ? '一時表' : '表'} ${table} を作ります（${parts.join('、')}）。`;
+}
+
+function createTableLines(statement: DdlCreateTable): DdlEffectLine[] {
+  const lines: DdlEffectLine[] = [];
+  if (statement.ifNotExists) {
+    lines.push({ text: 'IF NOT EXISTS を書いたので、同じ名前の表があれば、何もせずに警告だけを出します。', tone: 'info' });
+  }
+  if (statement.temporary) {
+    lines.push({
+      text: '一時表は作った接続の中だけで使えます。接続を閉じると削除されます。',
+      tone: 'info',
+    });
+  }
+  if (statement.like) {
+    lines.push({
+      text: '元の表の外部キーは写しません。行も写しません。',
+      tone: 'info',
+      sourceSpan: statement.like.sourceSpan,
+    });
+  }
+  if (statement.asQuery) {
+    if (statement.asQuery.duplicate === 'IGNORE') {
+      lines.push({ text: 'IGNORE を書いたので、一意の値が重なる行は入れずに飛ばします。', tone: 'caution', sourceSpan: statement.asQuery.sourceSpan });
+    } else if (statement.asQuery.duplicate === 'REPLACE') {
+      lines.push({ text: 'REPLACE を書いたので、一意の値が重なる行は、後の行で置き換えます。', tone: 'caution', sourceSpan: statement.asQuery.sourceSpan });
+    }
+  }
+  const primary = statement.indexes.find((i) => i.kind === 'PRIMARY');
+  if (primary) {
+    lines.push({
+      text: `主キーは ${keyPartsLabel(primary)} です。主キーの列には NULL を入れられません。`,
+      tone: 'info',
+      sourceSpan: primary.sourceSpan,
+    });
+  }
+  // 列に書いた CHECK は表の CHECK 制約にも入っているので、下の表の CHECK 制約の説明で 1 回だけ出す
+  for (const column of statement.columns) lines.push(...columnLines(column, false));
+  for (const index of statement.indexes) {
+    if (index.kind !== 'PRIMARY') lines.push(...indexLines(index, false));
+  }
+  for (const foreignKey of statement.foreignKeys) lines.push(...foreignKeyLines(foreignKey));
+  for (const check of statement.checks) lines.push(checkLine(check));
+  if (statement.partition) {
+    lines.push({
+      text: `行を ${statement.partition.text} のとおりにパーティションに分けて置きます。`,
+      tone: 'info',
+      sourceSpan: statement.partition.sourceSpan,
+    });
+  }
+  return lines;
+}
+
+/**
+ * 列の定義のうち、作用説明に出すもの（定義の表で分かる型や既定値は出さない）。
+ * withChecks が false なら、列に書いた CHECK 制約の説明を出さない
+ */
+function columnLines(column: DdlColumn, withChecks = true): DdlEffectLine[] {
+  const lines: DdlEffectLine[] = [];
+  if (column.autoIncrement || column.serialDefaultValue) {
+    lines.push({
+      text: `列 ${column.name} には、値を入れずに行を足すと、自動で連番が入ります（AUTO_INCREMENT）。`,
+      tone: 'info',
+      sourceSpan: column.sourceSpan,
+    });
+  }
+  if (column.generated) {
+    lines.push({
+      text: column.generated.stored
+        ? `列 ${column.name} は生成列です。式 ${column.generated.expr} の値を、行を書き込むときに求めて保存します。値を直接入れることはできません。`
+        : `列 ${column.name} は生成列です。式 ${column.generated.expr} の値を、行を読むときに求めます。値を直接入れることはできません。`,
+      tone: 'info',
+      sourceSpan: column.generated.sourceSpan,
+    });
+  }
+  if (column.visible === false) {
+    lines.push({
+      text: `列 ${column.name} は見えない列です。SELECT * の結果に入りません。列の名前を書けば読めます。`,
+      tone: 'info',
+      sourceSpan: column.sourceSpan,
+    });
+  }
+  if (column.onUpdate) {
+    lines.push({
+      text: `列 ${column.name} は、行を更新すると、ほかの列の値が変わったときに ${column.onUpdate.text} の値に変わります。`,
+      tone: 'info',
+      sourceSpan: column.onUpdate.sourceSpan,
+    });
+  }
+  if (column.inlineReference) {
+    // MySQL 8.4 は列に書いた REFERENCES を読み飛ばす（15.1.20.5。MySQL 8.4.13 の SHOW CREATE TABLE でも外部キーが無いことを確かめた）
+    lines.push({
+      text: `列 ${column.name} に書いた REFERENCES は、MySQL 8.4 では外部キーになりません（読み飛ばされます）。外部キーにするには、FOREIGN KEY (${column.name}) REFERENCES … と書きます。`,
+      tone: 'caution',
+      sourceSpan: column.inlineReference.sourceSpan,
+    });
+  }
+  if (withChecks) for (const check of column.checks) lines.push(checkLine(check));
+  return lines;
+}
+
+export function indexLabel(index: DdlIndex): string {
+  const name = index.name ? ` ${index.name}` : '';
+  switch (index.kind) {
+    case 'PRIMARY':
+      return '主キー';
+    case 'UNIQUE':
+      return `一意索引${name}`;
+    case 'FULLTEXT':
+      return `全文索引${name}`;
+    case 'SPATIAL':
+      return `空間索引${name}`;
+    default:
+      return `索引${name}`;
+  }
+}
+
+/** 名前で終わる語句のあとに助詞を続けるときに、間に空白を入れる（「索引 idx_a を」） */
+function spaced(label: string): string {
+  return /[^\u3000-\u9fff\uff00-\uffef]$/.test(label) ? `${label} ` : label;
+}
+
+export function keyPartsLabel(index: DdlIndex): string {
+  return joinNames(
+    index.parts.map((part) => {
+      let text = part.column ?? `(${part.expr})`;
+      if (part.length) text += `(${part.length})`;
+      if (part.order === 'DESC') text += ' DESC';
+      return text;
+    }),
+  );
+}
+
+/** 索引の説明。onExistingRows が true なら、今ある行で失敗することにも触れる */
+function indexLines(index: DdlIndex, onExistingRows: boolean): DdlEffectLine[] {
+  const lines: DdlEffectLine[] = [];
+  const columns = keyPartsLabel(index);
+  if (index.kind === 'UNIQUE') {
+    lines.push({
+      text: `${columns} の値が同じ行を、2 行以上入れられません。NULL は何行でも入れられます。`,
+      tone: onExistingRows ? 'caution' : 'info',
+      sourceSpan: index.sourceSpan,
+    });
+    if (onExistingRows) {
+      lines.push({ text: '今ある行に値の同じ行があると、エラーになり、索引を作れません。', tone: 'caution', sourceSpan: index.sourceSpan });
+    }
+  } else if (index.kind === 'PRIMARY' && onExistingRows) {
+    lines.push({
+      text: `${columns} が主キーになります。今ある行に値の同じ行や NULL があると、エラーになります。`,
+      tone: 'caution',
+      sourceSpan: index.sourceSpan,
+    });
+  } else if (index.kind === 'FULLTEXT') {
+    lines.push({ text: `${columns} を MATCH … AGAINST で検索できるようになります。`, tone: 'info', sourceSpan: index.sourceSpan });
+  }
+  if (index.visible === false) {
+    lines.push({
+      text: `${spaced(indexLabel(index))}は見えない索引です。更新は続けますが、オプティマイザは使いません。`,
+      tone: 'info',
+      sourceSpan: index.sourceSpan,
+    });
+  }
+  return lines;
+}
+
+function dropIndexLines(name: string, sourceSpan: SourceSpan): DdlEffectLine[] {
+  return [
+    {
+      text: `索引 ${name} を削除します。行は消えませんが、この索引を使っていた検索は遅くなることがあります。一意索引なら、値の重なる行を入れられるようになります。`,
+      tone: 'caution',
+      sourceSpan,
+    },
+  ];
+}
+
+const REFERENCE_ACTION_TEXT: Record<'delete' | 'update', Record<DdlReferenceAction, string>> = {
+  delete: {
+    CASCADE: '親の行を削除すると、この表の対応する行も削除します。',
+    'SET NULL': '親の行を削除すると、この表の対応する行の列を NULL にします。',
+    RESTRICT: 'この表に対応する行があると、親の行を削除できません。',
+    'NO ACTION': 'この表に対応する行があると、親の行を削除できません（InnoDB では RESTRICT と同じ）。',
+    // InnoDB は SET DEFAULT の動作をしない。MySQL 8.4.13 では表を作れ、親の行の削除は RESTRICT と同じくエラーになった
+    'SET DEFAULT': 'InnoDB は SET DEFAULT の動作をしません。この表に対応する行があると、親の行を削除できません。',
+  },
+  update: {
+    CASCADE: '親の行の参照先の値を変えると、この表の対応する行の値も同じ値に変えます。',
+    'SET NULL': '親の行の参照先の値を変えると、この表の対応する行の列を NULL にします。',
+    RESTRICT: 'この表に対応する行があると、親の行の参照先の値を変えられません。',
+    'NO ACTION': 'この表に対応する行があると、親の行の参照先の値を変えられません（InnoDB では RESTRICT と同じ）。',
+    'SET DEFAULT': 'InnoDB は SET DEFAULT の動作をしません。この表に対応する行があると、親の行の参照先の値を変えられません。',
+  },
+};
+
+export function referenceLabel(reference: DdlReference): string {
+  const columns = reference.columns.length > 0 ? ` の ${joinNames(reference.columns)}` : '';
+  return `表 ${tableLabel(reference.table)}${columns}`;
+}
+
+function foreignKeyLines(foreignKey: DdlForeignKey, onExistingRows = false): DdlEffectLine[] {
+  const { reference } = foreignKey;
+  const name = foreignKey.constraintName ?? foreignKey.indexName;
+  const lines: DdlEffectLine[] = [
+    {
+      text: `外部キー${name ? ` ${name}` : ''}: 列 ${joinNames(foreignKey.columns)} には、${referenceLabel(reference)} にある値か NULL だけを入れられます。`,
+      tone: onExistingRows ? 'caution' : 'info',
+      sourceSpan: foreignKey.sourceSpan,
+    },
+    {
+      text: `削除: ${reference.onDelete ? '' : 'ON DELETE を書いていないので NO ACTION です。'}${REFERENCE_ACTION_TEXT.delete[reference.onDelete ?? 'NO ACTION']}`,
+      tone: reference.onDelete === 'CASCADE' || reference.onDelete === 'SET NULL' ? 'caution' : 'info',
+      sourceSpan: reference.sourceSpan,
+    },
+    {
+      text: `更新: ${reference.onUpdate ? '' : 'ON UPDATE を書いていないので NO ACTION です。'}${REFERENCE_ACTION_TEXT.update[reference.onUpdate ?? 'NO ACTION']}`,
+      tone: reference.onUpdate === 'CASCADE' || reference.onUpdate === 'SET NULL' ? 'caution' : 'info',
+      sourceSpan: reference.sourceSpan,
+    },
+  ];
+  if (onExistingRows) {
+    lines.push({
+      text: `今ある行に、${referenceLabel(reference)} に無い値があると、エラーになり、外部キーを作れません（foreign_key_checks が 0 のときは確かめません）。`,
+      tone: 'caution',
+      sourceSpan: foreignKey.sourceSpan,
+    });
+  }
+  return lines;
+}
+
+function checkLine(check: DdlCheck, onExistingRows = false): DdlEffectLine {
+  const name = check.name ? ` ${check.name}` : '';
+  if (!check.enforced) {
+    return {
+      text: `CHECK 制約${name} (${check.expr}) を作りますが、NOT ENFORCED なので確かめません。`,
+      tone: 'info',
+      sourceSpan: check.sourceSpan,
+    };
+  }
+  // 条件が FALSE になる行だけが違反になる。NULL（UNKNOWN）の行は入れられる（15.1.20.6、MySQL 8.4.13 で確かめた）
+  return {
+    text: `CHECK 制約${name}: 条件 ${check.expr} が偽になる行は入れられません。条件が NULL になる行は入れられます。${
+      onExistingRows ? '今ある行に条件を満たさない行があると、エラーになります。' : ''
+    }`,
+    tone: onExistingRows ? 'caution' : 'info',
+    sourceSpan: check.sourceSpan,
+  };
+}
+
+// --- ALTER TABLE ---
+
+function positionText(position: DdlColumnPosition | undefined): string {
+  if (!position) return '';
+  return 'first' in position ? '先頭に' : `列 ${position.after.name} の後ろに`;
+}
+
+/** MODIFY と CHANGE は列の定義を置き換える。書かなかった属性は引き継がない（15.1.9 ALTER TABLE の CHANGE, MODIFY, and RENAME COLUMN） */
+const REDEFINE_NOTE =
+  '書いた定義で列を置き換えます。もとの定義にあって書かなかった NOT NULL・DEFAULT・COMMENT・AUTO_INCREMENT などはなくなります（索引は残ります）。';
+
+/** 型を変えるときの注意 */
+const TYPE_CHANGE_NOTE =
+  '今ある値が新しい型に合わないと、エラーになるか、値が切り詰められて変わります（sql_mode の STRICT_TRANS_TABLES などによります）。';
+
+function alterTableLines(statement: DdlAlterTable): DdlEffectLine[] {
+  return statement.actions.flatMap((action) => alterActionLines(action));
+}
+
+function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
+  const span = action.sourceSpan;
+  switch (action.kind) {
+    case 'addColumn': {
+      const { column } = action;
+      const where = positionText(action.position) || '最後に';
+      const lines: DdlEffectLine[] = [
+        { text: `列 ${column.name}（${column.type.text}）を${where}足します。`, tone: 'info', sourceSpan: span },
+      ];
+      if (column.default) {
+        lines.push({ text: `今ある行の列 ${column.name} には、既定値 ${column.default.text} が入ります。`, tone: 'info', sourceSpan: span });
+      } else if (column.nullable === false && !column.autoIncrement && !column.generated) {
+        // NOT NULL で既定値の無い列を足すと、今ある行には型の暗黙の既定値が入る（MySQL 8.4.13 で INT は 0、VARCHAR は空文字列。
+        // DATETIME は既定の sql_mode では '0000-00-00 00:00:00' が入れられずエラー）
+        lines.push({
+          text: `列 ${column.name} は NOT NULL で既定値がないので、今ある行には型の暗黙の既定値（数値は 0、文字列は空文字列）が入ります。日付と時刻の型では、sql_mode によってエラーになります。`,
+          tone: 'caution',
+          sourceSpan: span,
+        });
+      } else if (!column.generated && !column.autoIncrement) {
+        lines.push({ text: `今ある行の列 ${column.name} は NULL になります。`, tone: 'info', sourceSpan: span });
+      }
+      lines.push(...columnLines(column));
+      if (column.primaryKey || column.unique) {
+        lines.push({
+          text: `列 ${column.name} に${column.primaryKey ? '主キー' : '一意索引'}を作ります。今ある行で値が重なると、エラーになります。`,
+          tone: 'caution',
+          sourceSpan: span,
+        });
+      }
+      return lines;
+    }
+    case 'addIndex': {
+      const { index } = action;
+      return [
+        { text: `${spaced(indexLabel(index))}を作ります（${keyPartsLabel(index)}）。`, tone: 'info', sourceSpan: span },
+        ...indexLines(index, true),
+      ];
+    }
+    case 'addForeignKey':
+      return foreignKeyLines(action.foreignKey, true);
+    case 'addCheck':
+      return [checkLine(action.check, true)];
+    case 'dropColumn':
+      return [
+        {
+          text: `列 ${action.column.name} を削除します。列の値はすべて失われます。この列を使う索引からも列を外し、索引の列が無くなれば索引も削除します。`,
+          tone: 'danger',
+          sourceSpan: span,
+        },
+      ];
+    case 'dropIndex':
+      return dropIndexLines(action.index.name, span);
+    case 'dropPrimaryKey':
+      return [{ text: '主キーを削除します。行は消えません。', tone: 'caution', sourceSpan: span }];
+    case 'dropForeignKey':
+      return [
+        {
+          text: `外部キー ${action.name.name} を削除します。外部キーのために作られた索引は残ります。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'dropCheck':
+      return [
+        {
+          text: action.constraint
+            ? `制約 ${action.name.name}（CHECK 制約か外部キーか一意索引）を削除します。`
+            : `CHECK 制約 ${action.name.name} を削除します。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'alterCheck':
+      return [
+        {
+          text: action.enforced
+            ? `CHECK 制約 ${action.name.name} を確かめるようにします。今ある行に条件を満たさない行があると、エラーになります。`
+            : `CHECK 制約 ${action.name.name} を確かめないようにします。`,
+          tone: action.enforced ? 'caution' : 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'setDefault':
+      return [
+        {
+          text: `列 ${action.column.name} の既定値を ${action.value.text} にします。今ある行の値は変わりません。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'dropDefault':
+      return [
+        {
+          text: `列 ${action.column.name} の既定値をなくします。今ある行の値は変わりません。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'setColumnVisibility':
+      return [
+        {
+          text: action.visible
+            ? `列 ${action.column.name} を見える列にします。SELECT * の結果に入るようになります。`
+            : `列 ${action.column.name} を見えない列にします。SELECT * の結果に入らなくなります。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'setIndexVisibility':
+      return [
+        {
+          text: action.visible
+            ? `索引 ${action.index.name} を見える索引にします。オプティマイザが使うようになります。`
+            : `索引 ${action.index.name} を見えない索引にします。更新は続けますが、オプティマイザは使いません。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'changeColumn': {
+      const { column, oldName } = action;
+      const renamed = oldName.name !== column.name;
+      const where = positionText(action.position);
+      return [
+        {
+          text: `列 ${oldName.name} を${renamed ? `、名前 ${column.name}、` : ''}型 ${column.type.text} の列に変えます${where ? `。列の場所を${where}移します` : ''}。`,
+          tone: 'caution',
+          sourceSpan: span,
+        },
+        { text: REDEFINE_NOTE, tone: 'caution', sourceSpan: span },
+        { text: TYPE_CHANGE_NOTE, tone: 'caution', sourceSpan: column.type.sourceSpan },
+      ];
+    }
+    case 'modifyColumn': {
+      const { column } = action;
+      const where = positionText(action.position);
+      return [
+        {
+          text: `列 ${column.name} を型 ${column.type.text} の列に変えます${where ? `。列の場所を${where}移します` : ''}。`,
+          tone: 'caution',
+          sourceSpan: span,
+        },
+        { text: REDEFINE_NOTE, tone: 'caution', sourceSpan: span },
+        { text: TYPE_CHANGE_NOTE, tone: 'caution', sourceSpan: column.type.sourceSpan },
+      ];
+    }
+    case 'renameColumn':
+      return [
+        {
+          text: `列 ${action.oldName.name} の名前を ${action.newName.name} に変えます。値と定義は変わりません。この列を使うビューとストアドプログラムは書き換わりません。`,
+          tone: 'caution',
+          sourceSpan: span,
+        },
+      ];
+    case 'renameIndex':
+      return [{ text: `索引 ${action.oldName.name} の名前を ${action.newName.name} に変えます。`, tone: 'info', sourceSpan: span }];
+    case 'renameTable':
+      return [{ text: `表の名前を ${tableLabel(action.newName)} に変えます。`, tone: 'info', sourceSpan: span }];
+    case 'convertCharset':
+      return [
+        {
+          text: `文字列の列（CHAR・VARCHAR・TEXT など）をすべて、文字セット ${action.charset}${
+            action.collate ? `・照合順序 ${action.collate}` : ''
+          } に変え、今ある値も変換します。表の既定の文字セットも変わります。`,
+          tone: 'caution',
+          sourceSpan: span,
+        },
+        {
+          text: '新しい文字セットで表せない文字は、変換できずにエラーになるか、別の文字に置き換わります。TEXT の列は、長さが足りなくなると MEDIUMTEXT などの大きな型に変わります。',
+          tone: 'caution',
+          sourceSpan: span,
+        },
+      ];
+    case 'tableOptions':
+      return action.options.map((option) => ({
+        text:
+          option.name === 'START TRANSACTION'
+            ? 'START TRANSACTION を指定します。'
+            : `${option.name} を ${option.value} にします。${tableOptionNote(option.name)}`,
+        tone: option.name === 'ENGINE' ? 'caution' : 'info',
+        sourceSpan: option.sourceSpan,
+      }));
+    case 'keys':
+      return [
+        {
+          text: action.enable
+            ? '一意でない索引の更新を再び始め、索引を作り直します（MyISAM の表だけ。InnoDB では警告が出て、何もしません）。'
+            : '一意でない索引の更新を止めます（MyISAM の表だけ。InnoDB では警告が出て、何もしません）。',
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'tablespace':
+      return [
+        action.discard
+          ? {
+              text: '表のデータファイル（.ibd）を削除します。行はすべて読めなくなります。IMPORT TABLESPACE で別のファイルを入れるための操作です。',
+              tone: 'danger',
+              sourceSpan: span,
+            }
+          : { text: 'データファイル（.ibd）を表に取り込みます。', tone: 'info', sourceSpan: span },
+      ];
+    case 'force':
+      return [{ text: '表を作り直します。定義は変わりません。', tone: 'info', sourceSpan: span }];
+    case 'orderBy':
+      return [
+        {
+          text: `行を ${joinNames(action.columns)} の順に並べて表を作り直します。このあと行を足したり消したりすると、この順は保たれません。主キーのある InnoDB の表では、行は主キーの順に並ぶので、この指定は効きません。`,
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'validation':
+      return [
+        {
+          text: action.withValidation
+            ? 'パーティションを入れ替えるときに、行がパーティションの範囲に合うかを確かめます。'
+            : 'パーティションを入れ替えるときに、行がパーティションの範囲に合うかを確かめません。',
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
+    case 'algorithm':
+    case 'lock':
+      return [{ text: algorithmLockText(`${action.kind.toUpperCase()}=${action.value}`), tone: 'info', sourceSpan: span }];
+    case 'partition':
+      return [partitionLine(action.operation, action.text, span)];
+  }
+}
+
+function tableOptionNote(name: string): string {
+  if (name === 'ENGINE') return 'ストレージエンジンを変えると、表を作り直します。';
+  if (name === 'AUTO_INCREMENT') return '次に足す行の連番がこの値から始まります。今ある最大値以下の値なら、最大値 + 1 から始まります。';
+  if (name === 'CHARACTER SET' || name === 'COLLATE') return '今ある列の文字セットは変わりません。このあと足す列の既定になります。';
+  return '';
+}
+
+function algorithmLockText(option: string): string {
+  const [key, value] = option.split('=');
+  if (key === 'ALGORITHM') {
+    const texts: Record<string, string> = {
+      INSTANT: '表を作り直さず、定義だけを変えます。できない変更ならエラーになります。',
+      INPLACE: '表の写しを作らずに変えます（変更によっては、その場で作り直します）。できない変更ならエラーになります。',
+      COPY: '表の写しを作り、行を写して入れ替えます。',
+      DEFAULT: 'MySQL が選んだやり方で変えます。',
+    };
+    return `ALGORITHM=${value}: ${texts[value ?? ''] ?? ''}`;
+  }
+  const texts: Record<string, string> = {
+    NONE: '変えている間も、ほかの接続が表を読み書きできます。できない変更ならエラーになります。',
+    SHARED: '変えている間、ほかの接続は表を読めますが、書けません。',
+    EXCLUSIVE: '変えている間、ほかの接続は表を読むことも書くこともできません。',
+    DEFAULT: 'できるだけほかの接続を止めないやり方で変えます。',
+  };
+  return `LOCK=${value}: ${texts[value ?? ''] ?? ''}`;
+}
+
+function partitionLine(operation: string, text: string, sourceSpan: SourceSpan): DdlEffectLine {
+  switch (operation) {
+    case 'DROP PARTITION':
+      return { text: `${text}: 指定したパーティションと、その中の行を削除します。`, tone: 'danger', sourceSpan };
+    case 'TRUNCATE PARTITION':
+      return { text: `${text}: 指定したパーティションの行をすべて削除します。`, tone: 'danger', sourceSpan };
+    case 'DISCARD PARTITION':
+      return { text: `${text}: 指定したパーティションのデータファイルを削除します。`, tone: 'danger', sourceSpan };
+    case 'REMOVE PARTITIONING':
+      return { text: 'パーティションをやめ、行を 1 つの表にまとめます。行は消えません。', tone: 'info', sourceSpan };
+    case 'COALESCE PARTITION':
+      return { text: `${text}: パーティションの数を減らします。行はほかのパーティションに移ります。`, tone: 'info', sourceSpan };
+    case 'EXCHANGE PARTITION':
+      return { text: `${text}: パーティションの行と、別の表の行を入れ替えます。`, tone: 'caution', sourceSpan };
+    case 'PARTITION BY':
+      return { text: `行を ${text} のとおりにパーティションに分け直します。`, tone: 'info', sourceSpan };
+    default:
+      return { text: `パーティションの操作です: ${text}`, tone: 'info', sourceSpan };
+  }
+}
