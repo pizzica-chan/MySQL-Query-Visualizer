@@ -31,6 +31,7 @@ import type {
 } from './ddl-types';
 import { DdlSyntaxError, ddlLineColumn, isIdentChar, lexDdl, type DdlToken } from './ddl-lexer';
 import { MYSQL_RESERVED_WORDS } from './mysql-reserved-words';
+import { parseMySqlQuery } from './parser';
 
 /*
  * DDL のパーサー。構文は MySQL 8.4 リファレンスの次の節に合わせ、MySQL 8.4.13 で実行して確かめた。
@@ -500,8 +501,10 @@ class StatementParser {
       const startToken = this.tokens[queryStart]!;
       const last = this.tokens[this.tokens.length - 1]!;
       const queryFrom = this.tokens[duplicateToken ? queryStart + 1 : queryStart]!;
+      const textStart = this.peekAsQueryStart(queryFrom);
+      this.checkQuery(textStart, last.end);
       result.asQuery = {
-        text: this.textBetween(this.peekAsQueryStart(queryFrom), last.end),
+        text: this.textBetween(textStart, last.end),
         sourceSpan: { start: startToken.start, end: last.end },
         ...(duplicateToken ? { duplicate: duplicateToken.upper as 'IGNORE' | 'REPLACE' } : {}),
       };
@@ -1426,11 +1429,13 @@ class StatementParser {
     return token!;
   }
 
-  /** 文字列の値。続けて書いた文字列はつなげる */
+  /**
+   * 文字列の値（COMMENT・ENUM と SET の値・ENCRYPTION）。
+   * 式の中と違い、ここでは続けて書いた文字列（'a' 'b'）を MySQL は受け付けない。
+   * MySQL 8.4.13 で、列と索引の COMMENT・ENUM・SET・ENCRYPTION に 'a' 'b' と書くと構文の誤りになることを確かめた
+   */
   private stringValue(): string {
-    let value = this.stringToken().value;
-    while (this.peek()?.kind === 'string') value += this.next()!.value;
-    return value;
+    return this.stringToken().value;
   }
 
   /** (…) の中身を、書いたとおりの文字列で取る */
@@ -1558,5 +1563,23 @@ class StatementParser {
 
   private textBetween(start: number, end: number): string {
     return this.sql.slice(start, end);
+  }
+
+  /**
+   * CREATE TABLE … SELECT の問い合わせを、SELECT の解析で読めるかを確かめる。
+   * 確かめないと、「CREATE TABLE t (select INT)」のように予約語を列の名前にした誤りを、
+   * 括弧で囲んだ問い合わせとして受け付けてしまう。
+   * SELECT の解析が未対応とした書き方（TABLE 文・VALUES 文など）は、MySQL では書けるので、エラーにしない
+   */
+  private checkQuery(start: number, end: number): void {
+    const result = parseMySqlQuery(this.textBetween(start, end));
+    if (result.success || result.error.message.includes('には対応していません')) return;
+    const offset = start + (result.error.position ?? 0);
+    // SELECT の解析の位置は問い合わせの中の位置なので、DDL 全体の位置に直す
+    const message = result.error.message.replace(/^\d+ 行 \d+ 列/, ddlLineColumn(this.sql, offset));
+    const span = result.error.span
+      ? { start: start + result.error.span.start, end: start + result.error.span.end }
+      : { start, end };
+    throw new DdlSyntaxError(`CREATE TABLE … SELECT の問い合わせ: ${message}`, span);
   }
 }

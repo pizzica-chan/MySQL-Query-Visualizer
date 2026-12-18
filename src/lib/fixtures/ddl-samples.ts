@@ -192,6 +192,14 @@ LOCK TABLES \`items\` WRITE;
 INSERT INTO \`items\` (\`id\`, \`hidden\`) VALUES (1,NULL);
 UNLOCK TABLES;`,
   },
+  {
+    name: '括弧で囲んだ問い合わせ',
+    sql: 'CREATE TABLE t2 (SELECT 1 AS a)',
+  },
+  {
+    name: 'DEFAULT に続けて書いた文字列（式の中ではつながる）',
+    sql: "CREATE TABLE t (a VARCHAR(5) DEFAULT 'a' 'b', b INT CHECK (b <> 'x' 'y'))",
+  },
 ];
 
 export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
@@ -218,4 +226,10 @@ export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
   { name: 'CREATE INDEX の ON が無い', sql: 'CREATE INDEX i t (a)', errorIncludes: '「t」' },
   { name: 'DROP INDEX の ON が無い', sql: 'DROP INDEX i', errorIncludes: '途中で終わっています' },
   { name: 'RENAME TABLE の TO が無い', sql: 'RENAME TABLE a b', errorIncludes: '「b」' },
+  { name: '括弧で囲んだ予約語の列名', sql: 'CREATE TABLE t (select INT)', errorIncludes: 'CREATE TABLE … SELECT の問い合わせ' },
+  { name: '問い合わせの WHERE に条件が無い', sql: 'CREATE TABLE t2 AS SELECT 1 AS a WHERE', errorIncludes: '「WHERE」の後ろに条件がありません' },
+  { name: '列の COMMENT に続けて書いた文字列', sql: "CREATE TABLE t (a INT COMMENT 'a' 'b')", errorIncludes: "「'b'」" },
+  { name: 'ENUM の値に続けて書いた文字列', sql: "CREATE TABLE t (a ENUM('a' 'b'))", errorIncludes: "「'b'」" },
+  { name: '索引の COMMENT に続けて書いた文字列', sql: "CREATE TABLE t (a INT, KEY (a) COMMENT 'x' 'y')", errorIncludes: "「'y'」" },
+  { name: '表の COMMENT に続けて書いた文字列', sql: "CREATE TABLE t (a INT) COMMENT 'a' 'b'", errorIncludes: "「'b'」" },
 ];
