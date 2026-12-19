@@ -45,6 +45,18 @@ describe('App — DDL の解析', () => {
     expect(types).toEqual(['BIGINT UNSIGNED', 'VARCHAR(255)']);
   });
 
+  it('表の定義には、あとの ALTER TABLE を当てた列を出し、足した列と変えた列に印を付ける', () => {
+    renderWith({
+      mode: 'analyze',
+      sql: 'CREATE TABLE t (a INT, b INT);\nALTER TABLE t ADD c INT AFTER a, MODIFY b BIGINT NOT NULL;',
+    });
+    const names = [...host.querySelectorAll('.ddl-column-name')].map((cell) => cell.textContent);
+    expect(names).toEqual(['a', 'c追加', 'b変更']);
+    const types = [...host.querySelectorAll('.ddl-column-type')].map((cell) => cell.textContent);
+    expect(types).toEqual(['INT', 'INT', 'BIGINT']);
+    expect(host.querySelector('.ddl-schema-notes')?.textContent).toContain('最後の定義です');
+  });
+
   it('作用説明のタブに切り替えると、文ごとの作用を出す', () => {
     renderWith({ mode: 'analyze', sql: 'CREATE TABLE t (a INT);\nDROP TABLE t;' });
     const effectTab = host.querySelector<HTMLButtonElement>('[data-tab-id="effect"]');

@@ -3356,6 +3356,36 @@ kbd {
   white-space: nowrap;
 }
 
+/* あとの文（ALTER TABLE など）で足したもの・変えたもの・削除する表の印 */
+.ddl-badge--added {
+  color: var(--success);
+  background: rgba(var(--success-rgb), 0.12);
+  border-color: rgba(var(--success-rgb), 0.5);
+}
+
+.ddl-badge--changed {
+  color: var(--warning);
+  background: rgba(var(--warning-rgb), 0.12);
+  border-color: rgba(var(--warning-rgb), 0.5);
+}
+
+.ddl-badge--dropped {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.12);
+  border-color: rgba(var(--danger-rgb), 0.5);
+}
+
+.ddl-item--removed .ddl-item-body {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.ddl-schema-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .ddl-table-section {
   display: flex;
   flex-direction: column;

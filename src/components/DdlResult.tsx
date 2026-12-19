@@ -7,7 +7,8 @@ import {
   tableLabel,
   type DdlStatementEffect,
 } from '../lib/ddl-effect';
-import type { DdlColumn, DdlCreateTable, DdlForeignKey, DdlName, DdlScript } from '../lib/ddl-types';
+import { applyDdlStatements, type DdlChange, type DdlSchema, type DdlTableState } from '../lib/ddl-schema';
+import type { DdlColumn, DdlForeignKey, DdlName, DdlScript } from '../lib/ddl-types';
 import { sourceSelectableProps, type OnSourceSpanSelect } from '../lib/source-link';
 import { handleTabListKeyDown } from '../lib/tab-keys';
 import type { SourceSpan } from '../lib/types';
@@ -45,12 +46,10 @@ interface DdlResultProps extends SourceLinkProps {
  * 単一解析の結果（AnalysisResult）と同じく memo で包み、SQL の入力中は描き直さない
  */
 export const DdlResult = memo(function DdlResult({ script, activeSourceSpan, onSourceSpanSelect }: DdlResultProps) {
-  const createTables = useMemo(
-    () => script.statements.filter((s): s is DdlCreateTable => s.kind === 'createTable'),
-    [script.statements],
-  );
+  // CREATE TABLE のあとの ALTER TABLE などを当てた、表の最後の定義
+  const schema = useMemo(() => applyDdlStatements(script.statements), [script.statements]);
   const effects = useMemo(() => describeDdlStatements(script.statements), [script.statements]);
-  const tabIds: DdlTabId[] = createTables.length > 0 ? ['tables', 'effect'] : ['effect'];
+  const tabIds: DdlTabId[] = schema.tables.length > 0 ? ['tables', 'effect'] : ['effect'];
   const [selectedTab, setSelectedTab] = useState<DdlTabId>('tables');
   // CREATE TABLE の無い SQL に変わったときは、作用説明を出す
   const activeTab = tabIds.includes(selectedTab) ? selectedTab : tabIds[0]!;
@@ -85,7 +84,7 @@ export const DdlResult = memo(function DdlResult({ script, activeSourceSpan, onS
               >
                 <TabIcon size={15} />
                 {TAB_LABELS[id]}
-                {id === 'tables' && <span className="tab-count">{createTables.length}</span>}
+                {id === 'tables' && <span className="tab-count">{schema.tables.length}</span>}
               </button>
             );
           })}
@@ -95,11 +94,12 @@ export const DdlResult = memo(function DdlResult({ script, activeSourceSpan, onS
       <div className="tab-content ddl-result" role="tabpanel" id={panelId} aria-labelledby={`${idPrefix}-tab-${activeTab}`}>
         {activeTab === 'tables' ? (
           <div className="ddl-tables">
-            {createTables.map((statement, index) => (
+            <DdlSchemaNotes schema={schema} {...link} />
+            {schema.tables.map((state, index) => (
               <DdlTableCard
-                key={`${tableLabel(statement.table)}-${index}`}
-                statement={statement}
-                referencedBy={referencesTo(statement.table, createTables)}
+                key={`${tableLabel(state.table.table)}-${index}`}
+                state={state}
+                referencedBy={state.droppedBy ? [] : referencesTo(state.table.table, schema.tables)}
                 {...link}
               />
             ))}
@@ -113,32 +113,75 @@ export const DdlResult = memo(function DdlResult({ script, activeSourceSpan, onS
   );
 });
 
-/** ほかの CREATE TABLE の外部キーのうち、表 name を参照するもの */
+/** ほかの表（削除した表を除く）の外部キーのうち、表 name を参照するもの */
 function referencesTo(
   name: DdlName,
-  createTables: readonly DdlCreateTable[],
+  tables: readonly DdlTableState[],
 ): { table: DdlName; foreignKey: DdlForeignKey }[] {
   const result: { table: DdlName; foreignKey: DdlForeignKey }[] = [];
-  for (const statement of createTables) {
+  for (const { table: statement, droppedBy } of tables) {
+    if (droppedBy) continue;
     for (const foreignKey of statement.foreignKeys) {
       const target = foreignKey.reference.table;
       // データベース名を書いていない側は、同じデータベースの表とみなす
       const sameSchema = !target.schema || !name.schema || target.schema === name.schema;
-      if (sameSchema && target.name === name.name) result.push({ table: statement.table, foreignKey });
+      // 表の名前の大文字と小文字は、区別しない側で比べる（ddl-schema.ts と同じ）
+      if (sameSchema && target.name.toLowerCase() === name.name.toLowerCase()) {
+        result.push({ table: statement.table, foreignKey });
+      }
     }
   }
   return result;
 }
 
+/** あとの文で足したか変えたことを示す印 */
+function ChangeBadge({ change }: { change: DdlChange | undefined }) {
+  if (!change) return null;
+  return change.kind === 'added' ? (
+    <span className="ddl-badge ddl-badge--added" title="CREATE TABLE のあとの文で足しました">追加</span>
+  ) : (
+    <span className="ddl-badge ddl-badge--changed" title="CREATE TABLE のあとの文で変えました">変更</span>
+  );
+}
+
+/** 表の定義に当てなかった変更と、当てたことの説明 */
+function DdlSchemaNotes({ schema, activeSourceSpan, onSourceSpanSelect }: SourceLinkProps & { schema: DdlSchema }) {
+  const altered = schema.tables.some((state) => state.altered || state.droppedBy);
+  if (!altered && schema.notes.length === 0) return null;
+  return (
+    <div className="ddl-schema-notes">
+      {altered && (
+        <p className="ddl-table-note">
+          CREATE TABLE のあとの ALTER TABLE・CREATE INDEX などを当てた、最後の定義です。あとの文で足したものと変えたものに印を付けています。
+        </p>
+      )}
+      {schema.notes.length > 0 && (
+        <ul className="query-effect-lines">
+          {schema.notes.map((note, i) => (
+            <li
+              key={i}
+              {...sourceSelectableProps(note.sourceSpan, activeSourceSpan, onSourceSpanSelect, 'query-effect-line query-effect-line--link')}
+            >
+              {note.message}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function DdlTableCard({
-  statement,
+  state,
   referencedBy,
   activeSourceSpan,
   onSourceSpanSelect,
 }: SourceLinkProps & {
-  statement: DdlCreateTable;
+  state: DdlTableState;
   referencedBy: { table: DdlName; foreignKey: DdlForeignKey }[];
 }) {
+  const statement = state.table;
+  const changeOf = (element: object) => state.changes.get(element);
   const select = (span: SourceSpan | undefined, className: string) =>
     sourceSelectableProps(span, activeSourceSpan, onSourceSpanSelect, className);
   const primaryColumns = new Set(
@@ -157,7 +200,15 @@ function DdlTableCard({
         <h3 {...select(statement.table.sourceSpan, 'ddl-table-name')}>{tableLabel(statement.table)}</h3>
         {statement.temporary && <span className="ddl-badge">一時表</span>}
         {statement.ifNotExists && <span className="ddl-badge">IF NOT EXISTS</span>}
+        {state.droppedBy && <span className="ddl-badge ddl-badge--dropped">あとで削除</span>}
       </header>
+
+      {state.createdAs && (
+        <p className="ddl-table-note">CREATE TABLE では {tableLabel(state.createdAs)} という名前で作り、あとの文で名前を変えています。</p>
+      )}
+      {state.droppedBy && (
+        <p {...select(state.droppedBy, 'ddl-table-note')}>この表は、あとの DROP TABLE で削除します。下は削除する前の定義です。</p>
+      )}
 
       {statement.like && (
         <p className="ddl-table-note">表 {tableLabel(statement.like)} と同じ列と索引で作ります（外部キーは写しません）。</p>
@@ -180,6 +231,7 @@ function DdlTableCard({
                 <tr key={`${column.name}-${index}`} {...select(column.sourceSpan, 'ddl-column-row')}>
                   <td className="ddl-column-name">
                     <span>{column.name}</span>
+                    <ChangeBadge change={changeOf(column)} />
                     {(column.primaryKey || primaryColumns.has(column.name)) && (
                       <span className="ddl-key ddl-key--primary" title="主キー">PK</span>
                     )}
@@ -209,6 +261,7 @@ function DdlTableCard({
               <li key={i} {...select(index.sourceSpan, 'ddl-item')}>
                 <span className="ddl-item-label">{indexLabel(index)}</span>
                 <span className="ddl-item-body">{keyPartsLabel(index)}</span>
+                <ChangeBadge change={changeOf(index)} />
                 {index.using && <span className="ddl-badge">USING {index.using}</span>}
                 {index.visible === false && <span className="ddl-badge">INVISIBLE</span>}
                 {index.fromColumn && <span className="ddl-item-note">列 {index.fromColumn} の定義に書いたもの</span>}
@@ -236,6 +289,7 @@ function DdlTableCard({
                 {foreignKey.reference.onUpdate && (
                   <span className="ddl-badge">ON UPDATE {foreignKey.reference.onUpdate}</span>
                 )}
+                <ChangeBadge change={changeOf(foreignKey)} />
               </li>
             ))}
           </ul>
@@ -266,6 +320,7 @@ function DdlTableCard({
                 {check.name && <span className="ddl-item-label">{check.name}</span>}
                 <span className="ddl-item-body ddl-mono">{check.expr}</span>
                 {!check.enforced && <span className="ddl-badge">NOT ENFORCED</span>}
+                <ChangeBadge change={changeOf(check)} />
               </li>
             ))}
           </ul>
@@ -280,6 +335,7 @@ function DdlTableCard({
               <li key={i} {...select(option.sourceSpan, 'ddl-item')}>
                 <span className="ddl-item-label">{option.name}</span>
                 <span className="ddl-item-body">{option.value}</span>
+                <ChangeBadge change={changeOf(option)} />
               </li>
             ))}
           </ul>
@@ -288,8 +344,23 @@ function DdlTableCard({
 
       {statement.partition && (
         <div className="ddl-table-section">
-          <h4 className="ddl-table-section-title">パーティション</h4>
+          <h4 className="ddl-table-section-title">
+            パーティション <ChangeBadge change={changeOf(statement.partition)} />
+          </h4>
           <pre {...select(statement.partition.sourceSpan, 'ddl-raw')}>{statement.partition.text}</pre>
+        </div>
+      )}
+
+      {state.removed.length > 0 && (
+        <div className="ddl-table-section">
+          <h4 className="ddl-table-section-title">あとの文で削除したもの</h4>
+          <ul className="ddl-items">
+            {state.removed.map((removed, i) => (
+              <li key={i} {...select(removed.sourceSpan, 'ddl-item ddl-item--removed')}>
+                <span className="ddl-item-body">{removed.label}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
