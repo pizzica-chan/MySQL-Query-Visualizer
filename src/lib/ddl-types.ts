@@ -122,6 +122,8 @@ export interface DdlIndex {
   fromColumn?: string;
   /** 外部キーの列に索引が無いので MySQL が作った索引のとき、その外部キーの名前（表の定義タブだけで使う） */
   fromForeignKey?: string;
+  /** 名前を書かなかったので、MySQL が付けた名前（列の名前、a_2 など）を name に入れたか（表の定義タブだけで使う） */
+  generatedName?: boolean;
   sourceSpan: SourceSpan;
 }
 
@@ -149,6 +151,8 @@ export interface DdlForeignKey {
 
 export interface DdlCheck {
   name?: string;
+  /** 名前を書かなかったので、MySQL が付けた名前（表_chk_1 など）を name に入れたか（表の定義タブだけで使う） */
+  generatedName?: boolean;
   expr: string;
   enforced: boolean;
   /** 列の定義に書いた CHECK のときの列 */

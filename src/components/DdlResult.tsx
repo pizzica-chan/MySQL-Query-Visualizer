@@ -265,6 +265,9 @@ function DdlTableCard({
                 {index.using && <span className="ddl-badge">USING {index.using}</span>}
                 {index.visible === false && <span className="ddl-badge">INVISIBLE</span>}
                 {index.fromColumn && <span className="ddl-item-note">列 {index.fromColumn} の定義に書いたもの</span>}
+                {index.generatedName && index.fromForeignKey === undefined && (
+                  <span className="ddl-item-note">名前は MySQL が付けるもの</span>
+                )}
                 {index.fromForeignKey !== undefined && (
                   <span className="ddl-item-note">外部キー {index.fromForeignKey} の列に索引が無いので、MySQL が作る索引</span>
                 )}
@@ -331,6 +334,7 @@ function DdlTableCard({
                 {check.name && <span className="ddl-item-label">{check.name}</span>}
                 <span className="ddl-item-body ddl-mono">{check.expr}</span>
                 {!check.enforced && <span className="ddl-badge">NOT ENFORCED</span>}
+                {check.generatedName && <span className="ddl-item-note">名前は MySQL が付けるもの</span>}
                 <ChangeBadge change={changeOf(check)} />
               </li>
             ))}

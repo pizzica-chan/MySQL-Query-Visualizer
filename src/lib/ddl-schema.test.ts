@@ -94,7 +94,8 @@ ALTER TABLE s2 ADD c INT;`);
     const copy = schema.tables[1]!;
     expect(columnsOf(copy)).toEqual(['a', 'b', 'c']);
     expect(copy.table.indexes.map(indexName)).toEqual(['PRIMARY', 'ib']);
-    expect(copy.table.checks.map((c) => [c.name, c.expr])).toEqual([[undefined, 'a > 0']]);
+    // CHECK 制約の名前は、写した先の表の名前で付け直す
+    expect(copy.table.checks.map((c) => [c.name, c.expr])).toEqual([['s2_chk_1', 'a > 0']]);
     expect(copy.table.foreignKeys).toEqual([]);
     expect(copy.table.options.map((o) => o.name)).toEqual(['COMMENT']);
     expect(changeOf(copy, copy.table.columns[2]!)).toBe('added');
@@ -153,6 +154,17 @@ ALTER TABLE f5 ADD FOREIGN KEY (a) REFERENCES pz (id), ADD CONSTRAINT FOREIGN KE
 RENAME TABLE f5 TO f6;
 ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
     expect(state.table.foreignKeys.map((f) => f.constraintName)).toEqual(['f6_ibfk_2']);
+  });
+
+  it('名前を書かなかった索引と CHECK 制約に、MySQL が付ける名前を付ける', () => {
+    // 期待する名前は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
+    const state = onlyTable(`CREATE TABLE c1 (a INT CHECK (a > 0), b INT, CHECK (b > 0), CONSTRAINT named CHECK (b < 10), c INT CHECK (c > 0), KEY (a), KEY (a), UNIQUE (a), KEY (b, a));
+ALTER TABLE c1 ADD CHECK (a < 100), ADD KEY (a);
+RENAME TABLE c1 TO c2;
+ALTER TABLE c2 DROP CHECK c2_chk_1;
+ALTER TABLE c2 ADD CHECK (a <> 5);`);
+    expect(state.table.indexes.map(indexName)).toEqual(['a', 'a_2', 'a_3', 'b', 'a_4']);
+    expect(state.table.checks.map((c) => c.name).sort()).toEqual(['c2_chk_2', 'c2_chk_3', 'c2_chk_4', 'c2_chk_5', 'named']);
   });
 
   it('表の名前は大文字と小文字を区別せずに探す', () => {
