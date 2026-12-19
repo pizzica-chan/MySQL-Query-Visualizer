@@ -48,6 +48,8 @@ export interface DdlTableState {
 
 export interface DdlSchema {
   tables: DdlTableState[];
+  /** CHANGE・MODIFY で書き直す前の列の定義（この SQL で作った表のときだけ）。作用説明で、なくなる属性を示すのに使う */
+  previousColumns: Map<DdlAlterAction, DdlColumn>;
   /** 表の定義に当てなかった変更（この SQL で作っていない表への ALTER TABLE など） */
   notes: { message: string; sourceSpan: SourceSpan }[];
 }
@@ -55,6 +57,7 @@ export interface DdlSchema {
 export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSchema {
   const tables: DdlTableState[] = [];
   const notes: DdlSchema['notes'] = [];
+  const previousColumns: DdlSchema['previousColumns'] = new Map();
   /** 名前で表を探す。削除した表は探さない。同じ名前で作り直したときは、あとの表 */
   const find = (name: DdlName): DdlTableState | undefined => {
     for (let i = tables.length - 1; i >= 0; i -= 1) {
@@ -111,7 +114,14 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           if (statement.actions.some(changesDefinition)) notCreated(statement.table, 'ALTER TABLE の変更', statement.sourceSpan);
           break;
         }
-        for (const action of statement.actions) applyAlterAction(state, action, tables);
+        for (const action of statement.actions) {
+          if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
+            const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
+            const previous = state.table.columns[columnIndex(state.table, oldName)];
+            if (previous) previousColumns.set(action, withIndexFlags(state.table, previous));
+          }
+          applyAlterAction(state, action, tables);
+        }
         ensureForeignKeyIndexes(state);
         break;
       }
@@ -159,7 +169,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         break;
     }
   }
-  return { tables, notes };
+  return { tables, notes, previousColumns };
 }
 
 /** 表の定義を変える変更か（ALGORITHM・ORDER BY などは、定義を変えない） */
@@ -616,6 +626,12 @@ function indexesFromColumn(column: DdlColumn): DdlIndex[] {
     indexes.push({ kind: 'UNIQUE', parts: [part], otherOptions: [], fromColumn: column.name, sourceSpan: column.sourceSpan });
   }
   return indexes;
+}
+
+/** 列の定義に、表の索引から分かる主キーかどうかを戻す（写した列は primaryKey を false にしている） */
+function withIndexFlags(table: DdlCreateTable, column: DdlColumn): DdlColumn {
+  const primaryKey = table.indexes.some((index) => index.kind === 'PRIMARY' && index.parts.some((part) => sameName(part.column, column.name)));
+  return { ...column, primaryKey };
 }
 
 function columnIndex(table: DdlCreateTable, name: string): number {

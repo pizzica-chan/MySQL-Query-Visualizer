@@ -65,6 +65,21 @@ describe('DDL の作用説明', () => {
     expect(effect!.lines.map((l) => l.text)).toContain('今ある行に値の同じ行があると、エラーになり、索引を作れません。');
   });
 
+  it('同じ SQL で作った表の MODIFY は、型の変わり方となくなる属性を具体的に伝える', () => {
+    // MySQL 8.4.13 でも、主キーの id は NOT NULL のまま、a は NOT NULL・DEFAULT・COMMENT がなくなった
+    const lines = linesOf(`CREATE TABLE m1 (id INT PRIMARY KEY, a INT NOT NULL DEFAULT 1 COMMENT 'x');
+ALTER TABLE m1 MODIFY id BIGINT, MODIFY a BIGINT;`);
+    expect(lines).toContain('列 id の型を INT から BIGINT に変えます。');
+    expect(lines).toContain("もとの定義にあった NOT NULL・DEFAULT 1・COMMENT 'x' は、書いていないのでなくなります（索引は残ります）。");
+    expect(lines.filter((line) => line.startsWith('もとの定義にあった'))).toHaveLength(1);
+  });
+
+  it('同じ SQL で作った表の CHANGE で名前だけを変えるときは、型の注意を出さない', () => {
+    const lines = linesOf('CREATE TABLE t (a INT NOT NULL); ALTER TABLE t CHANGE a b INT NOT NULL;');
+    expect(lines).toContain('列 a の名前を b に変えます。');
+    expect(lines.join('\n')).not.toContain('新しい型に合わないと');
+  });
+
   it('MODIFY で書き直さなかった属性が消えることを伝える', () => {
     expect(linesOf('ALTER TABLE t MODIFY name VARCHAR(100)').join('\n')).toContain(
       'もとの定義にあって書かなかった NOT NULL・DEFAULT・COMMENT・AUTO_INCREMENT などはなくなります',

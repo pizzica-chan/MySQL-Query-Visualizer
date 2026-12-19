@@ -1,3 +1,4 @@
+import { applyDdlStatements } from './ddl-schema';
 import type { SourceSpan } from './types';
 import type {
   DdlAlterAction,
@@ -64,10 +65,12 @@ function maxTone(lines: readonly DdlEffectLine[]): DdlEffectTone {
 }
 
 export function describeDdlStatements(statements: readonly DdlStatement[]): DdlStatementEffect[] {
-  return statements.map(describeStatement);
+  // CHANGE・MODIFY で書き直す前の列の定義は、前の文を当てて求める（ddl-schema.ts）
+  const { previousColumns } = applyDdlStatements(statements);
+  return statements.map((statement) => describeStatement(statement, previousColumns));
 }
 
-function describeStatement(statement: DdlStatement): DdlStatementEffect {
+function describeStatement(statement: DdlStatement, previousColumns: ReadonlyMap<DdlAlterAction, DdlColumn>): DdlStatementEffect {
   const lines: DdlEffectLine[] = [];
   let title: string;
   let summary: string;
@@ -88,7 +91,7 @@ function describeStatement(statement: DdlStatement): DdlStatementEffect {
         statement.actions.length === 0
           ? `表 ${table} を変えません（変更の指定がありません）。`
           : `表 ${table} の定義を変えます。`;
-      lines.push(...alterTableLines(statement));
+      lines.push(...alterTableLines(statement, previousColumns));
       break;
     }
     case 'createIndex': {
@@ -446,8 +449,61 @@ const REDEFINE_NOTE =
 const TYPE_CHANGE_NOTE =
   '今ある値が新しい型に合わないと、エラーになるか、値が切り詰められて変わります（sql_mode の STRICT_TRANS_TABLES などによります）。';
 
-function alterTableLines(statement: DdlAlterTable): DdlEffectLine[] {
-  return statement.actions.flatMap((action) => alterActionLines(action));
+function alterTableLines(statement: DdlAlterTable, previousColumns: ReadonlyMap<DdlAlterAction, DdlColumn>): DdlEffectLine[] {
+  return statement.actions.flatMap((action) => {
+    const previous = previousColumns.get(action);
+    if (previous && (action.kind === 'changeColumn' || action.kind === 'modifyColumn')) return redefineLines(action, previous);
+    return alterActionLines(action);
+  });
+}
+
+/**
+ * CHANGE・MODIFY で、書き直す前の列の定義が分かるとき（この SQL で作った表）の説明。
+ * 型が変わるかと、もとの定義にあって書かなかったのでなくなる属性を、具体的に示す
+ */
+function redefineLines(
+  action: Extract<DdlAlterAction, { kind: 'changeColumn' | 'modifyColumn' }>,
+  previous: DdlColumn,
+): DdlEffectLine[] {
+  const { column } = action;
+  const span = action.sourceSpan;
+  const renamed = action.kind === 'changeColumn' && action.oldName.name !== column.name;
+  const where = positionText(action.position);
+  const typeChanged = previous.type.text !== column.type.text;
+  const changes = [
+    renamed ? `名前を ${column.name} に` : '',
+    typeChanged ? `型を ${previous.type.text} から ${column.type.text} に` : '',
+  ].filter((text) => text !== '');
+  const head = changes.length > 0 ? `列 ${previous.name} の${changes.join('、')}変えます` : `列 ${previous.name} の定義を書き直します（型は ${column.type.text} のままです）`;
+  const lines: DdlEffectLine[] = [
+    { text: `${head}${where ? `。列の場所を${where}移します` : ''}。`, tone: 'caution', sourceSpan: span },
+  ];
+  const lost = lostAttributes(previous, column);
+  if (lost.length > 0) {
+    lines.push({
+      text: `もとの定義にあった ${lost.join('・')} は、書いていないのでなくなります（索引は残ります）。`,
+      tone: 'caution',
+      sourceSpan: span,
+    });
+  }
+  if (typeChanged) lines.push({ text: TYPE_CHANGE_NOTE, tone: 'caution', sourceSpan: column.type.sourceSpan });
+  return lines;
+}
+
+/** もとの列の定義にあって、書き直した定義に書かなかったので、なくなる属性 */
+function lostAttributes(previous: DdlColumn, column: DdlColumn): string[] {
+  const lost: string[] = [];
+  // 主キーの列は書かなくても NOT NULL のまま（主キーは索引なので残る）
+  if (previous.nullable === false && column.nullable !== false && !previous.primaryKey) lost.push('NOT NULL');
+  if (previous.default && !column.default) lost.push(`DEFAULT ${previous.default.text}`);
+  if (previous.onUpdate && !column.onUpdate) lost.push(`ON UPDATE ${previous.onUpdate.text}`);
+  if (previous.autoIncrement && !column.autoIncrement) lost.push('AUTO_INCREMENT');
+  if (previous.comment !== undefined && column.comment === undefined) lost.push(`COMMENT '${previous.comment}'`);
+  if (previous.type.charset && !column.type.charset) lost.push(`CHARACTER SET ${previous.type.charset}`);
+  if (previous.collate && !column.collate) lost.push(`COLLATE ${previous.collate}`);
+  if (previous.visible === false && column.visible !== false) lost.push('INVISIBLE');
+  if (previous.srid && !column.srid) lost.push(`SRID ${previous.srid}`);
+  return lost;
 }
 
 function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
