@@ -126,6 +126,13 @@ describe('ALTER TABLE', () => {
     ]);
   });
 
+  it('SECONDARY_LOAD と SECONDARY_UNLOAD は、ALGORITHM と LOCK と一緒に書ける', () => {
+    const load = only('ALTER TABLE t ALGORITHM=INPLACE, SECONDARY_LOAD', 'alterTable') as DdlAlterTable;
+    expect(load.actions.map((a) => a.kind)).toEqual(['algorithm', 'secondaryLoad']);
+    const unload = only('ALTER TABLE t SECONDARY_UNLOAD PARTITION (p0, p1)', 'alterTable') as DdlAlterTable;
+    expect(unload.actions).toMatchObject([{ kind: 'secondaryLoad', load: false }]);
+  });
+
   it('ALTER IGNORE TABLE は、ALTER TABLE の構文の誤りとして IGNORE の位置を示す', () => {
     const error = errorOf('ALTER IGNORE TABLE t ADD COLUMN a INT');
     expect(error.message).toContain('「IGNORE」');

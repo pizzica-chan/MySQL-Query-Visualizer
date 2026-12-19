@@ -652,6 +652,18 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
       ];
     case 'force':
       return [{ text: '表を作り直します。定義は変わりません。', tone: 'info', sourceSpan: span }];
+    // MySQL 8.4 リファレンス 15.1.9 ALTER TABLE の SECONDARY_LOAD・SECONDARY_UNLOAD と、HeatWave の「Loading Data」。
+    // 二次エンジンの側のデータを読み込むか取り除く操作で、InnoDB の表の行は変えない
+    case 'secondaryLoad':
+      return [
+        {
+          text: action.load
+            ? 'SECONDARY_ENGINE に指定した二次エンジン（HeatWave など）に、表のデータを読み込みます。表の行は変わりません。'
+            : '二次エンジンから表のデータを取り除きます。表の行は変わりません。',
+          tone: 'info',
+          sourceSpan: span,
+        },
+      ];
     case 'orderBy':
       return [
         {

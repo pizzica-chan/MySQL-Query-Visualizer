@@ -32,6 +32,11 @@ describe('DDL の作用説明', () => {
     expect(tones).toEqual(['danger', 'danger', 'danger', 'danger']);
   });
 
+  it('SECONDARY_LOAD と SECONDARY_UNLOAD は、表の行を変えないことを伝える', () => {
+    expect(linesOf('ALTER TABLE t SECONDARY_LOAD').join('\n')).toContain('二次エンジン（HeatWave など）に、表のデータを読み込みます');
+    expect(linesOf('ALTER TABLE t SECONDARY_UNLOAD').join('\n')).toContain('二次エンジンから表のデータを取り除きます');
+  });
+
   it('索引を足すだけの文は、注意の説明にしない', () => {
     expect(effectsOf('CREATE INDEX i ON t (a)')[0]!.tone).toBe('info');
   });

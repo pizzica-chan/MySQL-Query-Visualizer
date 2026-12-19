@@ -200,6 +200,10 @@ UNLOCK TABLES;`,
     name: 'DEFAULT に続けて書いた文字列（式の中ではつながる）',
     sql: "CREATE TABLE t (a VARCHAR(5) DEFAULT 'a' 'b', b INT CHECK (b <> 'x' 'y'))",
   },
+  {
+    name: '表のオプションの値の形',
+    sql: "CREATE TABLE t (a INT) AUTOEXTEND_SIZE=4M, ROW_FORMAT=dynamic, STATS_AUTO_RECALC=DEFAULT, STATS_SAMPLE_PAGES=DEFAULT, MAX_ROWS=1.5, ENGINE='InnoDB', PACK_KEYS=1, COMPRESSION='zlib'",
+  },
 ];
 
 export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
@@ -232,4 +236,18 @@ export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
   { name: 'ENUM の値に続けて書いた文字列', sql: "CREATE TABLE t (a ENUM('a' 'b'))", errorIncludes: "「'b'」" },
   { name: '索引の COMMENT に続けて書いた文字列', sql: "CREATE TABLE t (a INT, KEY (a) COMMENT 'x' 'y')", errorIncludes: "「'y'」" },
   { name: '表の COMMENT に続けて書いた文字列', sql: "CREATE TABLE t (a INT) COMMENT 'a' 'b'", errorIncludes: "「'b'」" },
+  { name: 'FULLTEXT の索引に USING', sql: 'CREATE TABLE t (a TEXT, FULLTEXT USING BTREE (a))', errorIncludes: '「USING」' },
+  { name: 'SPATIAL の索引の後ろに USING', sql: 'CREATE TABLE t (g POINT NOT NULL SRID 0, SPATIAL KEY (g) USING BTREE)', errorIncludes: '「USING」' },
+  { name: 'CREATE SPATIAL INDEX に USING', sql: 'CREATE SPATIAL INDEX i ON t (g) USING BTREE', errorIncludes: '「USING」' },
+  { name: 'ふつうの索引に WITH PARSER', sql: 'CREATE TABLE t (a INT, KEY (a) WITH PARSER ngram)', errorIncludes: '「WITH」' },
+  { name: 'DROP INDEX の LOCK を 2 回', sql: 'DROP INDEX i ON t LOCK=NONE LOCK=SHARED', errorIncludes: '「LOCK」' },
+  { name: 'CREATE INDEX の ALGORITHM を 2 回', sql: 'CREATE INDEX i ON t (a) ALGORITHM=INPLACE ALGORITHM=COPY', errorIncludes: '「ALGORITHM」' },
+  { name: 'CREATE INDEX の LOCK の後ろの COMMENT', sql: "CREATE INDEX i ON t (a) LOCK=NONE COMMENT 'x'", errorIncludes: '「COMMENT」' },
+  { name: 'AUTO_INCREMENT に負の数', sql: 'CREATE TABLE t (a INT) AUTO_INCREMENT=-1', errorIncludes: '「-」' },
+  { name: 'ROW_FORMAT に無い値', sql: 'CREATE TABLE t (a INT) ROW_FORMAT=FOO', errorIncludes: '「FOO」' },
+  { name: 'MAX_ROWS に文字列', sql: "CREATE TABLE t (a INT) MAX_ROWS='1'", errorIncludes: "「'1'」" },
+  { name: 'COMPRESSION に引用符の無い値', sql: 'CREATE TABLE t (a INT) COMPRESSION=zlib', errorIncludes: '「zlib」' },
+  { name: 'STATS_AUTO_RECALC に 2', sql: 'CREATE TABLE t (a INT) STATS_AUTO_RECALC=2', errorIncludes: '「2」' },
+  { name: 'ALTER TABLE の括弧の一覧に FIRST', sql: 'ALTER TABLE t ADD (d INT FIRST)', errorIncludes: '「FIRST」' },
+  { name: 'SECONDARY_LOAD とほかの指定', sql: 'ALTER TABLE t ADD d INT, SECONDARY_LOAD', errorIncludes: '「SECONDARY_LOAD」' },
 ];

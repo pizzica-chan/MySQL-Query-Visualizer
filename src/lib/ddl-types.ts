@@ -216,6 +216,8 @@ export type DdlAlterAction =
   | { kind: 'keys'; enable: boolean; sourceSpan: SourceSpan }
   | { kind: 'tablespace'; discard: boolean; sourceSpan: SourceSpan }
   | { kind: 'force'; sourceSpan: SourceSpan }
+  /** SECONDARY_LOAD（load: true）と SECONDARY_UNLOAD */
+  | { kind: 'secondaryLoad'; load: boolean; sourceSpan: SourceSpan }
   | { kind: 'orderBy'; columns: string[]; sourceSpan: SourceSpan }
   | { kind: 'validation'; withValidation: boolean; sourceSpan: SourceSpan }
   | { kind: 'algorithm'; value: string; sourceSpan: SourceSpan }

@@ -817,8 +817,12 @@ class StatementParser {
     return index;
   }
 
-  /** USING BTREE / HASH と、古い書き方の TYPE BTREE / HASH */
+  /**
+   * USING BTREE / HASH と、古い書き方の TYPE BTREE / HASH。
+   * FULLTEXT と SPATIAL の索引には書けない（MySQL 8.4 の文法で、全文索引と空間索引のオプションに索引の型が無い）
+   */
   private indexType(index: DdlIndex): void {
+    if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') return;
     if (this.acceptWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH') && this.next())) {
       index.using = this.expectWord('BTREE', 'HASH').upper;
     }
@@ -848,15 +852,19 @@ class StatementParser {
     return parts;
   }
 
-  /** 索引のオプション（KEY_BLOCK_SIZE・USING・WITH PARSER・COMMENT・VISIBLE など） */
+  /**
+   * 索引のオプション（KEY_BLOCK_SIZE・USING・WITH PARSER・COMMENT・VISIBLE など）。
+   * USING は FULLTEXT と SPATIAL の索引に、WITH PARSER は FULLTEXT の索引のほかに書けない
+   */
   private indexOptions(index: DdlIndex): void {
+    const fullTextOrSpatial = index.kind === 'FULLTEXT' || index.kind === 'SPATIAL';
     for (;;) {
       if (this.acceptWord('KEY_BLOCK_SIZE')) {
         this.acceptPunct('=');
         index.otherOptions.push(`KEY_BLOCK_SIZE=${this.expectKind('number').text}`);
-      } else if (this.isWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH'))) {
+      } else if (!fullTextOrSpatial && (this.isWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH')))) {
         this.indexType(index);
-      } else if (this.acceptWords('WITH', 'PARSER')) {
+      } else if (index.kind === 'FULLTEXT' && this.acceptWords('WITH', 'PARSER')) {
         index.otherOptions.push(`WITH PARSER ${this.identifier().name}`);
       } else if (this.acceptWord('COMMENT')) {
         index.comment = this.stringValue();
@@ -995,15 +1003,61 @@ class StatementParser {
     } else {
       this.acceptPunct('=');
       if (name === 'CHARACTER SET' || name === 'COLLATE') value = this.charsetName();
-      else if (this.isPunct('(')) value = `(${this.parenthesized().text})`;
-      else {
-        const token = this.next();
-        if (!token || (token.kind === 'punct' && token.text !== '-')) this.fail(token);
-        value = token!.kind === 'string' ? token!.value : token!.text;
-        if (token!.kind === 'punct') value += this.expectKind('number').text;
-      }
+      else if (name === 'UNION') value = `(${this.parenthesized().text})`;
+      else value = this.tableOptionValue(name);
     }
     return { name, value, sourceSpan: this.spanFrom(start, this.pos - 1) };
+  }
+
+  /**
+   * 表のオプションの値。書ける値の形はオプションごとに決まっている（MySQL 8.4 の文法の create_table_option）。
+   * MySQL 8.4.13 で、ここで受け付けない形（AUTO_INCREMENT=-1、ROW_FORMAT=FOO、MAX_ROWS='1'、
+   * COMPRESSION=zlib、STATS_AUTO_RECALC=2 など）が構文の誤りになることを確かめた
+   */
+  private tableOptionValue(name: string): string {
+    const token = this.peek();
+    if (!token) this.fail();
+    const take = (ok: boolean): string => {
+      if (!ok) this.fail(token);
+      this.next();
+      return token!.kind === 'string' ? token!.value : token!.text;
+    };
+    switch (name) {
+      // 文字列だけを書ける
+      case 'COMMENT':
+      case 'COMPRESSION':
+      case 'CONNECTION':
+      case 'ENCRYPTION':
+      case 'ENGINE_ATTRIBUTE':
+      case 'PASSWORD':
+      case 'SECONDARY_ENGINE_ATTRIBUTE':
+      case 'DATA DIRECTORY':
+      case 'INDEX DIRECTORY':
+        return take(token!.kind === 'string');
+      // 名前か文字列
+      case 'ENGINE':
+      case 'SECONDARY_ENGINE':
+        return take(token!.kind === 'word' || token!.kind === 'quoted' || token!.kind === 'string');
+      case 'ROW_FORMAT':
+        return take(token!.kind === 'word' && ['DEFAULT', 'DYNAMIC', 'FIXED', 'COMPRESSED', 'REDUNDANT', 'COMPACT'].includes(token!.upper)).toUpperCase();
+      case 'INSERT_METHOD':
+        return take(token!.kind === 'word' && ['NO', 'FIRST', 'LAST'].includes(token!.upper)).toUpperCase();
+      // 0 か 1 か DEFAULT
+      case 'PACK_KEYS':
+      case 'STATS_PERSISTENT':
+      case 'STATS_AUTO_RECALC':
+        return take(
+          (token!.kind === 'word' && token!.upper === 'DEFAULT') || (token!.kind === 'number' && [0, 1].includes(Number(token!.text))),
+        );
+      case 'STATS_SAMPLE_PAGES':
+        return take((token!.kind === 'word' && token!.upper === 'DEFAULT') || token!.kind === 'number');
+      // 大きさ。4M のように単位を付けて書ける
+      case 'AUTOEXTEND_SIZE':
+        return take(token!.kind === 'number' || token!.kind === 'word');
+      // 負でない数（AUTO_INCREMENT・AVG_ROW_LENGTH・CHECKSUM・DELAY_KEY_WRITE・KEY_BLOCK_SIZE・MAX_ROWS・MIN_ROWS）
+      default:
+        return take(token!.kind === 'number');
+    }
   }
 
   /** PARTITION BY … を、書いたとおりの文字列で取る。続く問い合わせの前で止まる */
@@ -1031,6 +1085,16 @@ class StatementParser {
     const actions: DdlAlterAction[] = [];
     if (!this.atEnd()) {
       for (;;) {
+        // SECONDARY_LOAD・SECONDARY_UNLOAD は、ALGORITHM と LOCK のほかの指定と一緒には書けない。
+        // 後ろに PARTITION (…) を書ける。MySQL 8.4.13 で、ADD などと並べると構文の誤りになることを確かめた
+        if (this.isWord('SECONDARY_LOAD', 'SECONDARY_UNLOAD')) {
+          if (actions.some((action) => action.kind !== 'algorithm' && action.kind !== 'lock')) this.fail();
+          const actionStart = this.pos;
+          const load = this.next()!.upper === 'SECONDARY_LOAD';
+          if (this.isWord('PARTITION')) this.pos = this.tokens.length;
+          actions.push({ kind: 'secondaryLoad', load, sourceSpan: this.spanFrom(actionStart, this.pos - 1) });
+          break;
+        }
         const partition = this.partitionOperation();
         if (partition) {
           actions.push(partition);
@@ -1202,7 +1266,8 @@ class StatementParser {
     const actions: DdlAlterAction[] = [];
     do {
       const elementStart = this.pos;
-      actions.push(this.elementToAction(this.tableElementAt(), elementStart));
+      // 括弧で囲んだ一覧の列には FIRST・AFTER を書けない（MySQL 8.4.13 で構文の誤りになることを確かめた）
+      actions.push(this.elementToAction(this.tableElementAt(), elementStart, false));
     } while (this.acceptPunct(','));
     this.expectPunct(')');
     if (actions.length === 1) actions[0]!.sourceSpan = this.spanFrom(start, this.pos - 1);
@@ -1215,9 +1280,9 @@ class StatementParser {
     return { kind: 'addColumn', column, ...(position ? { position } : {}), sourceSpan: this.spanFrom(start, this.pos - 1) };
   }
 
-  private elementToAction(element: ReturnType<StatementParser['tableElementAt']>, start: number): DdlAlterAction {
+  private elementToAction(element: ReturnType<StatementParser['tableElementAt']>, start: number, withPosition = true): DdlAlterAction {
     if (element.kind === 'column') {
-      const position = this.columnPosition();
+      const position = withPosition ? this.columnPosition() : undefined;
       return { kind: 'addColumn', column: element.column, ...(position ? { position } : {}), sourceSpan: this.spanFrom(start, this.pos - 1) };
     }
     const sourceSpan = this.spanFrom(start, this.pos - 1);
@@ -1259,11 +1324,14 @@ class StatementParser {
     return { kind: 'createIndex', sourceSpan: this.spanFrom(start, this.tokens.length - 1), table, index, options };
   }
 
-  /** ALGORITHM [=] … と LOCK [=] … */
+  /** ALGORITHM [=] … と LOCK [=] …（CREATE INDEX・DROP INDEX）。どちらも 1 回だけ書ける */
   private algorithmLockOptions(): string[] {
     const options: string[] = [];
+    const seen = new Set<string>();
     while (this.isWord('ALGORITHM', 'LOCK')) {
+      if (seen.has(this.peek()!.upper)) this.fail();
       const key = this.next()!.upper;
+      seen.add(key);
       this.acceptPunct('=');
       const value = this.next();
       if (!value || value.kind !== 'word') this.fail(value);
