@@ -105,6 +105,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           table.options = [...source.table.options];
           if (source.table.partition) table.partition = source.table.partition;
         }
+        if (!source) table.columns = table.columns.map((column) => inheritCharset(table, column));
         const state: DdlTableState = { table, changes: new Map(), removed: [], altered: false };
         // 名前と番号は書いた順に付けるので、前のものに名前を付けてから次のものを見る
         const indexes = table.indexes;
@@ -330,7 +331,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
   if (changesDefinition(action)) state.altered = true;
   switch (action.kind) {
     case 'addColumn': {
-      const column = copyColumn(action.column);
+      const column = inheritCharset(table, copyColumn(action.column));
       insertColumn(table.columns, column, action.position);
       mark(state, column, 'added', span);
       for (const index of indexesFromColumn(action.column)) addIndex(state, index, span);
@@ -435,7 +436,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
       const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
       const at = columnIndex(table, oldName);
       if (at < 0) return;
-      const column = copyColumn(action.column);
+      const column = inheritCharset(table, copyColumn(action.column));
       table.columns.splice(at, 1);
       if (action.position) insertColumn(table.columns, column, action.position);
       else table.columns.splice(at, 0, column);
@@ -477,6 +478,19 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
     case 'convertCharset': {
       setOption(state, { name: 'CHARACTER SET', value: action.charset, sourceSpan: span }, span);
       if (action.collate) setOption(state, { name: 'COLLATE', value: action.collate, sourceSpan: span }, span);
+      // CONVERT TO は、文字セットを書いた列も含めて、文字列の列をすべてこの文字セットに変える。
+      // 列に書いた照合順序もなくなる（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+      if (action.charset.toUpperCase() === 'DEFAULT') return;
+      table.columns = table.columns.map((column) => {
+        if (!column.type.textual || column.type.charset?.toLowerCase() === 'binary') return column;
+        const type = { ...column.type, text: column.type.text.replace(CHARSET_IN_TYPE, '') };
+        delete type.charset;
+        delete type.binary;
+        const converted: DdlColumn = { ...column, type, inheritedCharset: action.charset };
+        delete converted.collate;
+        mark(state, converted, state.changes.get(column)?.kind === 'added' ? 'added' : 'changed', span);
+        return converted;
+      });
       return;
     }
     case 'tableOptions':
@@ -818,4 +832,27 @@ function copyTable(statement: DdlCreateTable): DdlCreateTable {
 
 function copyColumn(column: DdlColumn): DdlColumn {
   return { ...column, primaryKey: false, unique: false };
+}
+
+/** 型の書き方の後ろの、文字セットの指定（[BINARY] CHARACTER SET x [BINARY] など） */
+const CHARSET_IN_TYPE = /(?:\s+BINARY)?\s+(?:CHARACTER\s+SET\s+\S+|CHARSET\s+\S+|ASCII|UNICODE)(?:\s+BINARY)?$|\s+BINARY$/i;
+
+/**
+ * 文字セットも照合順序も書かなかった文字列の列に、表の既定の文字セットを受け継がせる。
+ * NCHAR などは型が utf8mb3 を決めるので、受け継がない
+ */
+function inheritCharset(table: DdlCreateTable, column: DdlColumn): DdlColumn {
+  const { type } = column;
+  if (!type.textual || type.charset || column.collate || /^(?:NATIONAL|NCHAR|NVARCHAR)/.test(type.name)) return column;
+  const charset = tableCharset(table);
+  return charset ? { ...column, inheritedCharset: charset } : column;
+}
+
+/** 表の既定の文字セット。COLLATE だけを書いたときは、照合順序の名前の最初の「_」の前 */
+export function tableCharset(table: DdlCreateTable): string | undefined {
+  const charset = table.options.find((option) => option.name === 'CHARACTER SET')?.value;
+  if (charset && charset.toUpperCase() !== 'DEFAULT') return charset;
+  const collate = table.options.find((option) => option.name === 'COLLATE')?.value;
+  if (collate && collate.toUpperCase() !== 'DEFAULT') return collate.split('_')[0];
+  return undefined;
 }

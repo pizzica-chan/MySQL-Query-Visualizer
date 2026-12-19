@@ -735,6 +735,7 @@ class StatementParser {
       this.next();
     }
     const type: DdlDataType = { name, params: [], unsigned: false, zerofill: false, text: '', sourceSpan: { start: token!.start, end: token!.end } };
+    if (spec!.text) type.textual = true;
     const typeToken = this.tokens[start]!;
     if (spec!.params === 'values') {
       if (!this.isPunct('(')) this.fail(this.peek(), `${name} には値の一覧が必要です（例: ${name}('a', 'b')）`);

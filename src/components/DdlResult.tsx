@@ -7,7 +7,7 @@ import {
   tableLabel,
   type DdlStatementEffect,
 } from '../lib/ddl-effect';
-import { applyDdlStatements, type DdlChange, type DdlSchema, type DdlTableState } from '../lib/ddl-schema';
+import { applyDdlStatements, tableCharset, type DdlChange, type DdlSchema, type DdlTableState } from '../lib/ddl-schema';
 import type { DdlColumn, DdlForeignKey, DdlName, DdlScript } from '../lib/ddl-types';
 import { sourceSelectableProps, type OnSourceSpanSelect } from '../lib/source-link';
 import { handleTabListKeyDown } from '../lib/tab-keys';
@@ -245,7 +245,7 @@ function DdlTableCard({
                   <td className="ddl-column-type">{column.type.text}</td>
                   <td className="ddl-column-null">{nullLabel(column, primaryColumns)}</td>
                   <td className="ddl-column-default">{defaultLabel(column)}</td>
-                  <td className="ddl-column-other">{otherLabels(column).join('、')}</td>
+                  <td className="ddl-column-other">{otherLabels(column, tableCharset(statement)).join('、')}</td>
                 </tr>
               ))}
             </tbody>
@@ -405,9 +405,13 @@ function defaultLabel(column: DdlColumn): string {
   return parts.join('、');
 }
 
-function otherLabels(column: DdlColumn): string[] {
+function otherLabels(column: DdlColumn, currentCharset: string | undefined): string[] {
   const labels: string[] = [];
   if (column.visible === false) labels.push('INVISIBLE');
+  // 表の既定の文字セットを受け継いだ列は、そのあと表の既定を変えて、今の既定と違うときだけ出す（同じなら書くまでもない）
+  if (column.inheritedCharset && column.inheritedCharset.toLowerCase() !== currentCharset?.toLowerCase()) {
+    labels.push(`文字セット ${column.inheritedCharset}（作ったときの表の既定）`);
+  }
   if (column.collate) labels.push(`COLLATE ${column.collate}`);
   if (column.srid) labels.push(`SRID ${column.srid}`);
   for (const check of column.checks) labels.push(`CHECK (${check.expr})${check.enforced ? '' : ' NOT ENFORCED'}`);

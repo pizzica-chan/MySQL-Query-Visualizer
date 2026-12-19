@@ -50,6 +50,8 @@ export interface DdlDataType {
   charset?: string;
   /** 型に書いた BINARY（照合順序をその文字セットの _bin にする） */
   binary?: boolean;
+  /** 文字セットを持つ型（CHAR・VARCHAR・TEXT・ENUM・SET など）か */
+  textual?: boolean;
   /** 書いたとおりの型（空白は 1 つにまとめる） */
   text: string;
   sourceSpan: SourceSpan;
@@ -87,6 +89,11 @@ export interface DdlColumn {
   srid?: string;
   /** COLUMN_FORMAT・STORAGE・ENGINE_ATTRIBUTE など、表示だけする指定 */
   otherOptions: string[];
+  /**
+   * 文字セットを書かなかった文字列の列が、表の既定から受け継いだ文字セット（表の定義タブだけで使う）。
+   * 列を作ったときの表の既定で決まり、あとで表の既定を変えても変わらない
+   */
+  inheritedCharset?: string;
   /** 列に書いた REFERENCES。MySQL 8.4 は読むだけで、外部キーを作らない */
   inlineReference?: DdlReference;
   checks: DdlCheck[];

@@ -57,6 +57,15 @@ describe('App — DDL の解析', () => {
     expect(host.querySelector('.ddl-schema-notes')?.textContent).toContain('最後の定義です');
   });
 
+  it('表の既定の文字セットを変えたあと、前からある列の文字セットが今の既定と違うことを出す', () => {
+    renderWith({
+      mode: 'analyze',
+      sql: 'CREATE TABLE t (a VARCHAR(5)) DEFAULT CHARSET=latin1;\nALTER TABLE t DEFAULT CHARACTER SET utf8mb4, ADD b VARCHAR(5);',
+    });
+    const others = [...host.querySelectorAll('.ddl-column-other')].map((cell) => cell.textContent);
+    expect(others).toEqual(['文字セット latin1（作ったときの表の既定）', '']);
+  });
+
   it('作用説明のタブに切り替えると、文ごとの作用を出す', () => {
     renderWith({ mode: 'analyze', sql: 'CREATE TABLE t (a INT);\nDROP TABLE t;' });
     const effectTab = host.querySelector<HTMLButtonElement>('[data-tab-id="effect"]');

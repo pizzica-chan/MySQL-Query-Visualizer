@@ -218,6 +218,38 @@ CREATE TABLE ch3 (a INT CHECK (a > 0), w INT, b INT, CHECK (a > b));`;
     });
   });
 
+  it('文字列の列は作ったときの表の既定の文字セットを受け継ぎ、CONVERT TO ですべて変わる', () => {
+    // MySQL 8.4.13 の SHOW CREATE TABLE と同じ: a と e は latin1 のまま、c は utf8mb4。CONVERT TO のあとは、b の照合順序もなくなる
+    const sql = `CREATE TABLE cs (a VARCHAR(5), b VARCHAR(5) COLLATE utf8mb4_bin, n NCHAR(2), e ENUM('x'), i INT) DEFAULT CHARSET=latin1;
+ALTER TABLE cs DEFAULT CHARACTER SET utf8mb4;
+ALTER TABLE cs ADD c VARCHAR(5);`;
+    const before = onlyTable(sql);
+    expect(before.table.columns.map((c) => [c.name, c.inheritedCharset])).toEqual([
+      ['a', 'latin1'],
+      ['b', undefined],
+      ['n', undefined],
+      ['e', 'latin1'],
+      ['i', undefined],
+      ['c', 'utf8mb4'],
+    ]);
+    const after = onlyTable(`${sql}\nALTER TABLE cs CONVERT TO CHARACTER SET utf8mb4;`);
+    expect(after.table.columns.map((c) => [c.name, c.inheritedCharset, c.collate])).toEqual([
+      ['a', 'utf8mb4', undefined],
+      ['b', 'utf8mb4', undefined],
+      ['n', 'utf8mb4', undefined],
+      ['e', 'utf8mb4', undefined],
+      ['i', undefined, undefined],
+      ['c', 'utf8mb4', undefined],
+    ]);
+    expect(after.table.columns[2]!.type.text).toBe('NCHAR(2)');
+  });
+
+  it('列に書いた文字セットは、CONVERT TO で型の書き方からも外す', () => {
+    const state = onlyTable(`CREATE TABLE t (a VARCHAR(5) CHARACTER SET latin1 BINARY, b CHAR(2) BYTE);
+ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4;`);
+    expect(state.table.columns.map((c) => c.type.text)).toEqual(['VARCHAR(5)', 'CHAR(2) BYTE']);
+  });
+
   it('表の名前は大文字と小文字を区別せずに探す', () => {
     const state = onlyTable('CREATE TABLE Users (a INT); ALTER TABLE users ADD b INT;');
     expect(columnsOf(state)).toEqual(['a', 'b']);
