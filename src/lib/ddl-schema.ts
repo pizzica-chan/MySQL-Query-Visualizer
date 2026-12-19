@@ -119,6 +119,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         for (const foreignKey of foreignKeys) table.foreignKeys.push(nameForeignKey(state, foreignKey));
         ensureForeignKeyIndexes(state);
         tables.push(state);
+        const error = foreignKeyTypeError(state, tables, { foreignKeys: state.table.foreignKeys, columns: [] });
+        if (error) {
+          tables.pop();
+          problems.set(statement, [{ message: error, fails: true }]);
+          notes.push({ message: `この文は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
+        }
         break;
       }
       case 'alterTable': {
@@ -129,6 +135,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         const snapshot = takeSnapshot(tables);
         const indexesBefore = [...state.table.indexes];
+        const foreignKeysBefore = [...state.table.foreignKeys];
         let error: string | undefined;
         for (const action of statement.actions) {
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
@@ -140,6 +147,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           applyAlterAction(state, action, tables);
         }
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
+        error ??= foreignKeyTypeError(state, tables, {
+          foreignKeys: state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f)),
+          columns: statement.actions.flatMap((a) => (a.kind === 'changeColumn' || a.kind === 'modifyColumn' ? [a.column.name] : [])),
+        });
         if (error) failed(statement, error, snapshot);
         else ensureForeignKeyIndexes(state);
         break;
@@ -316,6 +327,78 @@ function foreignKeyIndexError(state: DdlTableState, indexesBefore: readonly DdlI
     if (columns.length === 0 || state.table.indexes.some((index) => covers(index, columns))) continue;
     const index = dropped.find((d) => covers(d, columns));
     if (index) return `${index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `}は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。`;
+  }
+  return undefined;
+}
+
+/** 整数の型の別名を、MySQL が使う名前にそろえる（13.1.1 Numeric Data Type Syntax） */
+const INTEGER_TYPES: Record<string, string> = {
+  TINYINT: 'TINYINT', INT1: 'TINYINT', BOOL: 'TINYINT', BOOLEAN: 'TINYINT',
+  SMALLINT: 'SMALLINT', INT2: 'SMALLINT',
+  MEDIUMINT: 'MEDIUMINT', INT3: 'MEDIUMINT', MIDDLEINT: 'MEDIUMINT',
+  INT: 'INT', INTEGER: 'INT', INT4: 'INT',
+  BIGINT: 'BIGINT', INT8: 'BIGINT', SERIAL: 'BIGINT',
+};
+
+/** 文字列の列の文字セット。分からなければ undefined */
+function columnCharset(column: DdlColumn): string | undefined {
+  if (!column.type.textual) return undefined;
+  if (column.type.charset) return column.type.charset.toLowerCase();
+  if (column.collate) return column.collate.split('_')[0]!.toLowerCase();
+  if (/^(?:NATIONAL|NCHAR|NVARCHAR)/.test(column.type.name)) return 'utf8mb3';
+  return column.inheritedCharset?.toLowerCase();
+}
+
+/**
+ * 外部キーの列と参照先の列の型が合わない理由。分かる食い違いだけを返す（分からないときは undefined）。
+ * 整数は型と符号の有無が同じでなければならず、文字列は文字セットが同じでなければならない。
+ * 長さ・DECIMAL の桁数・秒の小数部の桁数は違ってもよい。どれも MySQL 8.4.13 で確かめた（15.1.20.5 FOREIGN KEY Constraints）
+ */
+function typeMismatch(child: DdlColumn, parent: DdlColumn): string | undefined {
+  const childInteger = INTEGER_TYPES[child.type.name];
+  const parentInteger = INTEGER_TYPES[parent.type.name];
+  if (childInteger || parentInteger) {
+    if (childInteger && parentInteger && childInteger !== parentInteger) return `${childInteger} と ${parentInteger}`;
+    const unsigned = (column: DdlColumn) => column.type.unsigned || column.type.name === 'SERIAL';
+    if (childInteger && parentInteger && unsigned(child) !== unsigned(parent)) return '符号の有無が違う';
+    return undefined;
+  }
+  const childCharset = columnCharset(child);
+  const parentCharset = columnCharset(parent);
+  if (childCharset && parentCharset && childCharset !== parentCharset) return `文字セット ${childCharset} と ${parentCharset}`;
+  return undefined;
+}
+
+/**
+ * 外部キーの列と参照先の列の型が合わないとき、MySQL はエラーにする（ERROR 3780。foreign_key_checks を 0 にしてもエラーになる）。
+ * 調べるのは、この文で足した外部キーと、この文で書き直した列を使う外部キーだけ
+ */
+function foreignKeyTypeError(
+  state: DdlTableState,
+  tables: readonly DdlTableState[],
+  touched: { foreignKeys: readonly DdlForeignKey[]; columns: readonly string[] },
+): string | undefined {
+  const pairs: { owner: DdlTableState; foreignKey: DdlForeignKey }[] = [
+    ...state.table.foreignKeys
+      .filter((f) => touched.foreignKeys.includes(f) || f.columns.some((c) => touched.columns.some((t) => sameName(c, t))))
+      .map((foreignKey) => ({ owner: state, foreignKey })),
+    ...referencingForeignKeys(tables, state.table.table)
+      .filter(({ foreignKey }) => foreignKey.reference.columns.some((c) => touched.columns.some((t) => sameName(c, t))))
+      .map(({ state: owner, foreignKey }) => ({ owner, foreignKey })),
+  ];
+  for (const { owner, foreignKey } of pairs) {
+    const parent = tables.find((t) => !t.droppedBy && sameTable(t.table.table, foreignKey.reference.table));
+    if (!parent) continue;
+    for (let i = 0; i < foreignKey.columns.length; i += 1) {
+      const child = owner.table.columns[columnIndex(owner.table, foreignKey.columns[i]!)];
+      const parentName = foreignKey.reference.columns[i];
+      const referenced = parentName === undefined ? undefined : parent.table.columns[columnIndex(parent.table, parentName)];
+      if (!child || !referenced) continue;
+      const reason = typeMismatch(child, referenced);
+      if (reason) {
+        return `外部キー ${foreignKey.constraintName} の列 ${child.name} と、参照先の表 ${tableName(parent.table.table)} の列 ${referenced.name} の型が合わない（${reason}）ので、MySQL はエラーにします（ERROR 3780）。`;
+      }
+    }
   }
   return undefined;
 }

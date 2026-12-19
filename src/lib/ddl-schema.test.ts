@@ -206,6 +206,44 @@ CREATE TABLE ch3 (a INT CHECK (a > 0), w INT, b INT, CHECK (a > b));`;
       },
     );
 
+    // 外部キーの列の型の組み合わせ（参照先, 外部キーの列）。MySQL 8.4.13 で同じ組み合わせを試した
+    const typePair = (parent: string, child: string) => {
+      const { script, schema } = schemaOf(`CREATE TABLE px (k ${parent}, PRIMARY KEY (k));
+CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
+      return { messages: (schema.problems.get(script.statements[1]!) ?? []).map((p) => p.message), schema };
+    };
+
+    it.each([
+      ['INT', 'INT UNSIGNED', '符号の有無が違う'],
+      ['INT', 'BIGINT', 'BIGINT と INT'],
+      ['INT', 'INT ZEROFILL', '符号の有無が違う'],
+      ['VARCHAR(10) CHARACTER SET latin1', 'VARCHAR(10) CHARACTER SET utf8mb4', '文字セット utf8mb4 と latin1'],
+    ])('参照先 %s と外部キーの列 %s は ERROR 3780', (parent, child, reason) => {
+      const { messages, schema } = typePair(parent, child);
+      expect(messages.join('\n')).toContain(`（${reason}）ので、MySQL はエラーにします（ERROR 3780）`);
+      // 作れない表は、表の定義に入れない
+      expect(schema.tables.map((t) => t.table.table.name)).toEqual(['px']);
+    });
+
+    it.each([
+      ['INT', 'INT(11)'],
+      ['INT', 'INTEGER'],
+      ['VARCHAR(10)', 'VARCHAR(20)'],
+      ['VARCHAR(10)', 'CHAR(10)'],
+      ['DECIMAL(10,2)', 'DECIMAL(12,2)'],
+      ['DATETIME', 'DATETIME(3)'],
+      ['TINYINT(1)', 'BOOL'],
+      ['BIGINT UNSIGNED', 'SERIAL'],
+    ])('参照先 %s と外部キーの列 %s はエラーにならない', (parent, child) => {
+      expect(typePair(parent, child).messages).toEqual([]);
+    });
+
+    it('参照先の列の型を変えて外部キーの列と合わなくなる ALTER TABLE は ERROR 3780', () => {
+      expect(problemsOf('ALTER TABLE pa MODIFY id BIGINT').messages.join('\n')).toContain('ERROR 3780');
+      expect(problemsOf('ALTER TABLE ch MODIFY p BIGINT').messages.join('\n')).toContain('ERROR 3780');
+      expect(problemsOf('ALTER TABLE ch MODIFY y BIGINT').messages).toEqual([]);
+    });
+
     it('エラーになる ALTER TABLE は表の定義に当てず、当てなかったことを書く', () => {
       const { schema } = problemsOf('ALTER TABLE ch ADD z INT, DROP INDEX k;');
       const child = schema.tables.find((s) => s.table.table.name === 'ch')!;
