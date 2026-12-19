@@ -107,7 +107,7 @@ export function containsDdlStatement(sql: string): boolean {
     // DDL なら DDL として解析し、閉じていない位置をエラーに出す
     return startsWithDdlWord(sql);
   }
-  return splitStatements(tokens).some((statement) => {
+  return splitStatements(sql, tokens).some((statement) => {
     const first = statement[0];
     return first?.kind === 'word' && DDL_FIRST_WORDS.has(first.upper);
   });
@@ -146,7 +146,7 @@ export function parseDdl(sql: string): DdlScript {
   const statements: DdlStatement[] = [];
   const skipped: DdlSkippedStatement[] = [];
   const allNotes: DdlNote[] = [...notes];
-  for (const statementTokens of splitStatements(tokens)) {
+  for (const statementTokens of splitStatements(sql, tokens)) {
     const parser = new StatementParser(sql, statementTokens);
     const result = parser.parseStatement();
     if ('skipped' in result) skipped.push(result.skipped);
@@ -165,12 +165,53 @@ export function parseDdl(sql: string): DdlScript {
   return { statements, skipped, notes: allNotes };
 }
 
-/** 括弧の外の「;」で文に分ける。空の文は除く */
-function splitStatements(tokens: readonly DdlToken[]): DdlToken[][] {
+/**
+ * 括弧の外の「;」で文に分ける。空の文は除く。
+ * mysqldump の出力のように、mysql クライアントの DELIMITER の行で区切りの文字を変えたときは、その文字で分ける。
+ * トリガーやストアドプログラムの本体の「;」で分けると、本体の中の ALTER TABLE などを、別の文として読んでしまう。
+ * DELIMITER の行は mysql クライアントへの指示で、サーバーに送る文ではないので、文に入れない
+ */
+function splitStatements(sql: string, tokens: readonly DdlToken[]): DdlToken[][] {
   const statements: DdlToken[][] = [];
   let current: DdlToken[] = [];
   let depth = 0;
+  let delimiter = ';';
+  /** これより前から始まる字句は DELIMITER の行か区切りの文字なので、読み飛ばす */
+  let skipUntil = 0;
+  /** 次に区切りの文字が現れる位置（無ければ SQL の長さ）。字句ごとに探し直すと、長い SQL で遅くなる */
+  let nextDelimiter = -1;
   for (const token of tokens) {
+    if (token.start < skipUntil) continue;
+    if (current.length === 0 && token.kind === 'word' && token.upper === 'DELIMITER' && atLineStart(sql, token.start)) {
+      const lineEnd = sql.indexOf('\n', token.end) < 0 ? sql.length : sql.indexOf('\n', token.end);
+      const next = /^[ \t]+(\S+)/.exec(sql.slice(token.end, lineEnd));
+      if (next) {
+        delimiter = next[1]!;
+        skipUntil = lineEnd;
+        nextDelimiter = -1;
+        continue;
+      }
+    }
+    if (delimiter !== ';') {
+      if (nextDelimiter < token.start) {
+        const found = sql.indexOf(delimiter, token.start);
+        nextDelimiter = found < 0 ? sql.length : found;
+      }
+      const at = nextDelimiter;
+      if (at < Math.max(token.end, token.start + 1)) {
+        // 区切りの文字が字句の途中から始まるとき（END$$ など）は、その前までを字句にする
+        if (at > token.start) {
+          const text = sql.slice(token.start, at);
+          current.push({ ...token, text, value: text, upper: text.toUpperCase(), end: at });
+        }
+        if (current.length > 0) statements.push(current);
+        current = [];
+        skipUntil = at + delimiter.length;
+        continue;
+      }
+      current.push(token);
+      continue;
+    }
     if (token.kind === 'punct') {
       if (token.text === '(') depth += 1;
       else if (token.text === ')') depth = Math.max(0, depth - 1);
@@ -184,6 +225,12 @@ function splitStatements(tokens: readonly DdlToken[]): DdlToken[][] {
   }
   if (current.length > 0) statements.push(current);
   return statements;
+}
+
+/** 行の始まりか（前に空白しか無い） */
+function atLineStart(sql: string, offset: number): boolean {
+  const lineStart = sql.lastIndexOf('\n', offset - 1) + 1;
+  return sql.slice(lineStart, offset).trim() === '';
 }
 
 interface TypeSpec {

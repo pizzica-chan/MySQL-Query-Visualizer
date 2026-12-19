@@ -140,6 +140,27 @@ describe('ALTER TABLE', () => {
   });
 });
 
+describe('DELIMITER', () => {
+  it('区切りの文字を変えたあいだは、その文字で文に分け、本体の中の ALTER TABLE を別の文にしない', () => {
+    const sql = `CREATE TABLE t (a INT);
+DELIMITER $$
+CREATE PROCEDURE p() BEGIN SELECT 1; ALTER TABLE t ADD x INT; END$$
+CREATE TABLE u (b INT)$$
+DELIMITER ;
+ALTER TABLE t ADD b INT;`;
+    const script = parseDdl(sql);
+    expect(script.statements.map((s) => sql.slice(s.sourceSpan.start, s.sourceSpan.end))).toEqual([
+      'CREATE TABLE t (a INT)',
+      'CREATE TABLE u (b INT)',
+      'ALTER TABLE t ADD b INT',
+    ]);
+    // DELIMITER の行は mysql クライアントへの指示なので、解析しなかった文にも入れない
+    expect(script.skipped.map((s) => sql.slice(s.sourceSpan.start, s.sourceSpan.end))).toEqual([
+      'CREATE PROCEDURE p() BEGIN SELECT 1; ALTER TABLE t ADD x INT; END',
+    ]);
+  });
+});
+
 describe('対応していない文', () => {
   it('DDL でない文と対応していない DDL は、解析しない文として残す', () => {
     const script = parseDdl('SET NAMES utf8mb4;\nCREATE VIEW v AS SELECT 1;\nCREATE TABLE t (a INT);');
