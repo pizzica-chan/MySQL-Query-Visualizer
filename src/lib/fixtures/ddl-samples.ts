@@ -204,6 +204,15 @@ UNLOCK TABLES;`,
     name: '表のオプションの値の形',
     sql: "CREATE TABLE t (a INT) AUTOEXTEND_SIZE=4M, ROW_FORMAT=dynamic, STATS_AUTO_RECALC=DEFAULT, STATS_SAMPLE_PAGES=DEFAULT, MAX_ROWS=1.5, ENGINE='InnoDB', PACK_KEYS=1, COMPRESSION='zlib'",
   },
+  {
+    name: 'パーティションの区切り方',
+    sql: 'CREATE TABLE t1 (a INT PRIMARY KEY) PARTITION BY LINEAR KEY ALGORITHM = 2 () PARTITIONS 2;\nCREATE TABLE t2 (a INT, b INT) PARTITION BY LIST COLUMNS (a, b) (PARTITION p0 VALUES IN ((1, 2)))',
+  },
+  {
+    name: 'ALTER TABLE のパーティションの操作を書ける位置',
+    setup: 'CREATE TABLE t (id INT, a INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20));',
+    sql: 'ALTER TABLE t ALGORITHM=INPLACE, DROP PARTITION p0;\nALTER TABLE t ADD d INT PARTITION BY HASH (id) PARTITIONS 2;\nALTER TABLE t ENGINE=InnoDB REMOVE PARTITIONING;\nALTER TABLE t ALTER d SET DEFAULT (1)',
+  },
 ];
 
 export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
@@ -250,4 +259,10 @@ export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
   { name: 'STATS_AUTO_RECALC に 2', sql: 'CREATE TABLE t (a INT) STATS_AUTO_RECALC=2', errorIncludes: '「2」' },
   { name: 'ALTER TABLE の括弧の一覧に FIRST', sql: 'ALTER TABLE t ADD (d INT FIRST)', errorIncludes: '「FIRST」' },
   { name: 'SECONDARY_LOAD とほかの指定', sql: 'ALTER TABLE t ADD d INT, SECONDARY_LOAD', errorIncludes: '「SECONDARY_LOAD」' },
+  { name: 'PARTITION BY に無い区切り方', sql: 'CREATE TABLE t (a INT) PARTITION BY FOO (a)', errorIncludes: '「FOO」' },
+  { name: 'PARTITION BY HASH の括弧が無い', sql: 'CREATE TABLE t (a INT) PARTITION BY HASH a', errorIncludes: '「a」' },
+  { name: 'PARTITION BY の後ろに「,」で ADD', sql: 'ALTER TABLE t PARTITION BY KEY (id) PARTITIONS 2, ADD d INT', errorIncludes: '「,」' },
+  { name: '「,」の後ろの REMOVE PARTITIONING', sql: 'ALTER TABLE t ADD d INT, REMOVE PARTITIONING', errorIncludes: '「REMOVE」' },
+  { name: 'ADD と DROP PARTITION', sql: 'ALTER TABLE t ADD d INT, DROP PARTITION p0', errorIncludes: '「DROP」' },
+  { name: 'SET DEFAULT に括弧で囲まない関数', sql: 'ALTER TABLE t ALTER a SET DEFAULT CURRENT_TIMESTAMP', errorIncludes: '「CURRENT_TIMESTAMP」' },
 ];

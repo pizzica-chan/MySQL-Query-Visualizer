@@ -1060,13 +1060,34 @@ class StatementParser {
     }
   }
 
-  /** PARTITION BY … を、書いたとおりの文字列で取る。続く問い合わせの前で止まる */
+  /**
+   * PARTITION BY … を、書いたとおりの文字列で取る。続く問い合わせの前で止まる。
+   * 区切り方（[LINEAR] HASH (式)・[LINEAR] KEY [ALGORITHM = n] (列)・RANGE / LIST の (式) か COLUMNS (列)）だけを確かめ、
+   * 後ろのパーティションの定義は確かめない
+   */
   private partitionClause(): { text: string; sourceSpan: SourceSpan } {
     const start = this.pos;
+    this.expectWord('PARTITION');
+    this.expectWord('BY');
+    if (this.acceptWord('LINEAR')) {
+      this.expectWord('HASH', 'KEY');
+    } else {
+      this.expectWord('HASH', 'KEY', 'RANGE', 'LIST');
+    }
+    const method = this.tokens[this.pos - 1]!.upper;
+    if (method === 'KEY' && this.acceptWord('ALGORITHM')) {
+      this.expectPunct('=');
+      this.expectKind('number');
+    }
+    if ((method === 'RANGE' || method === 'LIST') && this.acceptWord('COLUMNS')) this.parenthesized();
+    else if (method === 'KEY' && this.isPunct('(') && this.peek(1)?.kind === 'punct' && this.peek(1)!.text === ')') this.pos += 2;
+    else this.parenthesized();
     let depth = 0;
     while (!this.atEnd()) {
       const token = this.peek()!;
       if (depth === 0 && this.pos > start && token.kind === 'word' && ['IGNORE', 'REPLACE', 'AS', 'SELECT', 'WITH'].includes(token.upper)) break;
+      // パーティションの指定の後ろに「,」で続けて書けるものは無い（ALTER TABLE の ADD なども続けられない）
+      if (depth === 0 && token.kind === 'punct' && token.text === ',') this.fail();
       if (token.kind === 'punct' && token.text === '(') depth += 1;
       if (token.kind === 'punct' && token.text === ')') depth -= 1;
       this.next();
@@ -1095,18 +1116,21 @@ class StatementParser {
           actions.push({ kind: 'secondaryLoad', load, sourceSpan: this.spanFrom(actionStart, this.pos - 1) });
           break;
         }
-        const partition = this.partitionOperation();
-        if (partition) {
-          actions.push(partition);
+        const operation = this.peekPartitionOperation();
+        if (operation) {
+          // PARTITION BY・REMOVE PARTITIONING は、前の指定との間に「,」を書かない（下の trailing）。
+          // ほかのパーティションの操作は、ALGORITHM と LOCK のほかの指定と一緒には書けない
+          const repartition = operation.label === 'PARTITION BY' || operation.label === 'REMOVE PARTITIONING';
+          if (repartition ? actions.length > 0 : actions.some((a) => a.kind !== 'algorithm' && a.kind !== 'lock')) this.fail();
+          actions.push(this.partitionOperation()!);
           break;
         }
         actions.push(...this.alterAction());
         if (this.acceptPunct(',')) continue;
         if (this.atEnd()) break;
-        // パーティションの指定は、前の指定との間に「,」を書かない
-        const trailing = this.partitionOperation();
-        if (!trailing) this.fail();
-        actions.push(trailing!);
+        const trailing = this.peekPartitionOperation();
+        if (!trailing || (trailing.label !== 'PARTITION BY' && trailing.label !== 'REMOVE PARTITIONING')) this.fail();
+        actions.push(this.partitionOperation()!);
         break;
       }
     }
@@ -1114,11 +1138,22 @@ class StatementParser {
     return { kind: 'alterTable', sourceSpan: this.spanFrom(start, this.tokens.length - 1), table, actions };
   }
 
+  private peekPartitionOperation(): (typeof PARTITION_OPERATIONS)[number] | undefined {
+    return PARTITION_OPERATIONS.find((op) => op.words.every((w, i) => this.isWordAt(i, w)));
+  }
+
   /** パーティションを操作する指定なら、文の終わりまでを読む */
   private partitionOperation(): Extract<DdlAlterAction, { kind: 'partition' }> | null {
-    const operation = PARTITION_OPERATIONS.find((op) => op.words.every((w, i) => this.isWordAt(i, w)));
+    const operation = this.peekPartitionOperation();
     if (!operation) return null;
     const start = this.pos;
+    if (operation.label === 'PARTITION BY') {
+      this.partitionClause();
+      this.expectEnd();
+    } else if (operation.label === 'REMOVE PARTITIONING') {
+      this.pos += 2;
+      this.expectEnd();
+    }
     this.pos = this.tokens.length;
     const span = this.spanFrom(start, this.pos - 1);
     return {
@@ -1178,6 +1213,8 @@ class StatementParser {
       this.acceptWord('COLUMN');
       const column = this.identifier();
       if (this.acceptWords('SET', 'DEFAULT')) {
+        // ALTER … SET DEFAULT には、CURRENT_TIMESTAMP などの関数を括弧で囲まずに書けない（MySQL 8.4.13 で構文の誤りになる）
+        if (this.peek()?.kind === 'word' && NOW_FUNCTIONS.has(this.peek()!.upper)) this.fail();
         const value = this.defaultValue();
         return [{ kind: 'setDefault', column, value, sourceSpan: span() }];
       }
