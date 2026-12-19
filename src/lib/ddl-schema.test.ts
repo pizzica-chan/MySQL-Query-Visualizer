@@ -156,6 +156,13 @@ ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
     expect(state.table.foreignKeys.map((f) => f.constraintName)).toEqual(['f6_ibfk_2']);
   });
 
+  it('列を消すと、その列だけを使う CHECK 制約も消える（表に書いた CHECK 制約も）', () => {
+    const state = onlyTable(`CREATE TABLE d1 (a INT CHECK (a > 0), b INT, c INT, CHECK (b > 0), CHECK (c > a));
+ALTER TABLE d1 DROP COLUMN b;`);
+    expect(state.table.checks.map((c) => c.expr)).toEqual(['a > 0', 'c > a']);
+    expect(state.removed.map((r) => r.label)).toEqual(['列 b', 'CHECK 制約 d1_chk_2']);
+  });
+
   it('名前を書かなかった索引と CHECK 制約に、MySQL が付ける名前を付ける', () => {
     // 期待する名前は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
     const state = onlyTable(`CREATE TABLE c1 (a INT CHECK (a > 0), b INT, CHECK (b > 0), CONSTRAINT named CHECK (b < 10), c INT CHECK (c > 0), KEY (a), KEY (a), UNIQUE (a), KEY (b, a));

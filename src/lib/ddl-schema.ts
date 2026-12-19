@@ -10,6 +10,7 @@ import type {
   DdlStatement,
   DdlTableOption,
 } from './ddl-types';
+import { lexDdl } from './ddl-lexer';
 import type { SourceSpan } from './types';
 
 /**
@@ -205,7 +206,15 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
         mark(state, changed, 'changed', span);
         return [changed];
       });
-      table.checks = table.checks.filter((check) => !sameName(check.column, column!.name));
+      // その列だけを使う CHECK 制約は、列と一緒に消える（ほかの列も使う CHECK 制約があると、MySQL はエラーにする）。
+      // 表に書いた CHECK 制約も同じ。MySQL 8.4.13 で確かめた
+      const names = [...table.columns.map((c) => c.name), column!.name];
+      table.checks = table.checks.filter((check) => {
+        const used = check.column !== undefined ? [check.column] : columnsInExpr(check.expr, names);
+        const onlyThis = used.length > 0 && used.every((name) => sameName(name, column!.name));
+        if (onlyThis) state.removed.push({ label: `CHECK 制約 ${check.name ?? check.expr}`, sourceSpan: span });
+        return !onlyThis;
+      });
       return;
     }
     case 'dropIndex':
@@ -436,6 +445,23 @@ function ensureForeignKeyIndexes(state: DdlTableState): void {
     const change = state.changes.get(foreignKey);
     if (change) state.changes.set(index, { kind: 'added', sourceSpan: change.sourceSpan });
   }
+}
+
+/** 式の中で使っている列の名前（表の列の名前の中から探す。文字列とコメントの中は見ない） */
+function columnsInExpr(expr: string, columnNames: readonly string[]): string[] {
+  let tokens;
+  try {
+    tokens = lexDdl(expr).tokens;
+  } catch {
+    return [];
+  }
+  const used: string[] = [];
+  for (const token of tokens) {
+    if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+    const name = columnNames.find((c) => sameName(c, token.value));
+    if (name && !used.some((u) => sameName(u, name))) used.push(name);
+  }
+  return used;
 }
 
 /** 名前で索引を消す。消したら removed に書く */
