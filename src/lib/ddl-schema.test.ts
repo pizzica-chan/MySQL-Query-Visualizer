@@ -244,6 +244,51 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problemsOf('ALTER TABLE ch MODIFY y BIGINT').messages).toEqual([]);
     });
 
+    // 無いものを使う文と、もうある名前で足す文。どれも MySQL 8.4.13 で同じエラーになることを確かめた
+    const missingOf = (sql: string) => {
+      const { script, schema } = schemaOf(`CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY ia (a), CONSTRAINT ck CHECK (a > 0));\n${sql}`);
+      return (schema.problems.get(script.statements[script.statements.length - 1]!) ?? []).map((p) => p.message).join('\n');
+    };
+
+    it.each([
+      ['ALTER TABLE t ADD a INT', 'ERROR 1060'],
+      ['ALTER TABLE t ADD KEY ia (b)', 'ERROR 1061'],
+      ['CREATE INDEX ia ON t (b)', 'ERROR 1061'],
+      ['ALTER TABLE t ADD CONSTRAINT ck CHECK (b > 0)', 'ERROR 3822'],
+      ['ALTER TABLE t DROP COLUMN zz', 'ERROR 1091'],
+      ['ALTER TABLE t DROP INDEX zz', 'ERROR 1091'],
+      ['DROP INDEX zz ON t', 'ERROR 1091'],
+      ['ALTER TABLE t RENAME COLUMN zz TO yy', 'ERROR 1054'],
+      ['ALTER TABLE t MODIFY zz INT', 'ERROR 1054'],
+      ['ALTER TABLE t CHANGE zz yy INT', 'ERROR 1054'],
+      ['CREATE TABLE t (x INT)', 'ERROR 1050'],
+      ['ALTER TABLE t DROP CHECK zz', 'ERROR 3821'],
+      ['ALTER TABLE t DROP FOREIGN KEY zz', 'ERROR 1091'],
+      ['ALTER TABLE t RENAME INDEX zz TO yy', 'ERROR 1176'],
+      ['ALTER TABLE t ALTER zz SET DEFAULT 1', 'ERROR 1054'],
+      ['ALTER TABLE t ADD d INT AFTER zz', 'ERROR 1054'],
+      ['ALTER TABLE t ADD KEY k1 (zz)', 'ERROR 1072'],
+      ['ALTER TABLE t ADD PRIMARY KEY (a)', 'ERROR 1068'],
+      ['ALTER TABLE t DROP PRIMARY KEY, DROP PRIMARY KEY', 'ERROR 1091'],
+      ['ALTER TABLE t DROP CONSTRAINT ia', 'ERROR 3940'],
+    ])('%s', (sql, error) => {
+      expect(missingOf(sql)).toContain(error);
+    });
+
+    it.each([
+      'ALTER TABLE t ADD d INT, ADD KEY (d)',
+      'ALTER TABLE t DROP COLUMN b, ADD b INT',
+      'CREATE TABLE IF NOT EXISTS t (x INT)',
+      'ALTER TABLE t DROP CONSTRAINT ck',
+    ])('%s はエラーにならない', (sql) => {
+      expect(missingOf(sql)).toBe('');
+    });
+
+    it('列を知らない表（CREATE TABLE … SELECT、元の表を知らない LIKE）では、無い列を使う誤りを調べない', () => {
+      const { schema } = schemaOf('CREATE TABLE s AS SELECT 1 AS x; ALTER TABLE s MODIFY x BIGINT; CREATE TABLE l LIKE other; ALTER TABLE l DROP COLUMN y;');
+      expect([...schema.problems.values()]).toEqual([]);
+    });
+
     it('エラーになる ALTER TABLE は表の定義に当てず、当てなかったことを書く', () => {
       const { schema } = problemsOf('ALTER TABLE ch ADD z INT, DROP INDEX k;');
       const child = schema.tables.find((s) => s.table.table.name === 'ch')!;

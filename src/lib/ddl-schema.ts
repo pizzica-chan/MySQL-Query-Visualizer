@@ -44,6 +44,11 @@ export interface DdlTableState {
   droppedBy?: SourceSpan;
   /** CREATE TABLE のあとに、この表の定義を変えた文があるか */
   altered: boolean;
+  /**
+   * 表の列をすべて知っているか。LIKE の元の表をこの SQL で作っていないときと、CREATE TABLE … SELECT で
+   * 問い合わせから列を作るときは知らないので、無い列や索引を使う誤りを調べない
+   */
+  known: boolean;
 }
 
 export interface DdlSchema {
@@ -88,8 +93,15 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   for (const statement of statements) {
     switch (statement.kind) {
       case 'createTable': {
-        // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない
-        if (statement.ifNotExists && find(statement.table)) break;
+        // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない。書かなければエラーになる
+        if (find(statement.table)) {
+          if (!statement.ifNotExists) {
+            const message = `表 ${tableName(statement.table)} はこの SQL の前の文で作ってあるので、MySQL はエラーにします（ERROR 1050）。`;
+            problems.set(statement, [{ message, fails: true }]);
+            notes.push({ message: `この文は MySQL がエラーにするので、表の定義に入れていません。${message}`, sourceSpan: statement.sourceSpan });
+          }
+          break;
+        }
         const table = copyTable(statement);
         // CREATE TABLE … LIKE は、元の表の列・索引・CHECK 制約・表のオプション・パーティションを写す。外部キーは写さない。
         // CHECK 制約の名前は MySQL が付け直す（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
@@ -106,7 +118,13 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           if (source.table.partition) table.partition = source.table.partition;
         }
         if (!source) table.columns = table.columns.map((column) => inheritCharset(table, column));
-        const state: DdlTableState = { table, changes: new Map(), removed: [], altered: false };
+        const state: DdlTableState = {
+          table,
+          changes: new Map(),
+          removed: [],
+          altered: false,
+          known: !statement.asQuery && (!statement.like || source?.known === true),
+        };
         // 名前と番号は書いた順に付けるので、前のものに名前を付けてから次のものを見る
         const indexes = table.indexes;
         table.indexes = [];
@@ -161,6 +179,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           notCreated(statement.table, 'CREATE INDEX の索引', statement.sourceSpan);
           break;
         }
+        const error = state.known ? addIndexError(state, statement.index) : undefined;
+        if (error) {
+          problems.set(statement, [{ message: error, fails: true }]);
+          notes.push({ message: `この文は MySQL がエラーにするので、表の定義に当てていません。${error}`, sourceSpan: statement.sourceSpan });
+          break;
+        }
         addIndex(state, { ...statement.index, sourceSpan: statement.sourceSpan }, statement.sourceSpan);
         ensureForeignKeyIndexes(state);
         break;
@@ -173,6 +197,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         const snapshot = takeSnapshot(tables);
         const indexesBefore = [...state.table.indexes];
+        if (state.known && !findIndex(state.table, statement.index.name)) {
+          failed(statement, `索引 ${statement.index.name} は表 ${tableName(state.table.table)} に無いので、MySQL はエラーにします（ERROR 1091）。`, snapshot);
+          break;
+        }
         dropIndexNamed(state, statement.index.name, statement.sourceSpan);
         const error = foreignKeyIndexError(state, indexesBefore, tables);
         if (error) failed(statement, error, snapshot);
@@ -274,6 +302,10 @@ function checkColumns(check: DdlCheck, columnNames: readonly string[]): string[]
  */
 function actionError(state: DdlTableState, action: DdlAlterAction, tables: readonly DdlTableState[]): string | undefined {
   const { table } = state;
+  if (state.known) {
+    const missing = missingError(state, action);
+    if (missing) return missing;
+  }
   const columnNames = table.columns.map((c) => c.name);
   const usedByCheck = (name: string, onlyWithOthers: boolean) =>
     table.checks.find((check) => {
@@ -308,6 +340,80 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
     if (check) return `列 ${renamed} は CHECK 制約 ${check.name} が使っているので、名前を変えると MySQL はエラーにします（ERROR 3959）。`;
   }
   return undefined;
+}
+
+function findIndex(table: DdlCreateTable, name: string): DdlIndex | undefined {
+  return table.indexes.find((index) => sameName(indexName(index), name));
+}
+
+/** 索引を足すときに、MySQL がエラーにすると分かること（同じ名前の索引、2 つ目の主キー、無い列） */
+function addIndexError(state: DdlTableState, index: DdlIndex): string | undefined {
+  const { table } = state;
+  const name = index.name ?? index.constraintName;
+  if (index.kind === 'PRIMARY' && table.indexes.some((other) => other.kind === 'PRIMARY')) {
+    return `表 ${tableName(table.table)} にはもう主キーがあるので、MySQL はエラーにします（ERROR 1068）。`;
+  }
+  if (name !== undefined && findIndex(table, name)) return `索引 ${name} はもうあるので、MySQL はエラーにします（ERROR 1061）。`;
+  const part = index.parts.find((p) => p.column !== undefined && columnIndex(table, p.column) < 0);
+  if (part) return `列 ${part.column} は表 ${tableName(table.table)} に無いので、索引を作れず、MySQL はエラーにします（ERROR 1072）。`;
+  return undefined;
+}
+
+/**
+ * 無い列・索引・制約を使う変更と、もうある名前で足す変更（表の列をすべて知っているときだけ調べる）。
+ * どれも MySQL 8.4.13 で確かめたエラー
+ */
+function missingError(state: DdlTableState, action: DdlAlterAction): string | undefined {
+  const { table } = state;
+  const where = `表 ${tableName(table.table)} に`;
+  const noColumn = (name: string, code = '1054') =>
+    columnIndex(table, name) < 0 ? `列 ${name} は${where}無いので、MySQL はエラーにします（ERROR ${code}）。` : undefined;
+  const afterError = (position: DdlColumnPosition | undefined) =>
+    position && 'after' in position ? noColumn(position.after.name) : undefined;
+  switch (action.kind) {
+    case 'addColumn':
+      if (columnIndex(table, action.column.name) >= 0) return `列 ${action.column.name} はもうあるので、MySQL はエラーにします（ERROR 1060）。`;
+      return afterError(action.position);
+    case 'addIndex':
+      return addIndexError(state, action.index);
+    case 'addCheck':
+      if (action.check.name !== undefined && table.checks.some((check) => sameName(check.name, action.check.name))) {
+        return `CHECK 制約 ${action.check.name} はもうあるので、MySQL はエラーにします（ERROR 3822）。`;
+      }
+      return undefined;
+    case 'dropColumn':
+      return noColumn(action.column.name, '1091');
+    case 'dropIndex':
+      return findIndex(table, action.index.name) ? undefined : `索引 ${action.index.name} は${where}無いので、MySQL はエラーにします（ERROR 1091）。`;
+    case 'dropPrimaryKey':
+      return findIndex(table, 'PRIMARY') ? undefined : `${where}主キーが無いので、MySQL はエラーにします（ERROR 1091）。`;
+    case 'dropForeignKey':
+      return table.foreignKeys.some((f) => sameName(f.constraintName, action.name.name))
+        ? undefined
+        : `外部キー ${action.name.name} は${where}無いので、MySQL はエラーにします（ERROR 1091）。`;
+    case 'dropCheck': {
+      if (table.checks.some((check) => sameName(check.name, action.name.name))) return undefined;
+      if (!action.constraint) return `CHECK 制約 ${action.name.name} は${where}無いので、MySQL はエラーにします（ERROR 3821）。`;
+      // DROP CONSTRAINT は、外部キーと一意索引の名前も書ける
+      const isConstraint =
+        table.foreignKeys.some((f) => sameName(f.constraintName, action.name.name)) ||
+        findIndex(table, action.name.name)?.kind === 'UNIQUE';
+      return isConstraint ? undefined : `制約 ${action.name.name} は${where}無いので、MySQL はエラーにします（ERROR 3940）。`;
+    }
+    case 'renameColumn':
+    case 'setDefault':
+    case 'dropDefault':
+    case 'setColumnVisibility':
+      return noColumn(action.kind === 'renameColumn' ? action.oldName.name : action.column.name);
+    case 'changeColumn':
+      return noColumn(action.oldName.name) ?? afterError(action.position);
+    case 'modifyColumn':
+      return noColumn(action.column.name) ?? afterError(action.position);
+    case 'renameIndex':
+      return findIndex(table, action.oldName.name) ? undefined : `索引 ${action.oldName.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -482,7 +588,8 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
         state.removed.push({ label: `外部キー ${action.name.name}`, sourceSpan: span });
         return;
       }
-      dropIndexNamed(state, action.name.name, span);
+      // 一意索引だけが制約になる。ふつうの索引の名前を書くと、MySQL はエラーにする（ERROR 3940。MySQL 8.4.13 で確かめた）
+      if (findIndex(table, action.name.name)?.kind === 'UNIQUE') dropIndexNamed(state, action.name.name, span);
       return;
     }
     case 'alterCheck': {
