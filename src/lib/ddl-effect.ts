@@ -76,6 +76,10 @@ export function describeDdlStatements(statements: readonly DdlStatement[]): DdlS
       ...found.map(({ message }) => ({ text: message, tone: 'caution' as const, sourceSpan: statement.sourceSpan })),
       ...effect.lines,
     ];
+    // MySQL がエラーにする文は何も変えないので、行や表を消す文でも、注意の説明にする
+    if (found.some((problem) => problem.fails)) {
+      return { ...effect, summary: `MySQL がエラーにするので、この文を実行しても何も変わりません。下は、エラーにならなかったときの作用です。`, lines, tone: 'caution' };
+    }
     return { ...effect, lines, tone: maxTone([...lines, { text: effect.summary, tone: effect.tone }]) };
   });
 }

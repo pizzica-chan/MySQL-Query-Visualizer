@@ -338,7 +338,7 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(child.table.indexes.map(indexName)).toEqual(['k']);
       expect(child.changes.size).toBe(0);
       expect(schema.notes.map((n) => n.message)).toEqual([
-        'この文は MySQL がエラーにするので、表の定義に当てていません。索引 k は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。',
+        'ALTER TABLE ch は MySQL がエラーにするので、表の定義に当てていません。索引 k は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。',
       ]);
     });
   });

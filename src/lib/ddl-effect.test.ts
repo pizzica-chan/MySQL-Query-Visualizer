@@ -89,6 +89,13 @@ ALTER TABLE ch DROP INDEX k;`);
     expect(last.tone).toBe('caution');
   });
 
+  it('MySQL がエラーにする文は、行や表を消す文でも、何も変わらないことを要約にして注意の説明にする', () => {
+    const effects = effectsOf('CREATE TABLE t (a INT, b INT);\nALTER TABLE t DROP COLUMN b, DROP COLUMN zz;');
+    const last = effects[effects.length - 1]!;
+    expect(last.summary).toBe('MySQL がエラーにするので、この文を実行しても何も変わりません。下は、エラーにならなかったときの作用です。');
+    expect(last.tone).toBe('caution');
+  });
+
   it('MODIFY で書き直さなかった属性が消えることを伝える', () => {
     expect(linesOf('ALTER TABLE t MODIFY name VARCHAR(100)').join('\n')).toContain(
       'もとの定義にあって書かなかった NOT NULL・DEFAULT・COMMENT・AUTO_INCREMENT などはなくなります',

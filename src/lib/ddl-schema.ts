@@ -73,7 +73,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   const failed = (statement: DdlStatement, message: string, snapshot: Snapshot) => {
     restore(tables, snapshot);
     problems.set(statement, [{ message, fails: true }]);
-    notes.push({ message: `この文は MySQL がエラーにするので、表の定義に当てていません。${message}`, sourceSpan: statement.sourceSpan });
+    notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に当てていません。${message}`, sourceSpan: statement.sourceSpan });
   };
   /** 名前で表を探す。削除した表は探さない。同じ名前で作り直したときは、あとの表 */
   const find = (name: DdlName): DdlTableState | undefined => {
@@ -98,7 +98,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           if (!statement.ifNotExists) {
             const message = `表 ${tableName(statement.table)} はこの SQL の前の文で作ってあるので、MySQL はエラーにします（ERROR 1050）。`;
             problems.set(statement, [{ message, fails: true }]);
-            notes.push({ message: `この文は MySQL がエラーにするので、表の定義に入れていません。${message}`, sourceSpan: statement.sourceSpan });
+            notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${message}`, sourceSpan: statement.sourceSpan });
           }
           break;
         }
@@ -143,7 +143,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         if (error) {
           tables.pop();
           problems.set(statement, [{ message: error, fails: true }]);
-          notes.push({ message: `この文は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
+          notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
         }
         break;
       }
@@ -185,7 +185,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         const error = state.known ? addIndexError(state, statement.index) : undefined;
         if (error) {
           problems.set(statement, [{ message: error, fails: true }]);
-          notes.push({ message: `この文は MySQL がエラーにするので、表の定義に当てていません。${error}`, sourceSpan: statement.sourceSpan });
+          notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に当てていません。${error}`, sourceSpan: statement.sourceSpan });
           break;
         }
         addIndex(state, { ...statement.index, sourceSpan: statement.sourceSpan }, statement.sourceSpan);
@@ -247,6 +247,22 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     }
   }
   return { tables, notes, previousColumns, problems };
+}
+
+/** 注記で文を指す名前（CREATE TABLE t など） */
+function statementLabel(statement: DdlStatement): string {
+  switch (statement.kind) {
+    case 'createTable':
+      return `CREATE TABLE ${tableName(statement.table)}`;
+    case 'alterTable':
+      return `ALTER TABLE ${tableName(statement.table)}`;
+    case 'createIndex':
+      return `CREATE INDEX ${statement.index.name ?? ''}`.trim();
+    case 'dropIndex':
+      return `DROP INDEX ${statement.index.name}`;
+    default:
+      return 'この文';
+  }
 }
 
 type Snapshot = { state: DdlTableState; saved: Omit<DdlTableState, 'changes' | 'removed'> & { changes: Map<object, DdlChange>; removed: DdlRemoved[] } }[];
