@@ -51,8 +51,50 @@ describe('DDL の作用説明', () => {
     const text = linesOf(
       'CREATE TABLE c (p INT, FOREIGN KEY (p) REFERENCES parent (id) ON DELETE CASCADE ON UPDATE SET NULL)',
     ).join('\n');
-    expect(text).toContain('親の行を削除すると、この表の対応する行も削除します。');
-    expect(text).toContain('親の行の参照先の値を変えると、この表の対応する行の列を NULL にします。');
+    expect(text).toContain('削除: 表 parent の行を削除すると、その行を参照するこの表の行も削除します。（ON DELETE CASCADE）');
+    expect(text).toContain('更新: 表 parent の列 id の値を変えると、その値を参照するこの表の列 p を NULL にします。（ON UPDATE SET NULL）');
+  });
+
+  it('ON DELETE と ON UPDATE を書いていない外部キーは、参照先の表の名前で、既定の動作を説明する', () => {
+    const text = linesOf('CREATE TABLE c (p INT, FOREIGN KEY (p) REFERENCES parent (id))').join('\n');
+    expect(text).toContain(
+      '削除: 表 parent の行は、その行を参照する行がこの表にあると、削除できません。（ON DELETE を書いていないので、既定の NO ACTION。InnoDB では RESTRICT と同じ）',
+    );
+    expect(text).toContain('更新: 表 parent の列 id の値は、その値を参照する行がこの表にあると、変えられません。');
+    expect(text).not.toContain('親の行');
+  });
+
+  it('一意索引は、列の名前と先頭の長さを文で説明し、DESC は書かない', () => {
+    const text = linesOf(
+      'CREATE TABLE t (email VARCHAR(100), name VARCHAR(10), b BLOB, UNIQUE KEY (email(20), name DESC), UNIQUE KEY (b(10)))',
+    ).join('\n');
+    expect(text).toContain('列 email の先頭 20 文字と列 name の組み合わせが同じ行は、2 行以上入れられません。NULL を含む行は何行でも入れられます。');
+    expect(text).toContain('列 b の先頭 10 バイトが同じ行は、2 行以上入れられません。');
+    expect(text).not.toContain('DESC');
+    // 列の型が分からないときは、文字とバイトの両方を書く
+    expect(linesOf('ALTER TABLE t ADD UNIQUE KEY u (c(5))').join('\n')).toContain('列 c の先頭 5 文字（バイナリの型ではバイト）が同じ行は');
+    expect(linesOf('ALTER TABLE t ADD PRIMARY KEY (a, b)').join('\n')).toContain('列 a と列 b の組み合わせが主キーになります。');
+  });
+
+  it('パーティションの説明は、書いた SQL を前に置かず、名前と分け方を文で書く', () => {
+    expect(linesOf('CREATE TABLE t (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10))').join('\n')).toContain(
+      '行を、値の範囲ごとにパーティションに分けて置きます（PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10))）。',
+    );
+    expect(linesOf('ALTER TABLE t PARTITION BY LINEAR KEY (a) PARTITIONS 2')[1]).toBe(
+      '行を、列の値から MySQL が計算してパーティションに分け直します（PARTITION BY LINEAR KEY (a) PARTITIONS 2）。',
+    );
+    expect(linesOf('ALTER TABLE t DROP PARTITION p0, p1').slice(1)).toEqual(['パーティション p0, p1 を削除します。中の行もすべて失われます。']);
+    expect(linesOf('ALTER TABLE t TRUNCATE PARTITION ALL').slice(1)).toEqual(['すべてのパーティションの行をすべて削除します。']);
+    expect(linesOf('ALTER TABLE t DISCARD PARTITION p2 TABLESPACE')[1]).toBe(
+      'パーティション p2 のデータファイル（.ibd）を削除します。中の行は読めなくなります。',
+    );
+    expect(linesOf('ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE t2')[1]).toBe('パーティション p0 の行と、表 t2 の行を入れ替えます。');
+    expect(linesOf('ALTER TABLE t COALESCE PARTITION 2')[1]).toBe(
+      'パーティションを 2 個減らします。減らしたパーティションの行は、残りのパーティションに移ります。',
+    );
+    expect(linesOf('ALTER TABLE t ADD PARTITION (PARTITION p3 VALUES LESS THAN (30))')[1]).toBe(
+      'パーティションを足します（ADD PARTITION (PARTITION p3 VALUES LESS THAN (30))）。',
+    );
   });
 
   it('列に書いた REFERENCES が外部キーにならないことを伝える', () => {

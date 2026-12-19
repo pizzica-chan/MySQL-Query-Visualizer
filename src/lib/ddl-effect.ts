@@ -232,7 +232,7 @@ function createTableLines(statement: DdlCreateTable): DdlEffectLine[] {
   const primary = statement.indexes.find((i) => i.kind === 'PRIMARY');
   if (primary) {
     lines.push({
-      text: `主キーは ${keyPartsLabel(primary)} です。主キーの列には NULL を入れられません。`,
+      text: `主キーは${spaced(keyPartsSubject(primary, statement.columns))}です。主キーの列には NULL を入れられません。`,
       tone: 'info',
       sourceSpan: primary.sourceSpan,
     });
@@ -240,13 +240,13 @@ function createTableLines(statement: DdlCreateTable): DdlEffectLine[] {
   // 列に書いた CHECK は表の CHECK 制約にも入っているので、下の表の CHECK 制約の説明で 1 回だけ出す
   for (const column of statement.columns) lines.push(...columnLines(column, false));
   for (const index of statement.indexes) {
-    if (index.kind !== 'PRIMARY') lines.push(...indexLines(index, false));
+    if (index.kind !== 'PRIMARY') lines.push(...indexLines(index, false, statement.columns));
   }
   for (const foreignKey of statement.foreignKeys) lines.push(...foreignKeyLines(foreignKey));
   for (const check of statement.checks) lines.push(checkLine(check));
   if (statement.partition) {
     lines.push({
-      text: `行を ${statement.partition.text} のとおりにパーティションに分けて置きます。`,
+      text: `行を、${partitionMethodText(statement.partition.text)}パーティションに分けて置きます（${statement.partition.text}）。`,
       tone: 'info',
       sourceSpan: statement.partition.sourceSpan,
     });
@@ -334,13 +334,42 @@ export function keyPartsLabel(index: DdlIndex): string {
   );
 }
 
-/** 索引の説明。onExistingRows が true なら、今ある行で失敗することにも触れる */
-function indexLines(index: DdlIndex, onExistingRows: boolean): DdlEffectLine[] {
+/**
+ * 索引の列を文で言う（「列 email の先頭 20 文字と列 name」）。並び順の DESC は値の重なりに関わらないので書かない。
+ * 長さの単位は、文字列の型なら文字、バイナリの型ならバイト（15.1.15 CREATE INDEX の Column Prefix Key Parts）。
+ * columns が無いか列が見つからないときは、両方を書く
+ */
+function keyPartsPhrase(index: DdlIndex, columns?: readonly DdlColumn[]): string {
+  return index.parts
+    .map((part) => {
+      if (!part.column) return `式 (${part.expr})`;
+      if (!part.length) return `列 ${part.column}`;
+      const column = columns?.find((c) => c.name.toLowerCase() === part.column?.toLowerCase());
+      const unit = !column
+        ? '文字（バイナリの型ではバイト）'
+        : column.type.textual && column.type.charset !== 'binary'
+          ? '文字'
+          : 'バイト';
+      return `列 ${part.column} の先頭 ${part.length} ${unit}`;
+    })
+    .map((text, i, all) => (i < all.length - 1 ? `${spaced(text)}と` : text))
+    .join('');
+}
+
+/** 「列 a」「列 a と列 b の組み合わせ」 */
+function keyPartsSubject(index: DdlIndex, columns?: readonly DdlColumn[]): string {
+  const phrase = keyPartsPhrase(index, columns);
+  return index.parts.length > 1 ? `${spaced(phrase)}の組み合わせ` : phrase;
+}
+
+/** 索引の説明。onExistingRows が true なら、今ある行で失敗することにも触れる。columns は長さの単位を決めるための表の列 */
+function indexLines(index: DdlIndex, onExistingRows: boolean, columns?: readonly DdlColumn[]): DdlEffectLine[] {
   const lines: DdlEffectLine[] = [];
-  const columns = keyPartsLabel(index);
+  const subject = keyPartsSubject(index, columns);
   if (index.kind === 'UNIQUE') {
+    // NULL を含む行は、一意索引の値が重なっても入れられる（15.1.15 CREATE INDEX の Unique Indexes）
     lines.push({
-      text: `${columns} の値が同じ行を、2 行以上入れられません。NULL は何行でも入れられます。`,
+      text: `${spaced(subject)}が同じ行は、2 行以上入れられません。NULL を含む行は何行でも入れられます。`,
       tone: onExistingRows ? 'caution' : 'info',
       sourceSpan: index.sourceSpan,
     });
@@ -349,12 +378,12 @@ function indexLines(index: DdlIndex, onExistingRows: boolean): DdlEffectLine[] {
     }
   } else if (index.kind === 'PRIMARY' && onExistingRows) {
     lines.push({
-      text: `${columns} が主キーになります。今ある行に値の同じ行や NULL があると、エラーになります。`,
+      text: `${spaced(subject)}が主キーになります。今ある行に値の同じ行や NULL があると、エラーになります。`,
       tone: 'caution',
       sourceSpan: index.sourceSpan,
     });
   } else if (index.kind === 'FULLTEXT') {
-    lines.push({ text: `${columns} を MATCH … AGAINST で検索できるようになります。`, tone: 'info', sourceSpan: index.sourceSpan });
+    lines.push({ text: `${spaced(keyPartsPhrase(index, columns))}を MATCH … AGAINST で検索できるようになります。`, tone: 'info', sourceSpan: index.sourceSpan });
   }
   if (index.visible === false) {
     lines.push({
@@ -376,31 +405,57 @@ function dropIndexLines(name: string, sourceSpan: SourceSpan): DdlEffectLine[] {
   ];
 }
 
-const REFERENCE_ACTION_TEXT: Record<'delete' | 'update', Record<DdlReferenceAction, string>> = {
-  delete: {
-    CASCADE: '親の行を削除すると、この表の対応する行も削除します。',
-    'SET NULL': '親の行を削除すると、この表の対応する行の列を NULL にします。',
-    RESTRICT: 'この表に対応する行があると、親の行を削除できません。',
-    'NO ACTION': 'この表に対応する行があると、親の行を削除できません（InnoDB では RESTRICT と同じ）。',
-    // InnoDB は SET DEFAULT の動作をしない。MySQL 8.4.13 では表を作れ、親の行の削除は RESTRICT と同じくエラーになった
-    'SET DEFAULT': 'InnoDB は SET DEFAULT の動作をしません。この表に対応する行があると、親の行を削除できません。',
-  },
-  update: {
-    CASCADE: '親の行の参照先の値を変えると、この表の対応する行の値も同じ値に変えます。',
-    'SET NULL': '親の行の参照先の値を変えると、この表の対応する行の列を NULL にします。',
-    RESTRICT: 'この表に対応する行があると、親の行の参照先の値を変えられません。',
-    'NO ACTION': 'この表に対応する行があると、親の行の参照先の値を変えられません（InnoDB では RESTRICT と同じ）。',
-    'SET DEFAULT': 'InnoDB は SET DEFAULT の動作をしません。この表に対応する行があると、親の行の参照先の値を変えられません。',
-  },
-};
+/**
+ * 参照先の行を削除・更新したときの動作の説明。parent は参照先の表、parentColumns は参照先の列、columns はこの表の列。
+ * InnoDB は SET DEFAULT の動作をしない。MySQL 8.4.13 では表を作れ、参照先の行の削除と更新は RESTRICT と同じくエラーになった
+ */
+function referenceActionText(
+  event: 'delete' | 'update',
+  action: DdlReferenceAction,
+  parent: string,
+  parentColumns: string,
+  columns: string,
+): string {
+  const rows = `${parent} の行`;
+  const values = `${parent} の${parentColumns}の値`;
+  const restrict =
+    event === 'delete'
+      ? `${rows}は、その行を参照する行がこの表にあると、削除できません。`
+      : `${values}は、その値を参照する行がこの表にあると、変えられません。`;
+  switch (action) {
+    case 'CASCADE':
+      return event === 'delete'
+        ? `${rows}を削除すると、その行を参照するこの表の行も削除します。`
+        : `${values}を変えると、その値を参照するこの表の列 ${columns} も同じ値に変えます。`;
+    case 'SET NULL':
+      return event === 'delete'
+        ? `${rows}を削除すると、その行を参照するこの表の行の列 ${columns} を NULL にします。`
+        : `${values}を変えると、その値を参照するこの表の列 ${columns} を NULL にします。`;
+    case 'SET DEFAULT':
+      return `InnoDB は SET DEFAULT の動作をしないので、RESTRICT と同じになります。${restrict}`;
+    default:
+      return restrict;
+  }
+}
 
 export function referenceLabel(reference: DdlReference): string {
   const columns = reference.columns.length > 0 ? ` の ${joinNames(reference.columns)}` : '';
   return `表 ${tableLabel(reference.table)}${columns}`;
 }
 
+/** 書いた ON DELETE・ON UPDATE。書いていなければ、既定の NO ACTION になることを書く */
+function referenceActionNote(event: 'delete' | 'update', action: DdlReferenceAction | undefined): string {
+  const clause = event === 'delete' ? 'ON DELETE' : 'ON UPDATE';
+  return action ? `（${clause} ${action}）` : `（${clause} を書いていないので、既定の NO ACTION。InnoDB では RESTRICT と同じ）`;
+}
+
 function foreignKeyLines(foreignKey: DdlForeignKey, onExistingRows = false): DdlEffectLine[] {
   const { reference } = foreignKey;
+  const parent = `表 ${tableLabel(reference.table)}`;
+  const parentColumns = reference.columns.length > 0 ? `列 ${joinNames(reference.columns)} ` : '参照先の列';
+  const columns = joinNames(foreignKey.columns);
+  const actionText = (event: 'delete' | 'update', action: DdlReferenceAction | undefined) =>
+    `${referenceActionText(event, action ?? 'NO ACTION', parent, parentColumns, columns)}${referenceActionNote(event, action)}`;
   const name = foreignKey.constraintName ?? foreignKey.indexName;
   const lines: DdlEffectLine[] = [
     {
@@ -409,12 +464,12 @@ function foreignKeyLines(foreignKey: DdlForeignKey, onExistingRows = false): Ddl
       sourceSpan: foreignKey.sourceSpan,
     },
     {
-      text: `削除: ${reference.onDelete ? '' : 'ON DELETE を書いていないので NO ACTION です。'}${REFERENCE_ACTION_TEXT.delete[reference.onDelete ?? 'NO ACTION']}`,
+      text: `削除: ${actionText('delete', reference.onDelete)}`,
       tone: reference.onDelete === 'CASCADE' || reference.onDelete === 'SET NULL' ? 'caution' : 'info',
       sourceSpan: reference.sourceSpan,
     },
     {
-      text: `更新: ${reference.onUpdate ? '' : 'ON UPDATE を書いていないので NO ACTION です。'}${REFERENCE_ACTION_TEXT.update[reference.onUpdate ?? 'NO ACTION']}`,
+      text: `更新: ${actionText('update', reference.onUpdate)}`,
       tone: reference.onUpdate === 'CASCADE' || reference.onUpdate === 'SET NULL' ? 'caution' : 'info',
       sourceSpan: reference.sourceSpan,
     },
@@ -789,23 +844,94 @@ function algorithmLockText(option: string): string {
   return `LOCK=${value}: ${texts[value ?? ''] ?? ''}`;
 }
 
+/**
+ * PARTITION BY の分け方（MySQL 8.4 リファレンス 26.2 Partitioning Types）。
+ * RANGE は値の範囲、LIST は値の一覧、HASH は式の値、KEY は列の値から MySQL のハッシュ関数で、行を置くパーティションを決める
+ */
+function partitionMethodText(text: string): string {
+  const method = /^PARTITION\s+BY\s+(?:LINEAR\s+)?(RANGE|LIST|HASH|KEY)\b/i.exec(text)?.[1]?.toUpperCase();
+  switch (method) {
+    case 'RANGE':
+      return '値の範囲ごとに';
+    case 'LIST':
+      return '値の一覧ごとに';
+    case 'HASH':
+      return '式の値から計算して';
+    case 'KEY':
+      return '列の値から MySQL が計算して';
+    default:
+      return '';
+  }
+}
+
+/** 「DROP PARTITION p0, p1」の後ろのパーティションの名前。ALL ならすべてのパーティション */
+function partitionNames(operation: string, text: string): string {
+  const names = text
+    .slice(operation.length)
+    .replace(/\s+TABLESPACE\s*$/i, '')
+    .trim();
+  return /^ALL$/i.test(names) ? 'すべてのパーティション' : spaced(`パーティション ${names}`);
+}
+
 function partitionLine(operation: string, text: string, sourceSpan: SourceSpan): DdlEffectLine {
   switch (operation) {
     case 'DROP PARTITION':
-      return { text: `${text}: 指定したパーティションと、その中の行を削除します。`, tone: 'danger', sourceSpan };
+      return { text: `${partitionNames(operation, text)}を削除します。中の行もすべて失われます。`, tone: 'danger', sourceSpan };
     case 'TRUNCATE PARTITION':
-      return { text: `${text}: 指定したパーティションの行をすべて削除します。`, tone: 'danger', sourceSpan };
+      return { text: `${partitionNames(operation, text)}の行をすべて削除します。`, tone: 'danger', sourceSpan };
     case 'DISCARD PARTITION':
-      return { text: `${text}: 指定したパーティションのデータファイルを削除します。`, tone: 'danger', sourceSpan };
+      return {
+        text: `${partitionNames(operation, text)}のデータファイル（.ibd）を削除します。中の行は読めなくなります。`,
+        tone: 'danger',
+        sourceSpan,
+      };
+    case 'IMPORT PARTITION':
+      return { text: `${partitionNames(operation, text)}に、データファイル（.ibd）を取り込みます。`, tone: 'info', sourceSpan };
     case 'REMOVE PARTITIONING':
       return { text: 'パーティションをやめ、行を 1 つの表にまとめます。行は消えません。', tone: 'info', sourceSpan };
-    case 'COALESCE PARTITION':
-      return { text: `${text}: パーティションの数を減らします。行はほかのパーティションに移ります。`, tone: 'info', sourceSpan };
-    case 'EXCHANGE PARTITION':
-      return { text: `${text}: パーティションの行と、別の表の行を入れ替えます。`, tone: 'caution', sourceSpan };
+    case 'COALESCE PARTITION': {
+      const count = text.slice(operation.length).trim();
+      return {
+        text: `パーティションを ${count} 個減らします。減らしたパーティションの行は、残りのパーティションに移ります。`,
+        tone: 'info',
+        sourceSpan,
+      };
+    }
+    case 'EXCHANGE PARTITION': {
+      const match = /^EXCHANGE\s+PARTITION\s+(\S+)\s+WITH\s+TABLE\s+(\S+)/i.exec(text);
+      return {
+        text: match
+          ? `パーティション ${match[1]} の行と、表 ${match[2]} の行を入れ替えます。`
+          : `パーティションの行と、別の表の行を入れ替えます（${text}）。`,
+        tone: 'caution',
+        sourceSpan,
+      };
+    }
+    case 'ADD PARTITION':
+      return { text: `パーティションを足します（${text}）。`, tone: 'info', sourceSpan };
+    case 'REORGANIZE PARTITION': {
+      const match = /^REORGANIZE\s+PARTITION\s+(.+?)\s+INTO\b/i.exec(text);
+      return {
+        text: match
+          ? `パーティション ${match[1]} を、INTO の後ろに書いたパーティションに分け直します。行は新しいパーティションに移ります（${text}）。`
+          : `パーティションを作り直します（${text}）。`,
+        tone: 'info',
+        sourceSpan,
+      };
+    }
+    case 'ANALYZE PARTITION':
+      return { text: `${partitionNames(operation, text)}の統計を取り直します。行は変わりません。`, tone: 'info', sourceSpan };
+    case 'CHECK PARTITION':
+      return { text: `${partitionNames(operation, text)}に壊れたところが無いかを調べます。行は変わりません。`, tone: 'info', sourceSpan };
+    case 'OPTIMIZE PARTITION':
+      return { text: `${partitionNames(operation, text)}を作り直して、使っていない領域を詰めます。`, tone: 'info', sourceSpan };
+    case 'REBUILD PARTITION':
+      return { text: `${partitionNames(operation, text)}を作り直します。`, tone: 'info', sourceSpan };
+    case 'REPAIR PARTITION':
+      return { text: `${partitionNames(operation, text)}の壊れたところを直します。`, tone: 'info', sourceSpan };
     case 'PARTITION BY':
-      return { text: `行を ${text} のとおりにパーティションに分け直します。`, tone: 'info', sourceSpan };
+      return { text: `行を、${partitionMethodText(text)}パーティションに分け直します（${text}）。`, tone: 'info', sourceSpan };
     default:
-      return { text: `パーティションの操作です: ${text}`, tone: 'info', sourceSpan };
+      return { text: `パーティションを操作します（${text}）。`, tone: 'info', sourceSpan };
   }
 }
