@@ -80,6 +80,15 @@ ALTER TABLE m1 MODIFY id BIGINT, MODIFY a BIGINT;`);
     expect(lines.join('\n')).not.toContain('新しい型に合わないと');
   });
 
+  it('前の文の定義から MySQL がエラーにすると分かる文は、そのことを最初に伝える', () => {
+    const effects = effectsOf(`CREATE TABLE pa (id INT PRIMARY KEY);
+CREATE TABLE ch (p INT, KEY k (p), CONSTRAINT fkc FOREIGN KEY (p) REFERENCES pa (id));
+ALTER TABLE ch DROP INDEX k;`);
+    const last = effects[effects.length - 1]!;
+    expect(last.lines[0]).toMatchObject({ text: '索引 k は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。', tone: 'caution' });
+    expect(last.tone).toBe('caution');
+  });
+
   it('MODIFY で書き直さなかった属性が消えることを伝える', () => {
     expect(linesOf('ALTER TABLE t MODIFY name VARCHAR(100)').join('\n')).toContain(
       'もとの定義にあって書かなかった NOT NULL・DEFAULT・COMMENT・AUTO_INCREMENT などはなくなります',

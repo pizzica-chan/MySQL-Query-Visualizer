@@ -66,8 +66,18 @@ function maxTone(lines: readonly DdlEffectLine[]): DdlEffectTone {
 
 export function describeDdlStatements(statements: readonly DdlStatement[]): DdlStatementEffect[] {
   // CHANGE・MODIFY で書き直す前の列の定義は、前の文を当てて求める（ddl-schema.ts）
-  const { previousColumns } = applyDdlStatements(statements);
-  return statements.map((statement) => describeStatement(statement, previousColumns));
+  const { previousColumns, problems } = applyDdlStatements(statements);
+  return statements.map((statement) => {
+    const effect = describeStatement(statement, previousColumns);
+    const found = problems.get(statement);
+    if (!found) return effect;
+    // MySQL がエラーにすると分かる文は、そのことを最初に出す
+    const lines: DdlEffectLine[] = [
+      ...found.map(({ message }) => ({ text: message, tone: 'caution' as const, sourceSpan: statement.sourceSpan })),
+      ...effect.lines,
+    ];
+    return { ...effect, lines, tone: maxTone([...lines, { text: effect.summary, tone: effect.tone }]) };
+  });
 }
 
 function describeStatement(statement: DdlStatement, previousColumns: ReadonlyMap<DdlAlterAction, DdlColumn>): DdlStatementEffect {

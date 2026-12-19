@@ -174,6 +174,50 @@ ALTER TABLE c2 ADD CHECK (a <> 5);`);
     expect(state.table.checks.map((c) => c.name).sort()).toEqual(['c2_chk_2', 'c2_chk_3', 'c2_chk_4', 'c2_chk_5', 'named']);
   });
 
+  describe('MySQL がエラーにすると分かる文', () => {
+    // どれも MySQL 8.4.13 で同じ SQL を実行し、同じエラーになることを確かめた
+    const base = `CREATE TABLE pa (id INT PRIMARY KEY, x INT);
+CREATE TABLE ch (p INT, y INT, KEY k (p), CONSTRAINT fkc FOREIGN KEY (p) REFERENCES pa (id));
+CREATE TABLE ch3 (a INT CHECK (a > 0), w INT, b INT, CHECK (a > b));`;
+    const problemsOf = (sql: string) => {
+      const { script, schema } = schemaOf(`${base}\n${sql}`);
+      const last = script.statements[script.statements.length - 1]!;
+      return { messages: (schema.problems.get(last) ?? []).map((p) => p.message), schema };
+    };
+
+    it.each([
+      ['ALTER TABLE ch DROP INDEX k', 'ERROR 1553'],
+      ['DROP INDEX k ON ch', 'ERROR 1553'],
+      ['ALTER TABLE pa DROP PRIMARY KEY', 'ERROR 1553'],
+      ['ALTER TABLE ch DROP COLUMN p', 'ERROR 1828'],
+      ['ALTER TABLE pa DROP COLUMN id', 'ERROR 1829'],
+      ['ALTER TABLE ch3 DROP COLUMN b', 'ERROR 3959'],
+      ['ALTER TABLE ch3 RENAME COLUMN a TO z', 'ERROR 3959'],
+      ['ALTER TABLE ch3 CHANGE a z INT', 'ERROR 3959'],
+      ['DROP TABLE pa', 'ERROR 3730'],
+    ])('%s', (sql, error) => {
+      expect(problemsOf(sql).messages.join('\n')).toContain(error);
+    });
+
+    it.each(['ALTER TABLE ch DROP INDEX k, ADD KEY k2 (p)', 'ALTER TABLE ch3 MODIFY a BIGINT', 'DROP TABLE ch, pa', 'ALTER TABLE ch DROP COLUMN y'])(
+      '%s はエラーにならない',
+      (sql) => {
+        expect(problemsOf(sql).messages).toEqual([]);
+      },
+    );
+
+    it('エラーになる ALTER TABLE は表の定義に当てず、当てなかったことを書く', () => {
+      const { schema } = problemsOf('ALTER TABLE ch ADD z INT, DROP INDEX k;');
+      const child = schema.tables.find((s) => s.table.table.name === 'ch')!;
+      expect(columnsOf(child)).toEqual(['p', 'y']);
+      expect(child.table.indexes.map(indexName)).toEqual(['k']);
+      expect(child.changes.size).toBe(0);
+      expect(schema.notes.map((n) => n.message)).toEqual([
+        'この文は MySQL がエラーにするので、表の定義に当てていません。索引 k は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。',
+      ]);
+    });
+  });
+
   it('表の名前は大文字と小文字を区別せずに探す', () => {
     const state = onlyTable('CREATE TABLE Users (a INT); ALTER TABLE users ADD b INT;');
     expect(columnsOf(state)).toEqual(['a', 'b']);

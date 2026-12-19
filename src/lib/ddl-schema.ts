@@ -50,6 +50,11 @@ export interface DdlSchema {
   tables: DdlTableState[];
   /** CHANGE・MODIFY で書き直す前の列の定義（この SQL で作った表のときだけ）。作用説明で、なくなる属性を示すのに使う */
   previousColumns: Map<DdlAlterAction, DdlColumn>;
+  /**
+   * 前の文で作った表の定義から、MySQL がエラーにすると分かる文と、その理由（作用説明に出す）。
+   * fails が true の文は MySQL が実行しないので、表の定義に当てない。false は設定によってはエラーになるもの
+   */
+  problems: Map<DdlStatement, { message: string; fails: boolean }[]>;
   /** 表の定義に当てなかった変更（この SQL で作っていない表への ALTER TABLE など） */
   notes: { message: string; sourceSpan: SourceSpan }[];
 }
@@ -58,6 +63,13 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   const tables: DdlTableState[] = [];
   const notes: DdlSchema['notes'] = [];
   const previousColumns: DdlSchema['previousColumns'] = new Map();
+  const problems: DdlSchema['problems'] = new Map();
+  /** MySQL がエラーにする文。表の定義を文の前に戻し、当てなかったことを書く */
+  const failed = (statement: DdlStatement, message: string, snapshot: Snapshot) => {
+    restore(tables, snapshot);
+    problems.set(statement, [{ message, fails: true }]);
+    notes.push({ message: `この文は MySQL がエラーにするので、表の定義に当てていません。${message}`, sourceSpan: statement.sourceSpan });
+  };
   /** 名前で表を探す。削除した表は探さない。同じ名前で作り直したときは、あとの表 */
   const find = (name: DdlName): DdlTableState | undefined => {
     for (let i = tables.length - 1; i >= 0; i -= 1) {
@@ -114,15 +126,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           if (statement.actions.some(changesDefinition)) notCreated(statement.table, 'ALTER TABLE の変更', statement.sourceSpan);
           break;
         }
+        const snapshot = takeSnapshot(tables);
+        const indexesBefore = [...state.table.indexes];
+        let error: string | undefined;
         for (const action of statement.actions) {
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
             const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
             const previous = state.table.columns[columnIndex(state.table, oldName)];
             if (previous) previousColumns.set(action, withIndexFlags(state.table, previous));
           }
+          error ??= actionError(state, action, tables);
           applyAlterAction(state, action, tables);
         }
-        ensureForeignKeyIndexes(state);
+        error ??= foreignKeyIndexError(state, indexesBefore, tables);
+        if (error) failed(statement, error, snapshot);
+        else ensureForeignKeyIndexes(state);
         break;
       }
       case 'createIndex': {
@@ -141,8 +159,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           notCreated(statement.table, 'DROP INDEX の削除', statement.sourceSpan);
           break;
         }
+        const snapshot = takeSnapshot(tables);
+        const indexesBefore = [...state.table.indexes];
         dropIndexNamed(state, statement.index.name, statement.sourceSpan);
-        ensureForeignKeyIndexes(state);
+        const error = foreignKeyIndexError(state, indexesBefore, tables);
+        if (error) failed(statement, error, snapshot);
+        else ensureForeignKeyIndexes(state);
         break;
       }
       case 'renameTable':
@@ -159,17 +181,142 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           state.altered = true;
         }
         break;
-      case 'dropTable':
-        for (const name of statement.tables) {
-          const state = find(name);
-          if (state) state.droppedBy = statement.sourceSpan;
+      case 'dropTable': {
+        const dropping = statement.tables.map(find).filter((state): state is DdlTableState => state !== undefined);
+        // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら消せない（ERROR 3730）。
+        // mysqldump の出力のように foreign_key_checks を 0 にしてから消すことが多いので、表の定義には当てる
+        for (const state of dropping) {
+          const child = referencingForeignKeys(tables, state.table.table).find(({ state: other }) => !dropping.includes(other));
+          if (child) {
+            const list = problems.get(statement) ?? [];
+            list.push({
+              message: `表 ${tableName(state.table.table)} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、foreign_key_checks が 1 なら MySQL はエラーにします（ERROR 3730）。`,
+              fails: false,
+            });
+            problems.set(statement, list);
+          }
         }
+        for (const state of dropping) state.droppedBy = statement.sourceSpan;
         break;
+      }
       default:
         break;
     }
   }
-  return { tables, notes, previousColumns };
+  return { tables, notes, previousColumns, problems };
+}
+
+type Snapshot = { state: DdlTableState; saved: Omit<DdlTableState, 'changes' | 'removed'> & { changes: Map<object, DdlChange>; removed: DdlRemoved[] } }[];
+
+/** 表の定義を、文を当てる前に戻せるように写す */
+function takeSnapshot(tables: readonly DdlTableState[]): Snapshot {
+  return tables.map((state) => ({
+    state,
+    saved: {
+      ...state,
+      table: {
+        ...state.table,
+        columns: [...state.table.columns],
+        indexes: [...state.table.indexes],
+        foreignKeys: [...state.table.foreignKeys],
+        checks: [...state.table.checks],
+        options: [...state.table.options],
+      },
+      changes: new Map(state.changes),
+      removed: [...state.removed],
+    },
+  }));
+}
+
+function restore(tables: DdlTableState[], snapshot: Snapshot): void {
+  for (const { state, saved } of snapshot) {
+    for (const key of Object.keys(state) as (keyof DdlTableState)[]) delete state[key];
+    Object.assign(state, saved);
+  }
+  tables.length = snapshot.length;
+}
+
+/** 表 target を参照する外部キー（削除した表のものを除く） */
+function referencingForeignKeys(
+  tables: readonly DdlTableState[],
+  target: DdlName,
+): { state: DdlTableState; foreignKey: DdlForeignKey }[] {
+  const result: { state: DdlTableState; foreignKey: DdlForeignKey }[] = [];
+  for (const state of tables) {
+    if (state.droppedBy) continue;
+    for (const foreignKey of state.table.foreignKeys) {
+      if (sameTable(foreignKey.reference.table, target)) result.push({ state, foreignKey });
+    }
+  }
+  return result;
+}
+
+/** CHECK 制約が使う列 */
+function checkColumns(check: DdlCheck, columnNames: readonly string[]): string[] {
+  return check.column !== undefined ? [check.column] : columnsInExpr(check.expr, columnNames);
+}
+
+/**
+ * ALTER TABLE の変更のうち、今の表の定義から MySQL がエラーにすると分かるもの。
+ * どれも MySQL 8.4.13 で確かめた（foreign_key_checks を 0 にしてもエラーになる）
+ */
+function actionError(state: DdlTableState, action: DdlAlterAction, tables: readonly DdlTableState[]): string | undefined {
+  const { table } = state;
+  const columnNames = table.columns.map((c) => c.name);
+  const usedByCheck = (name: string, onlyWithOthers: boolean) =>
+    table.checks.find((check) => {
+      const used = checkColumns(check, columnNames);
+      if (!used.some((c) => sameName(c, name))) return false;
+      return !onlyWithOthers || used.some((c) => !sameName(c, name));
+    });
+  if (action.kind === 'dropColumn') {
+    const name = action.column.name;
+    if (columnIndex(table, name) < 0) return undefined;
+    const own = table.foreignKeys.find((f) => f.columns.some((c) => sameName(c, name)));
+    if (own) return `列 ${name} は外部キー ${own.constraintName} が使っているので、MySQL はエラーにします（ERROR 1828）。`;
+    const child = referencingForeignKeys(tables, table.table).find(({ foreignKey }) =>
+      foreignKey.reference.columns.some((c) => sameName(c, name)),
+    );
+    if (child) {
+      return `列 ${name} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、MySQL はエラーにします（ERROR 1829）。`;
+    }
+    // その列だけを使う CHECK 制約は一緒に消えるが、ほかの列も使う CHECK 制約があるとエラーになる
+    const check = usedByCheck(name, true);
+    if (check) return `列 ${name} は CHECK 制約 ${check.name} が使っているので、MySQL はエラーにします（ERROR 3959）。`;
+  }
+  const renamed =
+    action.kind === 'renameColumn'
+      ? action.oldName.name
+      : action.kind === 'changeColumn' && !sameName(action.oldName.name, action.column.name)
+        ? action.oldName.name
+        : undefined;
+  if (renamed !== undefined && columnIndex(table, renamed) >= 0) {
+    // CHECK 制約が使う列は、名前を変えられない（列に書いた CHECK 制約も）
+    const check = usedByCheck(renamed, false);
+    if (check) return `列 ${renamed} は CHECK 制約 ${check.name} が使っているので、名前を変えると MySQL はエラーにします（ERROR 3959）。`;
+  }
+  return undefined;
+}
+
+/**
+ * 索引を消したあと、外部キーの列（この表の外部キーの列と、ほかの表の外部キーが参照する列）を先頭に持つ索引が
+ * 無くなったら、MySQL はエラーにする（ERROR 1553。foreign_key_checks を 0 にしてもエラーになる。MySQL 8.4.13 で確かめた）
+ */
+function foreignKeyIndexError(state: DdlTableState, indexesBefore: readonly DdlIndex[], tables: readonly DdlTableState[]): string | undefined {
+  const dropped = indexesBefore.filter((index) => !state.table.indexes.includes(index));
+  if (dropped.length === 0) return undefined;
+  const covers = (index: DdlIndex, columns: readonly string[]) =>
+    columns.length <= index.parts.length && columns.every((column, i) => sameName(index.parts[i]!.column, column));
+  const needs = [
+    ...state.table.foreignKeys.map((foreignKey) => foreignKey.columns),
+    ...referencingForeignKeys(tables, state.table.table).map(({ foreignKey }) => foreignKey.reference.columns),
+  ];
+  for (const columns of needs) {
+    if (columns.length === 0 || state.table.indexes.some((index) => covers(index, columns))) continue;
+    const index = dropped.find((d) => covers(d, columns));
+    if (index) return `${index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `}は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。`;
+  }
+  return undefined;
 }
 
 /** 表の定義を変える変更か（ALGORITHM・ORDER BY などは、定義を変えない） */
