@@ -100,6 +100,19 @@ ALTER TABLE s2 ADD c INT;`);
     expect(changeOf(copy, copy.table.columns[2]!)).toBe('added');
   });
 
+  it('親の表と列の名前を変えると、子の表の外部キーの参照先も変える', () => {
+    const { schema } = schemaOf(`CREATE TABLE pa (id INT PRIMARY KEY);
+CREATE TABLE ch (pid INT, CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES pa (id));
+RENAME TABLE pa TO pb;
+ALTER TABLE pb RENAME COLUMN id TO id2;`);
+    const child = schema.tables[1]!;
+    const foreignKey = child.table.foreignKeys[0]!;
+    expect(foreignKey.reference.table.name).toBe('pb');
+    expect(foreignKey.reference.columns).toEqual(['id2']);
+    expect(changeOf(child, foreignKey)).toBe('changed');
+    expect(child.altered).toBe(true);
+  });
+
   it('表の名前は大文字と小文字を区別せずに探す', () => {
     const state = onlyTable('CREATE TABLE Users (a INT); ALTER TABLE users ADD b INT;');
     expect(columnsOf(state)).toEqual(['a', 'b']);

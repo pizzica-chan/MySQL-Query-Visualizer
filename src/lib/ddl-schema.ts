@@ -98,7 +98,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           if (statement.actions.some(changesDefinition)) notCreated(statement.table, 'ALTER TABLE の変更', statement.sourceSpan);
           break;
         }
-        for (const action of statement.actions) applyAlterAction(state, action);
+        for (const action of statement.actions) applyAlterAction(state, action, tables);
         break;
       }
       case 'createIndex': {
@@ -129,6 +129,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             continue;
           }
           state.createdAs ??= state.table.table;
+          renameReferencedTable(tables, state.table.table, to, statement.sourceSpan);
           state.table.table = to;
           state.altered = true;
         }
@@ -151,7 +152,7 @@ function changesDefinition(action: DdlAlterAction): boolean {
   return !['keys', 'tablespace', 'force', 'secondaryLoad', 'orderBy', 'validation', 'algorithm', 'lock'].includes(action.kind);
 }
 
-function applyAlterAction(state: DdlTableState, action: DdlAlterAction): void {
+function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: readonly DdlTableState[]): void {
   const { table } = state;
   const span = action.sourceSpan;
   if (changesDefinition(action)) state.altered = true;
@@ -271,7 +272,10 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction): void {
       if (action.position) insertColumn(table.columns, column, action.position);
       else table.columns.splice(at, 0, column);
       mark(state, column, 'changed', span);
-      if (!sameName(oldName, column.name)) renameColumnReferences(state, oldName, column.name, span);
+      if (!sameName(oldName, column.name)) {
+        renameColumnReferences(state, oldName, column.name, span);
+        renameReferencedColumn(tables, table.table, oldName, column.name, span);
+      }
       // CHANGE・MODIFY に書いた PRIMARY KEY・UNIQUE・CHECK は、索引と制約を足す
       for (const index of indexesFromColumn(action.column)) {
         table.indexes.push(index);
@@ -290,6 +294,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction): void {
       table.columns[at] = column;
       mark(state, column, 'changed', span);
       renameColumnReferences(state, action.oldName.name, action.newName.name, span);
+      renameReferencedColumn(tables, table.table, action.oldName.name, action.newName.name, span);
       return;
     }
     case 'renameIndex': {
@@ -303,6 +308,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction): void {
     }
     case 'renameTable':
       state.createdAs ??= table.table;
+      renameReferencedTable(tables, table.table, action.newName, span);
       table.table = action.newName;
       return;
     case 'convertCharset': {
@@ -389,6 +395,49 @@ function renameColumnReferences(state: DdlTableState, oldName: string, newName: 
     carryMark(state, check, changed, span);
     return changed;
   });
+}
+
+/**
+ * 表の名前を変えたとき、その表を参照する外部キー（ほかの表のものと、自分を参照するもの）の参照先も変える。
+ * 列の名前を変えたときも同じ。MySQL 8.4.13 で、親の表の名前と列の名前を変えると、
+ * 子の表の SHOW CREATE TABLE の REFERENCES が新しい名前になることを確かめた
+ */
+function renameReferencedTable(tables: readonly DdlTableState[], oldName: DdlName, newName: DdlName, span: SourceSpan): void {
+  updateReferences(tables, oldName, span, (reference) => ({ ...reference, table: newName }));
+}
+
+function renameReferencedColumn(
+  tables: readonly DdlTableState[],
+  table: DdlName,
+  oldName: string,
+  newName: string,
+  span: SourceSpan,
+): void {
+  updateReferences(tables, table, span, (reference) =>
+    reference.columns.some((column) => sameName(column, oldName))
+      ? { ...reference, columns: reference.columns.map((column) => (sameName(column, oldName) ? newName : column)) }
+      : reference,
+  );
+}
+
+function updateReferences(
+  tables: readonly DdlTableState[],
+  target: DdlName,
+  span: SourceSpan,
+  update: (reference: DdlForeignKey['reference']) => DdlForeignKey['reference'],
+): void {
+  for (const state of tables) {
+    if (state.droppedBy) continue;
+    state.table.foreignKeys = state.table.foreignKeys.map((foreignKey) => {
+      if (!sameTable(foreignKey.reference.table, target)) return foreignKey;
+      const reference = update(foreignKey.reference);
+      if (reference === foreignKey.reference) return foreignKey;
+      const changed = { ...foreignKey, reference };
+      carryMark(state, foreignKey, changed, span);
+      state.altered = true;
+      return changed;
+    });
+  }
 }
 
 /** 写した要素に、元の要素の印を移す。印が無ければ「変えた」にする */
