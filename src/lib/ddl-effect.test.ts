@@ -37,6 +37,12 @@ describe('DDL の作用説明', () => {
     expect(linesOf('ALTER TABLE t SECONDARY_UNLOAD').join('\n')).toContain('二次エンジンから表のデータを取り除きます');
   });
 
+  it('要約と同じ文を、説明の行に重ねて出さない', () => {
+    for (const effect of effectsOf('DROP TABLE a; TRUNCATE TABLE b; DROP DATABASE c')) {
+      expect(effect.lines.map((line) => line.text)).not.toContain(effect.summary);
+    }
+  });
+
   it('索引を足すだけの文は、注意の説明にしない', () => {
     expect(effectsOf('CREATE INDEX i ON t (a)')[0]!.tone).toBe('info');
   });

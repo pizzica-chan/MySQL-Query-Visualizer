@@ -71,6 +71,8 @@ function describeStatement(statement: DdlStatement): DdlStatementEffect {
   const lines: DdlEffectLine[] = [];
   let title: string;
   let summary: string;
+  // 要約そのものが行や表を消すことを言う文（DROP TABLE など）。要約と同じ文を説明の行に重ねて出さずに、重さだけを決める
+  let summaryTone: DdlEffectTone = 'info';
   switch (statement.kind) {
     case 'createTable': {
       const table = tableLabel(statement.table);
@@ -109,7 +111,7 @@ function describeStatement(statement: DdlStatement): DdlStatementEffect {
       const tables = joinNames(statement.tables.map(tableLabel));
       title = `DROP ${statement.temporary ? 'TEMPORARY ' : ''}TABLE ${tables}`;
       summary = `表 ${tables} を削除します。表の行もすべて失われます。`;
-      lines.push({ text: summary, tone: 'danger', sourceSpan: statement.sourceSpan });
+      summaryTone = 'danger';
       if (statement.ifExists) {
         lines.push({ text: 'IF EXISTS を書いたので、無い表があってもエラーにせず、警告だけを出します。', tone: 'info' });
       }
@@ -133,8 +135,8 @@ function describeStatement(statement: DdlStatement): DdlStatementEffect {
       const table = tableLabel(statement.table);
       title = `TRUNCATE TABLE ${table}`;
       summary = `表 ${table} の行をすべて削除します。`;
+      summaryTone = 'danger';
       lines.push(
-        { text: summary, tone: 'danger', sourceSpan: statement.sourceSpan },
         { text: 'AUTO_INCREMENT の値は最初の値に戻ります。', tone: 'caution' },
         {
           text: 'DELETE と違って、DELETE のトリガーは動きません。ほかの表から外部キーで参照されている InnoDB の表は、foreign_key_checks が 1 のときエラーになり、空にできません。',
@@ -157,14 +159,14 @@ function describeStatement(statement: DdlStatement): DdlStatementEffect {
     case 'dropDatabase': {
       title = `DROP DATABASE ${statement.name.name}`;
       summary = `データベース ${statement.name.name} を削除します。中の表と、表の行もすべて失われます。`;
-      lines.push({ text: summary, tone: 'danger', sourceSpan: statement.sourceSpan });
+      summaryTone = 'danger';
       if (statement.ifExists) {
         lines.push({ text: 'IF EXISTS を書いたので、データベースが無くてもエラーにせず、警告だけを出します。', tone: 'info' });
       }
       break;
     }
   }
-  return { title, summary, tone: maxTone(lines), lines, sourceSpan: statement.sourceSpan };
+  return { title, summary, tone: maxTone([...lines, { text: summary, tone: summaryTone }]), lines, sourceSpan: statement.sourceSpan };
 }
 
 // --- CREATE TABLE ---
