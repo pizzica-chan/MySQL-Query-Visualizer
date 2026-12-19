@@ -137,7 +137,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         for (const foreignKey of foreignKeys) table.foreignKeys.push(nameForeignKey(state, foreignKey));
         ensureForeignKeyIndexes(state);
         tables.push(state);
-        const error = foreignKeyTypeError(state, tables, { foreignKeys: state.table.foreignKeys, columns: [] });
+        const error =
+          (state.known ? definitionError(state.table) : undefined) ??
+          foreignKeyTypeError(state, tables, { foreignKeys: state.table.foreignKeys, columns: [] });
         if (error) {
           tables.pop();
           problems.set(statement, [{ message: error, fails: true }]);
@@ -165,6 +167,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           applyAlterAction(state, action, tables);
         }
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
+        if (state.known) error ??= definitionError(state.table);
         error ??= foreignKeyTypeError(state, tables, {
           foreignKeys: state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f)),
           columns: statement.actions.flatMap((a) => (a.kind === 'changeColumn' || a.kind === 'modifyColumn' ? [a.column.name] : [])),
@@ -433,6 +436,77 @@ function foreignKeyIndexError(state: DdlTableState, indexesBefore: readonly DdlI
     if (columns.length === 0 || state.table.indexes.some((index) => covers(index, columns))) continue;
     const index = dropped.find((d) => covers(d, columns));
     if (index) return `${index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `}は外部キーが使っているので、消すと MySQL はエラーにします（ERROR 1553）。`;
+  }
+  return undefined;
+}
+
+/** 長さを付けずに索引に入れられない型（BLOB と TEXT） */
+const BLOB_TEXT_TYPES = new Set(['TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'LONG', 'LONG VARCHAR', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB', 'LONG VARBINARY']);
+
+/** 値を DEFAULT に書けない型（括弧で囲んだ式なら書ける） */
+const NO_LITERAL_DEFAULT_TYPES = new Set([
+  ...BLOB_TEXT_TYPES,
+  'JSON',
+  'GEOMETRY', 'POINT', 'LINESTRING', 'POLYGON', 'MULTIPOINT', 'MULTILINESTRING', 'MULTIPOLYGON', 'GEOMETRYCOLLECTION', 'GEOMCOLLECTION',
+]);
+
+/** 長さの決まった文字列の型（索引の長さが列の長さを超えてはいけない） */
+const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VARCHARACTER', 'NVARCHAR', 'BINARY', 'VARBINARY']);
+
+/**
+ * 表の定義そのものの誤りのうち、MySQL がエラーにすると分かるもの。CREATE TABLE と、ALTER TABLE を当てたあとに調べる。
+ * どれも MySQL 8.4.13 で確かめたエラー
+ */
+function definitionError(table: DdlCreateTable): string | undefined {
+  // SERIAL と SERIAL DEFAULT VALUE は、AUTO_INCREMENT と UNIQUE の索引を兼ねる
+  const serial = (column: DdlColumn) => column.type.name === 'SERIAL' || column.serialDefaultValue;
+  const autoColumns = table.columns.filter((column) => column.autoIncrement || serial(column));
+  for (const column of autoColumns) {
+    if (!INTEGER_TYPES[column.type.name]) {
+      return `列 ${column.name} は整数の型ではないので AUTO_INCREMENT にできず、MySQL はエラーにします（ERROR 1063）。`;
+    }
+    if (column.default && column.default.kind !== 'null' && column.autoIncrement) {
+      return `AUTO_INCREMENT の列 ${column.name} には DEFAULT を書けないので、MySQL はエラーにします（ERROR 1067）。`;
+    }
+  }
+  if (autoColumns.length > 1) {
+    return `AUTO_INCREMENT の列は 1 つの表に 1 つだけなので、MySQL はエラーにします（ERROR 1075）。`;
+  }
+  const auto = autoColumns[0];
+  if (auto && !serial(auto) && !table.indexes.some((index) => sameName(index.parts[0]?.column, auto.name))) {
+    return `AUTO_INCREMENT の列 ${auto.name} が、どの索引の最初の列にもなっていないので、MySQL はエラーにします（ERROR 1075）。`;
+  }
+  for (const column of table.columns) {
+    if (column.default?.kind === 'literal' && NO_LITERAL_DEFAULT_TYPES.has(column.type.name)) {
+      return `${column.type.name} の列 ${column.name} には、括弧で囲まない値を DEFAULT に書けないので、MySQL はエラーにします（ERROR 1101）。`;
+    }
+    if (column.onUpdate && !['TIMESTAMP', 'DATETIME'].includes(column.type.name)) {
+      return `ON UPDATE は TIMESTAMP と DATETIME の列にしか書けないので、列 ${column.name} で MySQL はエラーにします（ERROR 1294）。`;
+    }
+  }
+  for (const index of table.indexes) {
+    for (const part of index.parts) {
+      const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+      if (!column) continue;
+      if (index.kind === 'PRIMARY' && column.nullable === true) {
+        return `主キーの列 ${column.name} に NULL を書いたので、MySQL はエラーにします（ERROR 1171）。`;
+      }
+      if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') continue;
+      if (column.type.name === 'JSON') {
+        return `JSON の列 ${column.name} は、そのままでは索引に入れられないので、MySQL はエラーにします（ERROR 3152）。`;
+      }
+      if (part.length === undefined && BLOB_TEXT_TYPES.has(column.type.name)) {
+        return `${column.type.name} の列 ${column.name} は、長さを付けずに索引に入れられないので、MySQL はエラーにします（ERROR 1170）。`;
+      }
+      if (part.length !== undefined) {
+        const textual = column.type.textual || SIZED_STRING_TYPES.has(column.type.name) || BLOB_TEXT_TYPES.has(column.type.name);
+        const size = SIZED_STRING_TYPES.has(column.type.name) ? Number(column.type.params[0] ?? 1) : undefined;
+        const listType = column.type.name === 'ENUM' || column.type.name === 'SET';
+        if (!textual || listType || (size !== undefined && Number(part.length) > size)) {
+          return `列 ${column.name} の索引に書いた長さ ${part.length} は使えないので、MySQL はエラーにします（ERROR 1089）。`;
+        }
+      }
+    }
   }
   return undefined;
 }

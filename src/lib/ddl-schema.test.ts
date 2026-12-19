@@ -289,6 +289,48 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect([...schema.problems.values()]).toEqual([]);
     });
 
+    // 表の定義そのものの誤り。どれも MySQL 8.4.13 で同じエラーになることを確かめた
+    const definitionOf = (sql: string) => {
+      const { script, schema } = schemaOf(sql);
+      return (schema.problems.get(script.statements[script.statements.length - 1]!) ?? []).map((p) => p.message).join('\n');
+    };
+
+    it.each([
+      ['CREATE TABLE z (a INT AUTO_INCREMENT)', 'ERROR 1075'],
+      ['CREATE TABLE z (a INT AUTO_INCREMENT, b INT AUTO_INCREMENT, PRIMARY KEY (a), KEY (b))', 'ERROR 1075'],
+      ['CREATE TABLE z (a INT AUTO_INCREMENT, b INT, KEY (b, a))', 'ERROR 1075'],
+      ['CREATE TABLE z (a SERIAL, b INT AUTO_INCREMENT, KEY (b))', 'ERROR 1075'],
+      ['CREATE TABLE z (a INT SERIAL DEFAULT VALUE, b INT AUTO_INCREMENT, KEY (b))', 'ERROR 1075'],
+      ['CREATE TABLE z (a TEXT, KEY (a))', 'ERROR 1170'],
+      ['CREATE TABLE z (a BLOB, UNIQUE (a))', 'ERROR 1170'],
+      ['CREATE TABLE z (a JSON, KEY (a))', 'ERROR 3152'],
+      ['CREATE TABLE z (a INT NULL PRIMARY KEY)', 'ERROR 1171'],
+      ['CREATE TABLE z (a INT NULL, PRIMARY KEY (a))', 'ERROR 1171'],
+      ['CREATE TABLE z (a VARCHAR(10), KEY (a(20)))', 'ERROR 1089'],
+      ['CREATE TABLE z (a INT, KEY (a(2)))', 'ERROR 1089'],
+      ["CREATE TABLE z (a ENUM('x','y'), KEY (a(1)))", 'ERROR 1089'],
+      ['CREATE TABLE z (a CHAR, KEY (a(2)))', 'ERROR 1089'],
+      ['CREATE TABLE z (a DOUBLE AUTO_INCREMENT PRIMARY KEY)', 'ERROR 1063'],
+      ['CREATE TABLE z (a VARCHAR(5) AUTO_INCREMENT PRIMARY KEY)', 'ERROR 1063'],
+      ["CREATE TABLE z (a TEXT DEFAULT 'x')", 'ERROR 1101'],
+      ['CREATE TABLE z (a INT AUTO_INCREMENT DEFAULT 1 PRIMARY KEY)', 'ERROR 1067'],
+      ['CREATE TABLE z (a DATETIME ON UPDATE CURRENT_TIMESTAMP, b INT ON UPDATE CURRENT_TIMESTAMP)', 'ERROR 1294'],
+      ['CREATE TABLE z (a INT, b INT); ALTER TABLE z MODIFY a INT AUTO_INCREMENT', 'ERROR 1075'],
+    ])('%s', (sql, error) => {
+      expect(definitionOf(sql)).toContain(error);
+    });
+
+    it.each([
+      'CREATE TABLE z (a INT AUTO_INCREMENT, b INT, KEY (a, b))',
+      'CREATE TABLE z (a TEXT, KEY (a(10)))',
+      'CREATE TABLE z (a TEXT, FULLTEXT (a))',
+      'CREATE TABLE z (a INT AUTO_INCREMENT, UNIQUE (a))',
+      "CREATE TABLE z (a TEXT DEFAULT ('x'))",
+      'CREATE TABLE z (a SERIAL)',
+    ])('%s はエラーにならない', (sql) => {
+      expect(definitionOf(sql)).toBe('');
+    });
+
     it('エラーになる ALTER TABLE は表の定義に当てず、当てなかったことを書く', () => {
       const { schema } = problemsOf('ALTER TABLE ch ADD z INT, DROP INDEX k;');
       const child = schema.tables.find((s) => s.table.table.name === 'ch')!;
@@ -349,6 +391,12 @@ ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4;`);
     expect(schema.notes.map((n) => n.message)).toEqual([
       '表 other はこの SQL で作っていないので、ALTER TABLE の変更を表の定義に入れていません。',
     ]);
+  });
+
+  // 見本は MySQL 8.4.13 で実行できる（mysql-real.verify.test.ts）ので、エラーになると言ってはいけない
+  it.each(DDL_VALID_SAMPLES.map((s) => [s.name, s.sql, s.setup] as const))('%s を、MySQL がエラーにする文と言わない', (_name, sql, setup) => {
+    const { schema } = schemaOf(setup ? `${setup}\n${sql}` : sql);
+    expect([...schema.problems.values()].flat().filter((p) => p.fails)).toEqual([]);
   });
 
   it.each(DDL_VALID_SAMPLES.map((s) => [s.name, s.sql] as const))('%s を当てても例外にならない', (_name, sql) => {
