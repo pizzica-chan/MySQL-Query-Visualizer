@@ -74,7 +74,22 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'createTable': {
         // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない
         if (statement.ifNotExists && find(statement.table)) break;
-        tables.push({ table: copyTable(statement), changes: new Map(), removed: [], altered: false });
+        const table = copyTable(statement);
+        // CREATE TABLE … LIKE は、元の表の列・索引・CHECK 制約・表のオプション・パーティションを写す。外部キーは写さない。
+        // CHECK 制約の名前は MySQL が付け直す（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+        const source = statement.like ? find(statement.like) : undefined;
+        if (source) {
+          table.columns = source.table.columns.map(copyColumn);
+          table.indexes = [...source.table.indexes];
+          table.checks = source.table.checks.map((check) => {
+            const copy = { ...check };
+            delete copy.name;
+            return copy;
+          });
+          table.options = [...source.table.options];
+          if (source.table.partition) table.partition = source.table.partition;
+        }
+        tables.push({ table, changes: new Map(), removed: [], altered: false });
         break;
       }
       case 'alterTable': {

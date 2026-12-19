@@ -87,6 +87,19 @@ ALTER TABLE t2 ALTER a SET DEFAULT 5, COMMENT 'x', ENGINE=MyISAM;`);
     expect(changeOf(state, state.table.options[1]!)).toBe('added');
   });
 
+  it('CREATE TABLE … LIKE は、元の表の列・索引・CHECK 制約を写し、外部キーは写さない', () => {
+    const { schema } = schemaOf(`CREATE TABLE s (a INT PRIMARY KEY, b INT, CONSTRAINT ck CHECK (a > 0), KEY ib (b), FOREIGN KEY (b) REFERENCES p (id)) COMMENT 'c';
+CREATE TABLE s2 LIKE s;
+ALTER TABLE s2 ADD c INT;`);
+    const copy = schema.tables[1]!;
+    expect(columnsOf(copy)).toEqual(['a', 'b', 'c']);
+    expect(copy.table.indexes.map(indexName)).toEqual(['PRIMARY', 'ib']);
+    expect(copy.table.checks.map((c) => [c.name, c.expr])).toEqual([[undefined, 'a > 0']]);
+    expect(copy.table.foreignKeys).toEqual([]);
+    expect(copy.table.options.map((o) => o.name)).toEqual(['COMMENT']);
+    expect(changeOf(copy, copy.table.columns[2]!)).toBe('added');
+  });
+
   it('表の名前は大文字と小文字を区別せずに探す', () => {
     const state = onlyTable('CREATE TABLE Users (a INT); ALTER TABLE users ADD b INT;');
     expect(columnsOf(state)).toEqual(['a', 'b']);
