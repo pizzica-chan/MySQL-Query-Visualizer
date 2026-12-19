@@ -336,7 +336,7 @@ export function keyPartsLabel(index: DdlIndex): string {
 
 /**
  * 索引の列を文で言う（「列 email の先頭 20 文字と列 name」）。並び順の DESC は値の重なりに関わらないので書かない。
- * 長さの単位は、文字列の型なら文字、バイナリの型ならバイト（15.1.15 CREATE INDEX の Column Prefix Key Parts）。
+ * 長さの単位は文字列の型なら文字、バイナリの型ならバイト（15.1.15 CREATE INDEX の Column Prefix Key Parts）。
  * columns が無いか列が見つからないときは、両方を書く
  */
 function keyPartsPhrase(index: DdlIndex, columns?: readonly DdlColumn[]): string {
