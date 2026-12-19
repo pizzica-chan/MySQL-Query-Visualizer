@@ -89,7 +89,13 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           table.options = [...source.table.options];
           if (source.table.partition) table.partition = source.table.partition;
         }
-        tables.push({ table, changes: new Map(), removed: [], altered: false });
+        const state: DdlTableState = { table, changes: new Map(), removed: [], altered: false };
+        // 番号は書いた順に 1 から付けるので、前の外部キーに名前を付けてから次の外部キーを見る
+        const foreignKeys = table.foreignKeys;
+        table.foreignKeys = [];
+        for (const foreignKey of foreignKeys) table.foreignKeys.push(nameForeignKey(state, foreignKey));
+        ensureForeignKeyIndexes(state);
+        tables.push(state);
         break;
       }
       case 'alterTable': {
@@ -99,6 +105,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           break;
         }
         for (const action of statement.actions) applyAlterAction(state, action, tables);
+        ensureForeignKeyIndexes(state);
         break;
       }
       case 'createIndex': {
@@ -110,6 +117,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         const index = { ...statement.index, sourceSpan: statement.sourceSpan };
         state.table.indexes.push(index);
         mark(state, index, 'added', statement.sourceSpan);
+        ensureForeignKeyIndexes(state);
         break;
       }
       case 'dropIndex': {
@@ -119,6 +127,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           break;
         }
         dropIndexNamed(state, statement.index.name, statement.sourceSpan);
+        ensureForeignKeyIndexes(state);
         break;
       }
       case 'renameTable':
@@ -130,6 +139,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           }
           state.createdAs ??= state.table.table;
           renameReferencedTable(tables, state.table.table, to, statement.sourceSpan);
+          renameGeneratedForeignKeys(state, to);
           state.table.table = to;
           state.altered = true;
         }
@@ -178,7 +188,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
       return;
     }
     case 'addForeignKey': {
-      const foreignKey = { ...action.foreignKey };
+      const foreignKey = nameForeignKey(state, { ...action.foreignKey });
       table.foreignKeys.push(foreignKey);
       mark(state, foreignKey, 'added', span);
       return;
@@ -309,6 +319,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
     case 'renameTable':
       state.createdAs ??= table.table;
       renameReferencedTable(tables, table.table, action.newName, span);
+      renameGeneratedForeignKeys(state, action.newName);
       table.table = action.newName;
       return;
     case 'convertCharset': {
@@ -330,6 +341,67 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
       return;
     default:
       return;
+  }
+}
+
+/**
+ * CONSTRAINT の名前を書かなかった外部キーに、MySQL が付ける名前（表_ibfk_番号）を付ける。
+ * 番号はその表の今ある表_ibfk_番号のうち最も大きい番号の次（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+ */
+function nameForeignKey(state: DdlTableState, foreignKey: DdlForeignKey): DdlForeignKey {
+  if (foreignKey.constraintName !== undefined) return foreignKey;
+  const prefix = `${state.table.table.name}_ibfk_`.toLowerCase();
+  let max = 0;
+  for (const other of state.table.foreignKeys) {
+    const name = other.constraintName?.toLowerCase();
+    if (!name?.startsWith(prefix)) continue;
+    const number = Number(name.slice(prefix.length));
+    if (Number.isInteger(number) && number > max) max = number;
+  }
+  return { ...foreignKey, constraintName: `${state.table.table.name}_ibfk_${max + 1}`, generatedName: true };
+}
+
+/** 表の名前を変えると、MySQL が付けた外部キーの名前（古い表_ibfk_番号）も新しい表の名前にする（15.1.36 RENAME TABLE） */
+function renameGeneratedForeignKeys(state: DdlTableState, to: DdlName): void {
+  const prefix = `${state.table.table.name}_ibfk_`;
+  state.table.foreignKeys = state.table.foreignKeys.map((foreignKey) => {
+    const name = foreignKey.constraintName;
+    if (!name || !name.toLowerCase().startsWith(prefix.toLowerCase())) return foreignKey;
+    const renamed = { ...foreignKey, constraintName: `${to.name}_ibfk_${name.slice(prefix.length)}` };
+    carryMark(state, foreignKey, renamed, state.changes.get(foreignKey)?.sourceSpan ?? foreignKey.sourceSpan);
+    return renamed;
+  });
+}
+
+/**
+ * 外部キーの列がどの索引の先頭の列にもなっていなければ、MySQL（InnoDB）が索引を作る。
+ * 索引の名前は CONSTRAINT の名前、FOREIGN KEY の後ろの索引の名前、最初の列の名前の順に決まる。
+ * あとで同じ列を先頭に持つ索引を足すと、MySQL が作った索引は消える。外部キーを消しても、MySQL が作った索引は残る。
+ * どれも MySQL 8.4.13 の SHOW CREATE TABLE で確かめた（15.1.20.5 FOREIGN KEY Constraints）
+ */
+function ensureForeignKeyIndexes(state: DdlTableState): void {
+  const { table } = state;
+  const covers = (index: DdlIndex, columns: readonly string[]) =>
+    columns.length <= index.parts.length && columns.every((column, i) => sameName(index.parts[i]!.column, column));
+  // 書いた索引が同じ列を先頭に持つようになった、MySQL が作った索引は消える
+  table.indexes = table.indexes.filter(
+    (index) => !index.fromForeignKey || !table.indexes.some((other) => !other.fromForeignKey && covers(other, index.parts.map((p) => p.column ?? ''))),
+  );
+  for (const foreignKey of table.foreignKeys) {
+    if (table.indexes.some((index) => covers(index, foreignKey.columns))) continue;
+    const name = foreignKey.generatedName ? undefined : foreignKey.constraintName;
+    const index: DdlIndex = {
+      kind: 'INDEX',
+      name: name ?? foreignKey.indexName ?? foreignKey.columns[0]!,
+      parts: foreignKey.columns.map((column) => ({ column, sourceSpan: foreignKey.sourceSpan })),
+      otherOptions: [],
+      fromForeignKey: foreignKey.constraintName ?? '',
+      sourceSpan: foreignKey.sourceSpan,
+    };
+    table.indexes.push(index);
+    // あとの文で足した外部キーのための索引には、その外部キーと同じ印を付ける
+    const change = state.changes.get(foreignKey);
+    if (change) state.changes.set(index, { kind: 'added', sourceSpan: change.sourceSpan });
   }
 }
 

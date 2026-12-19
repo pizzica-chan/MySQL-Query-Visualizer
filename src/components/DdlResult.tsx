@@ -265,6 +265,9 @@ function DdlTableCard({
                 {index.using && <span className="ddl-badge">USING {index.using}</span>}
                 {index.visible === false && <span className="ddl-badge">INVISIBLE</span>}
                 {index.fromColumn && <span className="ddl-item-note">列 {index.fromColumn} の定義に書いたもの</span>}
+                {index.fromForeignKey !== undefined && (
+                  <span className="ddl-item-note">外部キー {index.fromForeignKey} の列に索引が無いので、MySQL が作る索引</span>
+                )}
                 {index.comment && <span className="ddl-item-note">{index.comment}</span>}
               </li>
             ))}
@@ -278,7 +281,14 @@ function DdlTableCard({
           <ul className="ddl-items">
             {statement.foreignKeys.map((foreignKey, i) => (
               <li key={i} {...select(foreignKey.sourceSpan, 'ddl-item')}>
-                {foreignKey.constraintName && <span className="ddl-item-label">{foreignKey.constraintName}</span>}
+                {foreignKey.constraintName && (
+                  <span
+                    className="ddl-item-label"
+                    title={foreignKey.generatedName ? '名前を書かなかったので、MySQL が付ける名前です' : undefined}
+                  >
+                    {foreignKey.constraintName}
+                  </span>
+                )}
                 <span className="ddl-item-body">
                   {foreignKey.columns.join(', ')} → {tableLabel(foreignKey.reference.table)}
                   {foreignKey.reference.columns.length > 0 && ` (${foreignKey.reference.columns.join(', ')})`}
@@ -289,6 +299,7 @@ function DdlTableCard({
                 {foreignKey.reference.onUpdate && (
                   <span className="ddl-badge">ON UPDATE {foreignKey.reference.onUpdate}</span>
                 )}
+                {foreignKey.generatedName && <span className="ddl-item-note">名前は MySQL が付けるもの</span>}
                 <ChangeBadge change={changeOf(foreignKey)} />
               </li>
             ))}

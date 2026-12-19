@@ -113,6 +113,48 @@ ALTER TABLE pb RENAME COLUMN id TO id2;`);
     expect(child.altered).toBe(true);
   });
 
+  // 次の 3 つの索引と外部キーの名前は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ（並び順は、書いた索引を先にしている）
+  it('外部キーの列に索引が無ければ、MySQL が作る索引と、MySQL が付ける外部キーの名前を出す', () => {
+    const state = onlyTable(`CREATE TABLE f1 (a INT, b INT, d INT, e INT, g INT,
+  CONSTRAINT fk1 FOREIGN KEY (a) REFERENCES pz (id),
+  FOREIGN KEY (b) REFERENCES pz (id),
+  FOREIGN KEY ix (d) REFERENCES pz (id),
+  CONSTRAINT fk4 FOREIGN KEY ix2 (e) REFERENCES pz (id),
+  KEY kg (g, a),
+  FOREIGN KEY (g) REFERENCES pz (id))`);
+    expect(state.table.indexes.map((i) => [indexName(i), i.fromForeignKey])).toEqual([
+      ['kg', undefined],
+      ['fk1', 'fk1'],
+      ['b', 'f1_ibfk_1'],
+      ['ix', 'f1_ibfk_2'],
+      ['fk4', 'fk4'],
+    ]);
+    expect(state.table.foreignKeys.map((f) => [f.constraintName, f.generatedName ?? false])).toEqual([
+      ['fk1', false],
+      ['f1_ibfk_1', true],
+      ['f1_ibfk_2', true],
+      ['fk4', false],
+      ['f1_ibfk_3', true],
+    ]);
+  });
+
+  it('あとで同じ列の索引を足すと MySQL が作った索引は消え、外部キーを消しても索引は残る', () => {
+    const added = onlyTable('CREATE TABLE f4 (a INT); ALTER TABLE f4 ADD FOREIGN KEY (a) REFERENCES pz (id); ALTER TABLE f4 ADD KEY kk (a);');
+    expect(added.table.indexes.map(indexName)).toEqual(['kk']);
+    const dropped = onlyTable(`CREATE TABLE f5 (a INT, b INT, CONSTRAINT fk5 FOREIGN KEY (a) REFERENCES pz (id), FOREIGN KEY (b) REFERENCES pz (id));
+ALTER TABLE f5 DROP FOREIGN KEY fk5, DROP FOREIGN KEY f5_ibfk_1;`);
+    expect(dropped.table.foreignKeys).toEqual([]);
+    expect(dropped.table.indexes.map(indexName)).toEqual(['fk5', 'b']);
+  });
+
+  it('外部キーの名前の番号は今ある最も大きい番号の次で、表の名前を変えると付いていく', () => {
+    const state = onlyTable(`CREATE TABLE f5 (a INT, b INT);
+ALTER TABLE f5 ADD FOREIGN KEY (a) REFERENCES pz (id), ADD CONSTRAINT FOREIGN KEY (b) REFERENCES pz (id);
+RENAME TABLE f5 TO f6;
+ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
+    expect(state.table.foreignKeys.map((f) => f.constraintName)).toEqual(['f6_ibfk_2']);
+  });
+
   it('表の名前は大文字と小文字を区別せずに探す', () => {
     const state = onlyTable('CREATE TABLE Users (a INT); ALTER TABLE users ADD b INT;');
     expect(columnsOf(state)).toEqual(['a', 'b']);

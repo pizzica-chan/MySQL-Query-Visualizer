@@ -120,6 +120,8 @@ export interface DdlIndex {
   otherOptions: string[];
   /** 列の定義に書いた PRIMARY KEY / UNIQUE から作った索引 */
   fromColumn?: string;
+  /** 外部キーの列に索引が無いので MySQL が作った索引のとき、その外部キーの名前（表の定義タブだけで使う） */
+  fromForeignKey?: string;
   sourceSpan: SourceSpan;
 }
 
@@ -136,6 +138,8 @@ export interface DdlReference {
 
 export interface DdlForeignKey {
   constraintName?: string;
+  /** CONSTRAINT の名前を書かなかったので、MySQL が付けた名前（表_ibfk_1 など）を constraintName に入れたか（表の定義タブだけで使う） */
+  generatedName?: boolean;
   /** FOREIGN KEY の後ろに書いた索引の名前 */
   indexName?: string;
   columns: string[];
