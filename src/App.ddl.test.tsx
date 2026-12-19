@@ -66,6 +66,17 @@ describe('App — DDL の解析', () => {
     expect(others).toEqual(['文字セット latin1（作ったときの表の既定）', '']);
   });
 
+  it('表の定義では、生成列の求め方と、MySQL が付けた名前を言葉で書く', () => {
+    renderWith({
+      mode: 'analyze',
+      sql: 'CREATE TABLE p (id INT PRIMARY KEY);\nCREATE TABLE t (a INT, b INT AS (a * 2), c INT AS (a + 1) STORED, FOREIGN KEY (a) REFERENCES p (id));',
+    });
+    const defaults = [...host.querySelectorAll('.ddl-column-default')].map((cell) => cell.textContent);
+    expect(defaults).toContain('生成列（VIRTUAL、読むときに求める）: a * 2');
+    expect(defaults).toContain('生成列（STORED、書き込むときに求めて保存）: a + 1');
+    expect(host.textContent).toContain('名前を書かなかったので、MySQL が付けた名前');
+  });
+
   it('作用説明のタブに切り替えると、文ごとの作用を出す', () => {
     renderWith({ mode: 'analyze', sql: 'CREATE TABLE t (a INT);\nDROP TABLE t;' });
     const effectTab = host.querySelector<HTMLButtonElement>('[data-tab-id="effect"]');

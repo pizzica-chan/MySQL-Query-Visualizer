@@ -266,7 +266,7 @@ function DdlTableCard({
                 {index.visible === false && <span className="ddl-badge">INVISIBLE</span>}
                 {index.fromColumn && <span className="ddl-item-note">列 {index.fromColumn} の定義に書いたもの</span>}
                 {index.generatedName && index.fromForeignKey === undefined && (
-                  <span className="ddl-item-note">名前は MySQL が付けるもの</span>
+                  <span className="ddl-item-note">名前を書かなかったので、MySQL が付けた名前</span>
                 )}
                 {index.fromForeignKey !== undefined && (
                   <span className="ddl-item-note">外部キー {index.fromForeignKey} の列に索引が無いので、MySQL が作る索引</span>
@@ -302,7 +302,7 @@ function DdlTableCard({
                 {foreignKey.reference.onUpdate && (
                   <span className="ddl-badge">ON UPDATE {foreignKey.reference.onUpdate}</span>
                 )}
-                {foreignKey.generatedName && <span className="ddl-item-note">名前は MySQL が付けるもの</span>}
+                {foreignKey.generatedName && <span className="ddl-item-note">名前を書かなかったので、MySQL が付けた名前</span>}
                 <ChangeBadge change={changeOf(foreignKey)} />
               </li>
             ))}
@@ -334,7 +334,7 @@ function DdlTableCard({
                 {check.name && <span className="ddl-item-label">{check.name}</span>}
                 <span className="ddl-item-body ddl-mono">{check.expr}</span>
                 {!check.enforced && <span className="ddl-badge">NOT ENFORCED</span>}
-                {check.generatedName && <span className="ddl-item-note">名前は MySQL が付けるもの</span>}
+                {check.generatedName && <span className="ddl-item-note">名前を書かなかったので、MySQL が付けた名前</span>}
                 <ChangeBadge change={changeOf(check)} />
               </li>
             ))}
@@ -397,7 +397,10 @@ function nullLabel(column: DdlColumn, primaryColumns: ReadonlySet<string>): stri
 }
 
 function defaultLabel(column: DdlColumn): string {
-  if (column.generated) return `${column.generated.stored ? 'STORED' : 'VIRTUAL'} の生成列: ${column.generated.expr}`;
+  if (column.generated) {
+    const when = column.generated.stored ? 'STORED、書き込むときに求めて保存' : 'VIRTUAL、読むときに求める';
+    return `生成列（${when}）: ${column.generated.expr}`;
+  }
   const parts: string[] = [];
   if (column.autoIncrement) parts.push('AUTO_INCREMENT');
   if (column.default) parts.push(column.default.text);

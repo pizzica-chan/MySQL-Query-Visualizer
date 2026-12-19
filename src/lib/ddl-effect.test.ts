@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeDdlStatements } from './ddl-effect';
+import { DDL_IMPLICIT_COMMIT_NOTE, describeDdlStatements } from './ddl-effect';
 import { parseDdl } from './ddl-parser';
 import { DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
 
@@ -95,6 +95,29 @@ describe('DDL の作用説明', () => {
     expect(linesOf('ALTER TABLE t ADD PARTITION (PARTITION p3 VALUES LESS THAN (30))')[1]).toBe(
       'パーティションを足します（ADD PARTITION (PARTITION p3 VALUES LESS THAN (30))）。',
     );
+  });
+
+  it('表のオプションは、呼び名を添えて説明する', () => {
+    const lines = linesOf("ALTER TABLE t ENGINE=InnoDB, ROW_FORMAT=DYNAMIC, AUTO_INCREMENT=5");
+    expect(lines).toContain('ストレージエンジン（ENGINE）を InnoDB にします。表を作り直して行を写すので、大きな表では時間がかかります。');
+    expect(lines).toContain('行の形式（ROW_FORMAT）を DYNAMIC にします。');
+    expect(lines).toContain('次に足す行の連番（AUTO_INCREMENT）を 5 にします。今ある最大値以下の値なら、最大値 + 1 から始まります。');
+    expect(linesOf('CREATE DATABASE d CHARACTER SET utf8mb4')).toContain('既定の文字セット（CHARACTER SET）を utf8mb4 にします。');
+  });
+
+  it('ON UPDATE・見えない索引・型の変更・CREATE TABLE … SELECT の列の並びを、言葉で説明する', () => {
+    expect(linesOf('CREATE TABLE t (a INT, b TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)')).toContain(
+      '列 b は、行を更新してほかの列の値が変わると、そのときの日時（CURRENT_TIMESTAMP）に自動で変わります。',
+    );
+    expect(linesOf('CREATE TABLE t (a INT, UNIQUE KEY u (a) INVISIBLE)')).toContain(
+      '一意索引 u は見えない索引です。行を変えると索引も更新しますが、検索には使いません。値が同じ行を入れられないことは変わりません。',
+    );
+    expect(linesOf('ALTER TABLE t ALTER INDEX i INVISIBLE')[1]).toContain('検索には使わなくなります。');
+    expect(linesOf('CREATE TABLE t (a INT, b INT); ALTER TABLE t MODIFY a VARCHAR(10)').join('\n')).toContain(
+      '厳格モード（sql_mode の STRICT_TRANS_TABLES など）ではエラーになり、そうでなければ値が切り詰められて変わります。',
+    );
+    expect(linesOf('CREATE TABLE t2 (x INT) SELECT 1 AS a')[0]).toContain('括弧の中だけに書いた列が先に並び、そのあとに SELECT の結果の列が並びます。');
+    expect(DDL_IMPLICIT_COMMIT_NOTE).toContain('始めていたトランザクションもその時点で確定する');
   });
 
   it('列に書いた REFERENCES が外部キーにならないことを伝える', () => {

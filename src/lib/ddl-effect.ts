@@ -46,9 +46,12 @@ export interface DdlStatementEffect {
   sourceSpan: SourceSpan;
 }
 
-/** DDL の文は実行の前と後で暗黙にコミットする（15.3.3 Statements That Cause an Implicit Commit） */
+/**
+ * DDL の文は実行の前と後で暗黙にコミットする。始めていたトランザクションも文の前に COMMIT したのと同じく確定する
+ * （15.3.3 Statements That Cause an Implicit Commit）
+ */
 export const DDL_IMPLICIT_COMMIT_NOTE =
-  'DDL の文は実行の前と後で暗黙にコミットします。実行したあとで ROLLBACK しても元に戻りません。';
+  'DDL の文は実行の前と後で自動でコミットします。始めていたトランザクションもその時点で確定するので、あとで ROLLBACK しても元に戻せません。';
 
 export function tableLabel(name: DdlName): string {
   return name.schema ? `${name.schema}.${name.name}` : name.name;
@@ -169,7 +172,7 @@ function describeStatement(statement: DdlStatement, previousColumns: ReadonlyMap
         lines.push({ text: 'IF NOT EXISTS を書いたので、同じ名前のデータベースがあれば、何もせずに警告だけを出します。', tone: 'info' });
       }
       for (const option of statement.options) {
-        lines.push({ text: `${option.name} を ${option.value} にします。`, tone: 'info', sourceSpan: option.sourceSpan });
+        lines.push({ text: `${optionLabel(option.name)}を ${option.value} にします。`, tone: 'info', sourceSpan: option.sourceSpan });
       }
       break;
     }
@@ -192,8 +195,9 @@ function createTableSummary(statement: DdlCreateTable): string {
   const table = tableLabel(statement.table);
   if (statement.like) return `表 ${tableLabel(statement.like)} と同じ列と索引で、空の表 ${table} を作ります。`;
   if (statement.asQuery) {
+    // 括弧の中だけに書いた列が先に並び、SELECT にもある列と SELECT だけの列がそのあとに並ぶ（15.1.20.4 CREATE TABLE ... SELECT Statement）
     return statement.columns.length > 0
-      ? `表 ${table} を作り、SELECT の結果の行を入れます。列は、書いた列と SELECT の結果の列です。`
+      ? `表 ${table} を作り、SELECT の結果の行を入れます。表の列は、括弧の中だけに書いた列が先に並び、そのあとに SELECT の結果の列が並びます。`
       : `表 ${table} を作り、SELECT の結果の行を入れます。列は SELECT の結果から決まります。`;
   }
   const parts = [`列 ${statement.columns.length} 個`];
@@ -285,7 +289,7 @@ function columnLines(column: DdlColumn, withChecks = true): DdlEffectLine[] {
   }
   if (column.onUpdate) {
     lines.push({
-      text: `列 ${column.name} は、行を更新すると、ほかの列の値が変わったときに ${column.onUpdate.text} の値に変わります。`,
+      text: `列 ${column.name} は、行を更新してほかの列の値が変わると、そのときの日時（${column.onUpdate.text}）に自動で変わります。`,
       tone: 'info',
       sourceSpan: column.onUpdate.sourceSpan,
     });
@@ -387,7 +391,9 @@ function indexLines(index: DdlIndex, onExistingRows: boolean, columns?: readonly
   }
   if (index.visible === false) {
     lines.push({
-      text: `${spaced(indexLabel(index))}は見えない索引です。更新は続けますが、オプティマイザは使いません。`,
+      text: `${spaced(indexLabel(index))}は見えない索引です。行を変えると索引も更新しますが、検索には使いません。${
+        index.kind === 'UNIQUE' ? '値が同じ行を入れられないことは変わりません。' : ''
+      }`,
       tone: 'info',
       sourceSpan: index.sourceSpan,
     });
@@ -516,7 +522,7 @@ const REDEFINE_NOTE =
 
 /** 型を変えるときの注意 */
 const TYPE_CHANGE_NOTE =
-  '今ある値が新しい型に合わないと、エラーになるか、値が切り詰められて変わります（sql_mode の STRICT_TRANS_TABLES などによります）。';
+  '今ある値が新しい型に合わないと、厳格モード（sql_mode の STRICT_TRANS_TABLES など）ではエラーになり、そうでなければ値が切り詰められて変わります。';
 
 function alterTableLines(statement: DdlAlterTable, previousColumns: ReadonlyMap<DdlAlterAction, DdlColumn>): DdlEffectLine[] {
   return statement.actions.flatMap((action) => {
@@ -688,8 +694,8 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
       return [
         {
           text: action.visible
-            ? `索引 ${action.index.name} を見える索引にします。オプティマイザが使うようになります。`
-            : `索引 ${action.index.name} を見えない索引にします。更新は続けますが、オプティマイザは使いません。`,
+            ? `索引 ${action.index.name} を見える索引にします。検索に使われるようになります。`
+            : `索引 ${action.index.name} を見えない索引にします。行を変えると索引も更新しますが、検索には使わなくなります。索引を削除する前に、無くても検索が遅くならないかを確かめるときに便利です。`,
           tone: 'info',
           sourceSpan: span,
         },
@@ -753,7 +759,7 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
         text:
           option.name === 'START TRANSACTION'
             ? 'START TRANSACTION を指定します。'
-            : `${option.name} を ${option.value} にします。${tableOptionNote(option.name)}`,
+            : `${optionLabel(option.name)}を ${option.value} にします。${tableOptionNote(option.name)}`,
         tone: option.name === 'ENGINE' ? 'caution' : 'info',
         sourceSpan: option.sourceSpan,
       }));
@@ -817,9 +823,37 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
   }
 }
 
+/** 表とデータベースのオプションの呼び名（MySQL 8.4 リファレンス 15.1.20 CREATE TABLE の table_option） */
+const OPTION_LABELS: Record<string, string> = {
+  ENGINE: 'ストレージエンジン',
+  COMMENT: '表のコメント',
+  'CHARACTER SET': '既定の文字セット',
+  COLLATE: '既定の照合順序',
+  AUTO_INCREMENT: '次に足す行の連番',
+  ROW_FORMAT: '行の形式',
+  KEY_BLOCK_SIZE: '索引のブロックの大きさ',
+  COMPRESSION: '圧縮のやり方',
+  ENCRYPTION: '暗号化',
+  TABLESPACE: '置く表領域',
+  AUTOEXTEND_SIZE: '表領域を広げるときの大きさ',
+  MAX_ROWS: '見込みの最大の行数',
+  MIN_ROWS: '見込みの最小の行数',
+  AVG_ROW_LENGTH: '見込みの行の平均の長さ',
+  STATS_PERSISTENT: '統計をディスクに保存するか',
+  STATS_AUTO_RECALC: '統計を自動で取り直すか',
+  STATS_SAMPLE_PAGES: '統計を取るときに調べるページの数',
+  SECONDARY_ENGINE: '二次エンジン',
+};
+
+/** 「ストレージエンジン（ENGINE）」。呼び名が無いオプションは名前だけ */
+function optionLabel(name: string): string {
+  const label = OPTION_LABELS[name];
+  return label ? `${label}（${name}）` : `${name} `;
+}
+
 function tableOptionNote(name: string): string {
-  if (name === 'ENGINE') return 'ストレージエンジンを変えると、表を作り直します。';
-  if (name === 'AUTO_INCREMENT') return '次に足す行の連番がこの値から始まります。今ある最大値以下の値なら、最大値 + 1 から始まります。';
+  if (name === 'ENGINE') return '表を作り直して行を写すので、大きな表では時間がかかります。';
+  if (name === 'AUTO_INCREMENT') return '今ある最大値以下の値なら、最大値 + 1 から始まります。';
   if (name === 'CHARACTER SET' || name === 'COLLATE') return '今ある列の文字セットは変わりません。このあと足す列の既定になります。';
   return '';
 }
