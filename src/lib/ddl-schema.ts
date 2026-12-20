@@ -311,6 +311,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         for (const state of dropping) state.droppedBy = statement.sourceSpan;
         break;
       }
+      case 'truncateTable': {
+        // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら空にできない（ERROR 1701。自分自身への外部キーは除く。
+        // MySQL 8.4.13 で確かめた）。DROP TABLE と同じく、foreign_key_checks を 0 にしてから実行することがあるので、注意として伝える
+        const state = find(statement.table);
+        const child = state && referencingForeignKeys(tables, state.table.table).find(({ state: other }) => other !== state);
+        if (child) {
+          problems.set(statement, [
+            {
+              message: `表 ${tableName(state.table.table)} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、foreign_key_checks が 1 なら MySQL はエラーにします（ERROR 1701）。`,
+              fails: false,
+            },
+          ]);
+        }
+        break;
+      }
       case 'createDatabase': {
         const error = databaseCharsetError(statement.options, statement.name.name);
         if (error) problems.set(statement, [{ message: error, fails: true }]);

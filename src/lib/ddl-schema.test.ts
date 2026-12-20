@@ -404,6 +404,18 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(changed.tables[0]!.table.columns.map((c) => `${c.name} ${c.type.text}`)).toEqual(['b INT', 'a VARCHAR(3)']);
     });
 
+    it('ほかの表の外部キーが参照する表の TRUNCATE TABLE は、foreign_key_checks が 1 ならエラーになると注意する', () => {
+      // MySQL 8.4.13: ERROR 1701。foreign_key_checks を 0 にすると空にでき、自分自身への外部キーだけならエラーにならない
+      const problemsOf = (sql: string) => {
+        const { script, schema } = schemaOf(sql);
+        return (schema.problems.get(script.statements[script.statements.length - 1]!) ?? []).map((p) => [p.fails, p.message.includes('ERROR 1701')]);
+      };
+      const tables = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p (id));';
+      expect(problemsOf(`${tables} TRUNCATE TABLE p`)).toEqual([[false, true]]);
+      expect(problemsOf(`${tables} TRUNCATE TABLE c`)).toEqual([]);
+      expect(problemsOf('CREATE TABLE p (id INT PRIMARY KEY, x INT, FOREIGN KEY (x) REFERENCES p (id)); TRUNCATE TABLE p')).toEqual([]);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);
