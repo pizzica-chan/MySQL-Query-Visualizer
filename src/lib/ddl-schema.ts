@@ -237,7 +237,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           notCreated(statement.table, 'CREATE INDEX の索引', statement.sourceSpan);
           break;
         }
-        const error = state.known ? addIndexError(state, statement.index) : undefined;
+        // 索引を足したあとの表で、ALTER TABLE ADD INDEX と同じ誤りを調べる（全文索引に入れられない列、索引の大きさなど）
+        const error = state.known
+          ? (addIndexError(state, statement.index) ?? definitionError(withIndex(state.table, statement.index)))
+          : undefined;
         if (error) {
           problems.set(statement, [{ message: error, fails: true }]);
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に当てていません。${error}`, sourceSpan: statement.sourceSpan });
@@ -665,6 +668,7 @@ function definitionError(table: DdlCreateTable): string | undefined {
     defaultError(table) ??
     indexKindError(table) ??
     expressionError(table) ??
+    functionalIndexError(table) ??
     autoIncrementError(table) ??
     keyLengthProblems(table).find((p) => p.fails)?.message
   );
@@ -1586,6 +1590,42 @@ const CHECK_DISALLOWED_FUNCTIONS = new Set([
 ]);
 /** 括弧を付けずに書ける、CHECK_DISALLOWED_FUNCTIONS の関数 */
 const DISALLOWED_WITHOUT_PARENS = new Set(['CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP', 'CURRENT_USER', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP']);
+
+/** 関数の索引（式を書いた索引）の誤り（15.1.15 CREATE INDEX の Functional Key Parts。どれも MySQL 8.4.13 で確かめた） */
+function functionalIndexError(table: DdlCreateTable): string | undefined {
+  const names = table.columns.map((column) => column.name);
+  const autoColumns = table.columns.filter((column) => column.autoIncrement || column.type.name === 'SERIAL' || column.serialDefaultValue);
+  for (const index of table.indexes) {
+    const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+    for (const part of index.parts) {
+      if (part.expr === undefined) continue;
+      if (index.kind === 'PRIMARY') return '主キーには式を書けないので、MySQL はエラーにします（ERROR 3756）。';
+      if (index.kind === 'FULLTEXT') return '全文索引には式を書けないので、MySQL はエラーにします（ERROR 3759）。';
+      const tokens = lexTokens(part.expr);
+      if (tokens.length === 1 && names.some((name) => sameName(name, tokens[0]!.value))) {
+        return `${label}の式が列 ${tokens[0]!.value} だけなので、MySQL はエラーにします（ERROR 3762）。列の索引として書きます。`;
+      }
+      // 列 -> 'パス' は JSON を返すので、そのままでは索引にできない（CAST で型を決めればよい）
+      if (/^\s*`?[^\s`]+`?\s*->\s*'[^']*'\s*$/.test(part.expr)) {
+        return `${label}の式 ${part.expr} は JSON の値を返すので、MySQL はエラーにします（ERROR 3753）。CAST で型を決めます。`;
+      }
+      const disallowed = disallowedInExpr(part.expr, { functions: '3758', variable: '3772', subquery: '3758' });
+      if (disallowed) return `${label}の式に${disallowed}`;
+      const unknown = unknownColumnInExpr(part.expr, names);
+      if (unknown) return `${label}の式が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 1054）。`;
+      const auto = columnsInExpr(part.expr, names).find((name) => autoColumns.some((column) => sameName(column.name, name)));
+      if (auto) return `${label}の式が AUTO_INCREMENT の列 ${auto} を使っているので、MySQL はエラーにします（ERROR 3754）。`;
+    }
+  }
+  return undefined;
+}
+
+/** 索引を足したあとの表の写し（要らなくなる、外部キーのために MySQL が作った索引は除く） */
+function withIndex(table: DdlCreateTable, index: DdlIndex): DdlCreateTable {
+  const copy = { ...table, indexes: [...table.indexes, index] };
+  pruneForeignKeyIndexes(copy);
+  return copy;
+}
 
 /** 式を字句に分ける。読めなければ空 */
 function lexTokens(expr: string): DdlToken[] {
