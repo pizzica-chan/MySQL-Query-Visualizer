@@ -954,10 +954,16 @@ const INTEGER_TYPES: Record<string, string> = {
 /** 文字列の列の文字セット。分からなければ undefined */
 function columnCharset(column: DdlColumn): string | undefined {
   if (!column.type.textual) return undefined;
-  if (column.type.charset) return column.type.charset.toLowerCase();
-  if (column.collate) return column.collate.split('_')[0]!.toLowerCase();
+  if (column.type.charset) return charsetName(column.type.charset);
+  if (column.collate) return charsetName(column.collate.split('_')[0]!);
   if (/^(?:NATIONAL|NCHAR|NVARCHAR)/.test(column.type.name)) return 'utf8mb3';
-  return column.inheritedCharset?.toLowerCase();
+  return column.inheritedCharset === undefined ? undefined : charsetName(column.inheritedCharset);
+}
+
+/** 文字セットの名前を小文字にそろえる。utf8 は utf8mb3 の別名（MySQL 8.4 の information_schema でも utf8mb3） */
+function charsetName(name: string): string {
+  const lower = name.toLowerCase();
+  return lower === 'utf8' ? 'utf8mb3' : lower;
 }
 
 /**
@@ -977,6 +983,11 @@ function typeMismatch(child: DdlColumn, parent: DdlColumn): string | undefined {
   const childCharset = columnCharset(child);
   const parentCharset = columnCharset(parent);
   if (childCharset && parentCharset && childCharset !== parentCharset) return `文字セット ${childCharset} と ${parentCharset}`;
+  // 照合順序も同じでなければならない。両方の列に書いてあるときだけ比べる（大文字と小文字は区別しない。MySQL 8.4.13 で確かめた）
+  const collation = (column: DdlColumn) => column.collate?.toLowerCase().replace(/^utf8_/, 'utf8mb3_');
+  const childCollation = collation(child);
+  const parentCollation = collation(parent);
+  if (childCollation && parentCollation && childCollation !== parentCollation) return `照合順序 ${child.collate} と ${parent.collate}`;
   return undefined;
 }
 

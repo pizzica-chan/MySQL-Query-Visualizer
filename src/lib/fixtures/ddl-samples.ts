@@ -381,6 +381,10 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   },
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, b INT, FOREIGN KEY (a) REFERENCES z (id)); ALTER TABLE y ADD KEY a (b)', code: '1061' },
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (nothere))', code: '3734' },
+  {
+    sql: 'CREATE TABLE z (c VARCHAR(5) COLLATE utf8mb4_bin PRIMARY KEY); CREATE TABLE y (c VARCHAR(5) COLLATE utf8mb4_general_ci, FOREIGN KEY (c) REFERENCES z (c))',
+    code: '3780',
+  },
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT); ALTER TABLE y ADD FOREIGN KEY (a) REFERENCES z (nothere)', code: '3734' },
   // 参照先の列から始まる索引が無い（restrict_fk_on_non_standard_key を OFF にしても ERROR 1822 になる）
   { sql: 'CREATE TABLE z (a INT, b INT); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))', code: '6125' },
@@ -421,6 +425,8 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z RENAME COLUMN a TO x, MODIFY b INT AS (x + 1)',
   'CREATE TABLE z (a INT NULL); ALTER TABLE z ADD PRIMARY KEY (a)',
   'CREATE TABLE z (a INT, KEY primary_x (a))',
+  'CREATE TABLE z (c VARCHAR(5) CHARSET utf8 PRIMARY KEY); CREATE TABLE y (c VARCHAR(5) CHARSET utf8mb3, FOREIGN KEY (c) REFERENCES z (c))',
+  'CREATE TABLE z (c VARCHAR(5) COLLATE utf8mb4_bin PRIMARY KEY); CREATE TABLE y (c VARCHAR(5) COLLATE UTF8MB4_BIN, FOREIGN KEY (c) REFERENCES z (c))',
   'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (id)); CREATE INDEX a ON y (a)',
   'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (id)); ALTER TABLE y ADD KEY a (a)',
   'CREATE TABLE z (a VARCHAR(768), UNIQUE (a)) CHARSET=utf8mb4',
