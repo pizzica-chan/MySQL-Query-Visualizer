@@ -309,6 +309,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         for (const state of dropping) state.droppedBy = statement.sourceSpan;
         break;
       }
+      case 'createDatabase': {
+        const error = databaseCharsetError(statement.options, statement.name.name);
+        if (error) problems.set(statement, [{ message: error, fails: true }]);
+        break;
+      }
       default:
         break;
     }
@@ -670,6 +675,7 @@ function definitionError(table: DdlCreateTable): string | undefined {
     expressionError(table) ??
     functionalIndexError(table) ??
     partitionError(table) ??
+    charsetError(table) ??
     autoIncrementError(table) ??
     keyLengthProblems(table).find((p) => p.fails)?.message
   );
@@ -1785,6 +1791,54 @@ function partitionError(table: DdlCreateTable): string | undefined {
 function integerValue(tokens: readonly DdlToken[]): bigint | undefined {
   const text = tokens.map((t) => t.text).join('');
   return /^-?\d+$/.test(text) ? BigInt(text) : undefined;
+}
+
+/** MySQL 8.4 の文字セット（information_schema.CHARACTER_SETS。utf8 は utf8mb3 の別名） */
+const CHARSETS = new Set([
+  'armscii8', 'ascii', 'big5', 'binary', 'cp1250', 'cp1251', 'cp1256', 'cp1257', 'cp850', 'cp852', 'cp866', 'cp932', 'dec8', 'eucjpms',
+  'euckr', 'gb18030', 'gb2312', 'gbk', 'geostd8', 'greek', 'hebrew', 'hp8', 'keybcs2', 'koi8r', 'koi8u', 'latin1', 'latin2', 'latin5',
+  'latin7', 'macce', 'macroman', 'sjis', 'swe7', 'tis620', 'ucs2', 'ujis', 'utf16', 'utf16le', 'utf32', 'utf8mb3', 'utf8mb4',
+]);
+
+/** 照合順序の文字セット（名前の最初の _ の前。binary はそれ自身） */
+function collationCharset(collation: string): string {
+  return charsetName(collation.split('_')[0]!);
+}
+
+/**
+ * 文字セットと照合順序の名前の誤り。無い文字セット（ERROR 1115）、文字セットの分からない照合順序（ERROR 1273）、
+ * 文字セットに合わない照合順序（ERROR 1253）。どれも MySQL 8.4.13 で確かめた。照合順序は文字セットの部分だけを見るので、
+ * utf8mb4_nosuch のような名前は見逃す
+ */
+function charsetPairError(charset: string | undefined, collation: string | undefined, where: string): string | undefined {
+  const known = (name: string) => CHARSETS.has(charsetName(name));
+  if (charset !== undefined && charset.toUpperCase() !== 'DEFAULT' && !known(charset)) {
+    return `${where}の文字セット ${charset} は MySQL に無いので、MySQL はエラーにします（ERROR 1115）。`;
+  }
+  if (collation === undefined || collation.toUpperCase() === 'DEFAULT') return undefined;
+  if (!known(collationCharset(collation))) return `${where}の照合順序 ${collation} は MySQL に無いので、MySQL はエラーにします（ERROR 1273）。`;
+  if (charset !== undefined && charset.toUpperCase() !== 'DEFAULT' && charsetName(charset) !== collationCharset(collation)) {
+    return `${where}の照合順序 ${collation} は文字セット ${charset} のものではないので、MySQL はエラーにします（ERROR 1253）。`;
+  }
+  return undefined;
+}
+
+/** 表と列の文字セットと照合順序の名前の誤り */
+function charsetError(table: DdlCreateTable): string | undefined {
+  const option = (name: string) => table.options.find((o) => o.name === name)?.value;
+  const tableError = charsetPairError(option('CHARACTER SET'), option('COLLATE'), `表 ${tableName(table.table)} `);
+  if (tableError) return tableError;
+  for (const column of table.columns) {
+    const error = charsetPairError(column.type.charset, column.collate, `列 ${column.name} `);
+    if (error) return error;
+  }
+  return undefined;
+}
+
+/** CREATE DATABASE の文字セットと照合順序の名前の誤り */
+function databaseCharsetError(options: readonly { name: string; value: string }[], name: string): string | undefined {
+  const option = (key: string) => options.find((o) => o.name === key)?.value;
+  return charsetPairError(option('CHARACTER SET'), option('COLLATE'), `データベース ${name} `);
 }
 
 /** 索引を足したあとの表の写し（要らなくなる、外部キーのために MySQL が作った索引は除く） */

@@ -353,6 +353,15 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) DEFAULT 3)', code: '1221' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (c + 1), c INT AS (a + 1))', code: '3107' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (b + 1))', code: '3107' },
+  // 文字セットと照合順序の名前
+  { sql: 'CREATE TABLE z (a VARCHAR(5) CHARSET nosuch)', code: '1115' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5)) CHARSET=nosuch', code: '1115' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5) COLLATE nosuch_ci)', code: '1273' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5)) COLLATE=nosuch', code: '1273' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5) CHARSET latin1 COLLATE utf8mb4_bin)', code: '1253' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5)) CHARSET=latin1 COLLATE=utf8mb4_bin', code: '1253' },
+  { sql: 'CREATE TABLE z (a VARCHAR(5)); ALTER TABLE z CHARACTER SET nosuch', code: '1115' },
+  { sql: 'CREATE DATABASE ddl_check_nosuch CHARACTER SET nosuch', code: '1115' },
   // 一時表とパーティション
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TEMPORARY TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (id))', code: '1215' },
   { sql: 'CREATE TEMPORARY TABLE z (a TEXT, FULLTEXT (a))', code: '1796' },
@@ -487,6 +496,7 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z RENAME COLUMN a TO x, MODIFY b INT AS (x + 1)',
   'CREATE TABLE z (a INT NULL); ALTER TABLE z ADD PRIMARY KEY (a)',
   'CREATE TABLE z (a INT, KEY primary_x (a))',
+  'CREATE TABLE z (a VARCHAR(5) CHARSET utf8 COLLATE utf8mb3_bin, b VARCHAR(5) CHARSET utf8mb3 COLLATE utf8_bin, c VARBINARY(5), d VARCHAR(5) CHARSET binary COLLATE binary, e VARCHAR(5) CHARACTER SET UTF8MB4 COLLATE UTF8MB4_0900_AS_CS) COLLATE=utf8mb4_ja_0900_as_cs',
   'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b), UNIQUE (b, a)) PARTITION BY HASH (b) PARTITIONS 2',
   'CREATE TABLE z (a INT PRIMARY KEY, b INT) PARTITION BY KEY () PARTITIONS 2',
   'CREATE TABLE z (a INT NOT NULL, UNIQUE (a)) PARTITION BY KEY () PARTITIONS 2',
