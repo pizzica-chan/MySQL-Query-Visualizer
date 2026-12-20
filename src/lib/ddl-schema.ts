@@ -938,6 +938,10 @@ function expressionError(table: DdlCreateTable): string | undefined {
   for (const [i, column] of table.columns.entries()) {
     if (!column.generated) continue;
     if (column.default) return `生成列 ${column.name} には DEFAULT を書けないので、MySQL はエラーにします（ERROR 1221）。`;
+    const disallowed = disallowedInGenerated(column.generated.expr);
+    if (disallowed) return `生成列 ${column.name} の式に${disallowed}`;
+    const unknown = unknownColumnInExpr(column.generated.expr, names);
+    if (unknown) return `生成列 ${column.name} の式が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 1054）。`;
     for (const used of columnsInExpr(column.generated.expr, names)) {
       const at = columnIndex(table, used);
       const target = table.columns[at]!;
@@ -1555,6 +1559,21 @@ const DISALLOWED_WITHOUT_PARENS = new Set(['CURRENT_DATE', 'CURRENT_TIME', 'CURR
 
 /** CHECK 制約の式に書けないもの（呼ぶたびに値が変わりうる関数、変数、サブクエリ）。エラーの文の後半を返す */
 function disallowedInCheck(expr: string): string | undefined {
+  return disallowedInExpr(expr, { functions: '3814', variable: '3816', subquery: '3815' });
+}
+
+/**
+ * 生成列の式に書けないもの。CHECK 制約と同じ関数に加えて SYSDATE() も書けない（15.1.20.8 CREATE TABLE and Generated Columns。
+ * MySQL 8.4.13 で確かめた）
+ */
+function disallowedInGenerated(expr: string): string | undefined {
+  return disallowedInExpr(expr, { functions: '3763', variable: '3772', subquery: '3102', more: ['SYSDATE'] });
+}
+
+function disallowedInExpr(
+  expr: string,
+  codes: { functions: string; variable: string; subquery: string; more?: readonly string[] },
+): string | undefined {
   let tokens: DdlToken[];
   try {
     tokens = lexDdl(expr).tokens;
@@ -1562,13 +1581,14 @@ function disallowedInCheck(expr: string): string | undefined {
     return undefined;
   }
   for (const [i, token] of tokens.entries()) {
-    if (token.kind === 'variable') return `変数 ${token.text} を書いたので、MySQL はエラーにします（ERROR 3816）。`;
+    if (token.kind === 'variable') return `変数 ${token.text} を書いたので、MySQL はエラーにします（ERROR ${codes.variable}）。`;
     if (token.kind !== 'word') continue;
-    if (token.upper === 'SELECT') return 'サブクエリを書いたので、MySQL はエラーにします（ERROR 3815）。';
+    if (token.upper === 'SELECT') return `サブクエリを書いたので、MySQL はエラーにします（ERROR ${codes.subquery}）。`;
     const call = tokens[i + 1]?.kind === 'punct' && tokens[i + 1]!.text === '(';
     const qualified = tokens[i - 1]?.kind === 'punct' && tokens[i - 1]!.text === '.';
-    if (!qualified && CHECK_DISALLOWED_FUNCTIONS.has(token.upper) && (call || DISALLOWED_WITHOUT_PARENS.has(token.upper))) {
-      return `呼ぶたびに値が変わりうる関数 ${token.text} を書いたので、MySQL はエラーにします（ERROR 3814）。`;
+    const disallowed = CHECK_DISALLOWED_FUNCTIONS.has(token.upper) || codes.more?.includes(token.upper);
+    if (!qualified && disallowed && (call || DISALLOWED_WITHOUT_PARENS.has(token.upper))) {
+      return `呼ぶたびに値が変わりうる関数 ${token.text} を書いたので、MySQL はエラーにします（ERROR ${codes.functions}）。`;
     }
   }
   return undefined;
