@@ -956,6 +956,8 @@ function expressionError(table: DdlCreateTable): string | undefined {
         return `列 ${check.column} に書いた CHECK 制約が、ほかの列 ${other} を使っているので、MySQL はエラーにします（ERROR 3813）。ほかの列も使う CHECK 制約は、表の CHECK 制約として書きます。`;
       }
     }
+    const disallowed = disallowedInCheck(check.expr);
+    if (disallowed) return `CHECK 制約${check.name ? ` ${check.name}` : ''}の式に${disallowed}`;
     const unknown = unknownColumnInExpr(check.expr, names);
     if (unknown) {
       return `CHECK 制約${check.name ? ` ${check.name}` : ''}が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 3820）。`;
@@ -1537,6 +1539,37 @@ function unknownColumnInExpr(expr: string, columnNames: readonly string[]): stri
       if (previous?.kind === 'number' || previous?.kind === 'string') continue;
     }
     return token.value;
+  }
+  return undefined;
+}
+
+/** CHECK 制約の式に書けない関数（15.1.20.6 CHECK Constraints。値が呼ぶたびに変わりうるもの。MySQL 8.4.13 で確かめた） */
+const CHECK_DISALLOWED_FUNCTIONS = new Set([
+  'CURDATE', 'CURRENT_DATE', 'CURTIME', 'CURRENT_TIME', 'NOW', 'CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP',
+  'UNIX_TIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP', 'RAND', 'UUID', 'UUID_SHORT', 'USER', 'CURRENT_USER',
+  'SESSION_USER', 'SYSTEM_USER', 'CONNECTION_ID', 'DATABASE', 'SCHEMA', 'LAST_INSERT_ID', 'FOUND_ROWS', 'ROW_COUNT',
+  'VERSION', 'SLEEP', 'GET_LOCK', 'RELEASE_LOCK', 'IS_FREE_LOCK', 'IS_USED_LOCK', 'BENCHMARK',
+]);
+/** 括弧を付けずに書ける、CHECK_DISALLOWED_FUNCTIONS の関数 */
+const DISALLOWED_WITHOUT_PARENS = new Set(['CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP', 'CURRENT_USER', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP']);
+
+/** CHECK 制約の式に書けないもの（呼ぶたびに値が変わりうる関数、変数、サブクエリ）。エラーの文の後半を返す */
+function disallowedInCheck(expr: string): string | undefined {
+  let tokens: DdlToken[];
+  try {
+    tokens = lexDdl(expr).tokens;
+  } catch {
+    return undefined;
+  }
+  for (const [i, token] of tokens.entries()) {
+    if (token.kind === 'variable') return `変数 ${token.text} を書いたので、MySQL はエラーにします（ERROR 3816）。`;
+    if (token.kind !== 'word') continue;
+    if (token.upper === 'SELECT') return 'サブクエリを書いたので、MySQL はエラーにします（ERROR 3815）。';
+    const call = tokens[i + 1]?.kind === 'punct' && tokens[i + 1]!.text === '(';
+    const qualified = tokens[i - 1]?.kind === 'punct' && tokens[i - 1]!.text === '.';
+    if (!qualified && CHECK_DISALLOWED_FUNCTIONS.has(token.upper) && (call || DISALLOWED_WITHOUT_PARENS.has(token.upper))) {
+      return `呼ぶたびに値が変わりうる関数 ${token.text} を書いたので、MySQL はエラーにします（ERROR 3814）。`;
+    }
   }
   return undefined;
 }
