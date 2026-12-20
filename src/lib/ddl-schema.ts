@@ -1,5 +1,6 @@
 import type {
   DdlAlterAction,
+  DdlAlterTable,
   DdlCheck,
   DdlColumn,
   DdlColumnPosition,
@@ -155,6 +156,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         } else {
           const warnings = [
             ...strictModeWarnings(state.table.columns),
+            ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
           ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
@@ -168,6 +170,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           break;
         }
         const snapshot = takeSnapshot(tables);
+        const columnsBefore = [...state.table.columns];
+        const keyLengthBefore = state.known ? keyLengthProblems(state.table).map((p) => p.message) : [];
         const indexesBefore = [...state.table.indexes];
         const foreignKeysBefore = [...state.table.foreignKeys];
         let error: string | undefined;
@@ -180,7 +184,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           error ??= actionError(state, action, tables);
           applyAlterAction(state, action, tables);
         }
+        makePrimaryKeyNotNull(state, statement);
         const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
+        error ??= generatedDependencyError(state, columnsBefore);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
         if (state.known) error ??= definitionError(state.table);
         error ??= constraintNameError(state, tables);
@@ -203,6 +209,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
               ),
             ),
             ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
+            // 前からある索引の注意は、CREATE TABLE で伝えたので繰り返さない
+            ...(state.known ? keyLengthProblems(state.table).map((p) => p.message).filter((m) => !keyLengthBefore.includes(m)) : []),
           ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
@@ -288,6 +296,42 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     }
   }
   return { tables, notes, previousColumns, problems };
+}
+
+/**
+ * ALTER TABLE で主キーに入れた列は、MySQL が NOT NULL にする（SHOW CREATE TABLE で NOT NULL になる）。
+ * 同じ文で NULL と書いた列は変えない（MySQL はエラーにする。ERROR 1171）。どちらも MySQL 8.4.13 で確かめた
+ */
+function makePrimaryKeyNotNull(state: DdlTableState, statement: DdlAlterTable): void {
+  if (!statement.actions.some((a) => a.kind === 'addIndex' && a.index.kind === 'PRIMARY')) return;
+  const primary = state.table.indexes.find((index) => index.kind === 'PRIMARY');
+  if (!primary) return;
+  const explicitNull = statement.actions.flatMap((a) =>
+    (a.kind === 'addColumn' || a.kind === 'changeColumn' || a.kind === 'modifyColumn') && a.column.nullable === true ? [a.column.name] : [],
+  );
+  for (const part of primary.parts) {
+    const at = part.column === undefined ? -1 : columnIndex(state.table, part.column);
+    const column = state.table.columns[at];
+    if (!column || column.nullable === false || explicitNull.some((name) => sameName(name, column.name))) continue;
+    const notNull = { ...column, nullable: false };
+    state.table.columns[at] = notNull;
+    mark(state, notNull, state.changes.get(column)?.kind ?? 'changed', statement.sourceSpan);
+  }
+}
+
+/**
+ * ALTER TABLE のあとも残る生成列の式が、消した列や名前を変えた列を使っている。MySQL は式を書き換えないのでエラーにする。
+ * 同じ文で生成列も消すか、式を書き直せばエラーにならない（MySQL 8.4.13 で確かめた）
+ */
+function generatedDependencyError(state: DdlTableState, columnsBefore: readonly DdlColumn[]): string | undefined {
+  const gone = columnsBefore.filter((column) => columnIndex(state.table, column.name) < 0).map((column) => column.name);
+  if (gone.length === 0) return undefined;
+  for (const column of state.table.columns) {
+    if (!column.generated) continue;
+    const used = columnsInExpr(column.generated.expr, gone)[0];
+    if (used) return `列 ${used} は生成列 ${column.name} の式が使っているので、消したり名前を変えたりすると MySQL はエラーにします（ERROR 3108）。`;
+  }
+  return undefined;
 }
 
 /** 注記で文を指す名前（CREATE TABLE t など） */
@@ -523,7 +567,67 @@ const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VA
  * どれも MySQL 8.4.13 で確かめたエラー
  */
 function definitionError(table: DdlCreateTable): string | undefined {
-  return structureError(table) ?? typeError(table) ?? defaultError(table) ?? indexKindError(table) ?? expressionError(table) ?? autoIncrementError(table);
+  return (
+    structureError(table) ??
+    typeError(table) ??
+    defaultError(table) ??
+    indexKindError(table) ??
+    expressionError(table) ??
+    autoIncrementError(table) ??
+    keyLengthProblems(table).find((p) => p.fails)?.message
+  );
+}
+
+/** 1 文字のバイト数の最大（10.9 Unicode Support）。分からない文字セットは undefined */
+const CHARSET_BYTES: Record<string, number> = { utf8mb4: 4, utf8mb3: 3, utf8: 3, ucs2: 2, utf16: 4, utf16le: 4, utf32: 4, latin1: 1, ascii: 1, binary: 1 };
+/** 文字列でない型の、索引の中の大きさ（バイト） */
+const FIXED_KEY_BYTES: Record<string, number> = { TINYINT: 1, SMALLINT: 2, MEDIUMINT: 3, INT: 4, BIGINT: 8, DATE: 3, TIME: 3, DATETIME: 5, TIMESTAMP: 4, YEAR: 1 };
+
+/**
+ * 索引に入れる列の大きさ（バイト）の、少なく見積もった値。文字セットが分からない文字列は 1 文字 1 バイトで数えるので、
+ * これが上限を超えれば、MySQL も必ずエラーにする
+ */
+function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number]): number {
+  const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+  if (!column) return 0;
+  const { type } = column;
+  const integer = INTEGER_TYPES[type.name];
+  if (integer) return FIXED_KEY_BYTES[integer] ?? 0;
+  if (FIXED_KEY_BYTES[type.name] !== undefined) return FIXED_KEY_BYTES[type.name]!;
+  const length = Number(part.length ?? (SIZED_STRING_TYPES.has(type.name) ? (type.params[0] ?? 1) : 0));
+  if (!Number.isFinite(length)) return 0;
+  if (!column.type.textual) return length;
+  const charset = columnCharset(column);
+  return length * (charset === undefined ? 1 : (CHARSET_BYTES[charset] ?? 1));
+}
+
+/**
+ * 索引の大きさの上限を超える索引（15.1.15 CREATE INDEX の Column Prefix Key Parts、17.22 InnoDB Limits）。
+ * InnoDB の上限は 3072 バイト、ROW_FORMAT が COMPACT か REDUNDANT なら 767 バイト。一意索引・主キーと、列が 2 つ以上の索引は
+ * どの sql_mode でもエラーになる。列が 1 つの一意でない索引は、厳格モードでなければ長さを切り詰めて作るので、注意として伝える。
+ * どれも MySQL 8.4.13 で確かめた（ERROR 1071）
+ */
+function keyLengthProblems(table: DdlCreateTable): { message: string; fails: boolean }[] {
+  const option = (name: string) => table.options.find((o) => o.name === name)?.value.toUpperCase();
+  const engine = option('ENGINE');
+  if (engine !== undefined && engine !== 'INNODB') return [];
+  const rowFormat = option('ROW_FORMAT');
+  const limit = rowFormat === 'COMPACT' || rowFormat === 'REDUNDANT' ? 767 : 3072;
+  const problems: { message: string; fails: boolean }[] = [];
+  for (const index of table.indexes) {
+    if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') continue;
+    const bytes = index.parts.reduce((sum, part) => sum + keyPartBytes(table, part), 0);
+    if (bytes <= limit) continue;
+    const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+    const fails = index.kind !== 'INDEX' || index.parts.length > 1;
+    problems.push({
+      message: `${label}の大きさが ${bytes} バイト以上になり、上限の ${limit} バイトを超えるので、${
+        fails ? 'MySQL はエラーにします' : '既定の sql_mode では MySQL がエラーにします'
+      }（ERROR 1071）。${fails ? '' : '厳格モードでなければ、索引に入れる長さを切り詰めて作ります。'}`,
+      fails,
+    });
+  }
+  return problems;
 }
 
 /** 列と索引の並びの誤り（同じ名前の列・索引、2 つ目の主キー、無い列を使う索引など） */

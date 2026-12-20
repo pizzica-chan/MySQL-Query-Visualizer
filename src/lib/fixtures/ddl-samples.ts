@@ -346,6 +346,18 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, b INT AS (a + 1))', code: '3109' },
   { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, CHECK (a > 0))', code: '3818' },
   { sql: 'CREATE TABLE z (id SERIAL, CHECK (id > 0))', code: '3818' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1)); ALTER TABLE z DROP COLUMN a', code: '3108' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1)); ALTER TABLE z RENAME COLUMN a TO c', code: '3108' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1)); ALTER TABLE z CHANGE a c INT', code: '3108' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); ALTER TABLE z MODIFY a INT NULL', code: '1171' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD PRIMARY KEY (a), MODIFY a INT NULL', code: '1171' },
+  // 索引の大きさの上限（一意索引・主キーと、列が 2 つ以上の索引は、どの sql_mode でもエラー）
+  { sql: 'CREATE TABLE z (a VARCHAR(800), UNIQUE (a)) CHARSET=utf8mb4', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(800) CHARSET utf8mb4 PRIMARY KEY)', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(1000), b VARCHAR(1000), KEY (a, b)) CHARSET=utf8mb4', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(4000) CHARSET latin1, UNIQUE (a))', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(300), UNIQUE (a)) CHARSET=utf8mb4 ROW_FORMAT=COMPACT', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(800)) CHARSET=utf8mb4; ALTER TABLE z ADD UNIQUE (a)', code: '1071' },
   // 制約の名前はデータベースの中でほかの表と重なってはいけない
   {
     sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, CONSTRAINT f FOREIGN KEY (a) REFERENCES z (id)); CREATE TABLE x (a INT, CONSTRAINT F FOREIGN KEY (a) REFERENCES z (id))',
@@ -396,6 +408,13 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b)); CREATE TABLE y (x INT, w INT, FOREIGN KEY (x, w) REFERENCES z (a, b))',
   'CREATE TABLE z (a INT, b INT, UNIQUE (a, b)); CREATE TABLE y (x INT, w INT, FOREIGN KEY (x, w) REFERENCES z (a, b))',
   'CREATE TABLE z (a INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES z (a))',
+  'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z DROP COLUMN a, DROP COLUMN b',
+  'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z RENAME COLUMN a TO x, MODIFY b INT AS (x + 1)',
+  'CREATE TABLE z (a INT NULL); ALTER TABLE z ADD PRIMARY KEY (a)',
+  'CREATE TABLE z (a VARCHAR(768), UNIQUE (a)) CHARSET=utf8mb4',
+  'CREATE TABLE z (a VARCHAR(800), UNIQUE (a)) CHARSET=latin1',
+  'CREATE TABLE z (a TEXT, UNIQUE (a(768))) CHARSET=utf8mb4',
+  'CREATE TABLE z (a VARCHAR(250), b INT, UNIQUE (a, b)) CHARSET=latin1 ROW_FORMAT=COMPACT',
 ];
 
 /**
@@ -425,4 +444,7 @@ export const DDL_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
   { sql: "CREATE TABLE z (a DATETIME DEFAULT '0000-00-00 00:00:00')", code: '1067' },
   { sql: "CREATE TABLE z (a DATE DEFAULT '2020-00-01')", code: '1067' },
   { sql: 'CREATE TABLE z (a TIMESTAMP DEFAULT 0)', code: '1067' },
+  { sql: 'CREATE TABLE z (a VARCHAR(800), KEY (a)) CHARSET=utf8mb4', code: '1071' },
+  { sql: 'CREATE TABLE z (a TEXT, KEY (a(1000))) CHARSET=utf8mb4', code: '1071' },
+  { sql: 'CREATE TABLE z (a VARCHAR(200), KEY (a)) CHARSET=utf8mb4 ROW_FORMAT=COMPACT', code: '1071' },
 ];
