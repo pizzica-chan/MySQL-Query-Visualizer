@@ -389,6 +389,21 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(dropped.schema.tables[0]!.table.columns.map((c) => c.nullable)).toEqual([false, false]);
     });
 
+    it('同じ ALTER TABLE で列の名前を入れ替えると、索引と参照する外部キーも入れ替わる', () => {
+      // MySQL 8.4.13 の information_schema と SHOW CREATE TABLE と同じ
+      const { schema } = schemaOf(
+        'CREATE TABLE p (a INT, b VARCHAR(3), UNIQUE KEY ua (a), UNIQUE KEY ub (b)); CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (a));' +
+          'ALTER TABLE p RENAME COLUMN a TO b, RENAME COLUMN b TO a',
+      );
+      const parent = schema.tables.find((t) => t.table.table.name === 'p')!;
+      expect(parent.table.columns.map((c) => `${c.name} ${c.type.text}`)).toEqual(['b INT', 'a VARCHAR(3)']);
+      expect(parent.table.indexes.map((i) => `${indexName(i)}(${i.parts[0]!.column})`)).toEqual(['ua(b)', 'ub(a)']);
+      expect(schema.tables.find((t) => t.table.table.name === 'c')!.table.foreignKeys[0]!.reference.columns).toEqual(['b']);
+      expect([...schema.problems.values()]).toEqual([]);
+      const changed = schemaOf('CREATE TABLE t (a INT, b VARCHAR(3)); ALTER TABLE t CHANGE a b INT, CHANGE b a VARCHAR(3)').schema;
+      expect(changed.tables[0]!.table.columns.map((c) => `${c.name} ${c.type.text}`)).toEqual(['b INT', 'a VARCHAR(3)']);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);

@@ -184,13 +184,16 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           sameNameAdded?.kind === 'addForeignKey'
             ? `外部キー ${sameNameAdded.foreignKey.constraintName} を消す文で、同じ名前の外部キーを足すと、MySQL はエラーにします（ERROR 1826）。消す文と足す文を分けます。`
             : undefined;
-        for (const action of statement.actions) {
+        const { actions, temporaryNames } = swapRenames(state, statement, tables);
+        const original = (name: string) => temporaryNames.get(name) ?? name;
+        for (const [i, action] of actions.entries()) {
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
             const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
             const previous = state.table.columns[columnIndex(state.table, oldName)];
-            if (previous) previousColumns.set(action, withIndexFlags(state.table, previous));
+            if (previous) previousColumns.set(statement.actions[i]!, withIndexFlags(state.table, { ...previous, name: original(previous.name) }));
           }
-          error ??= actionError(state, action, tables);
+          const actionProblem = actionError(state, action, tables);
+          error ??= actionProblem && [...temporaryNames].reduce((text, [temporary, name]) => text.split(temporary).join(name), actionProblem);
           applyAlterAction(state, action, tables, droppedForeignKeys);
         }
         makePrimaryKeyNotNull(state, statement);
@@ -306,6 +309,47 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     }
   }
   return { tables, notes, previousColumns, problems };
+}
+
+/**
+ * ALTER TABLE の RENAME COLUMN と CHANGE は、どれも文の前の列の名前を指す。列の名前を入れ替える文
+ * （RENAME COLUMN a TO b, RENAME COLUMN b TO a）は、順に当てると名前が重なるので、名前を変える列を先に仮の名前にし、
+ * 変更は仮の名前を指すように書き換える（MySQL 8.4.13 で、2 つの列の名前が入れ替わることを確かめた）
+ */
+function swapRenames(
+  state: DdlTableState,
+  statement: DdlAlterTable,
+  tables: readonly DdlTableState[],
+): { actions: DdlAlterAction[]; temporaryNames: Map<string, string> } {
+  const temporaryNames = new Map<string, string>();
+  const renames = statement.actions.filter(
+    (a): a is Extract<DdlAlterAction, { kind: 'renameColumn' | 'changeColumn' }> =>
+      a.kind === 'renameColumn' || (a.kind === 'changeColumn' && !sameName(a.oldName.name, a.column.name)),
+  );
+  const newName = (a: (typeof renames)[number]) => (a.kind === 'renameColumn' ? a.newName.name : a.column.name);
+  const swapping = renames.some((a) => renames.some((b) => b !== a && sameName(newName(a), b.oldName.name)));
+  if (!swapping) return { actions: [...statement.actions], temporaryNames };
+  const temporaryFor = new Map<DdlAlterAction, string>();
+  renames.forEach((action, i) => {
+    if (columnIndex(state.table, action.oldName.name) < 0) return;
+    // 列の名前には使えない文字（U+0001）で始めて、書いた名前と重ならないようにする
+    const temporary = `\u0001${i}`;
+    temporaryFor.set(action, temporary);
+    temporaryNames.set(temporary, action.oldName.name);
+    const rename: DdlAlterAction = {
+      kind: 'renameColumn',
+      oldName: action.oldName,
+      newName: { name: temporary, sourceSpan: action.oldName.sourceSpan },
+      sourceSpan: action.sourceSpan,
+    };
+    applyAlterAction(state, rename, tables);
+  });
+  const actions = statement.actions.map((action) => {
+    const temporary = temporaryFor.get(action);
+    if (!temporary || (action.kind !== 'renameColumn' && action.kind !== 'changeColumn')) return action;
+    return { ...action, oldName: { ...action.oldName, name: temporary } };
+  });
+  return { actions, temporaryNames };
 }
 
 /**
