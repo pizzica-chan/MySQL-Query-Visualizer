@@ -669,6 +669,7 @@ function definitionError(table: DdlCreateTable): string | undefined {
     indexKindError(table) ??
     expressionError(table) ??
     functionalIndexError(table) ??
+    partitionError(table) ??
     autoIncrementError(table) ??
     keyLengthProblems(table).find((p) => p.fails)?.message
   );
@@ -1618,6 +1619,172 @@ function functionalIndexError(table: DdlCreateTable): string | undefined {
     }
   }
   return undefined;
+}
+
+/** PARTITION BY の読み取り結果（表の定義の誤りを調べるのに使う分だけ） */
+interface PartitionInfo {
+  method: 'HASH' | 'KEY' | 'RANGE' | 'LIST';
+  /** RANGE COLUMNS・LIST COLUMNS か */
+  columnsForm: boolean;
+  /** 分け方に使う列（KEY () は空） */
+  columns: string[];
+  /** KEY () のように、列を書かなかったか */
+  noColumns: boolean;
+  partitions: { name: string; values: DdlToken[][] }[];
+}
+
+/** PARTITION BY の文を読む。読めない形なら undefined（調べない） */
+function readPartition(text: string, columnNames: readonly string[]): PartitionInfo | undefined {
+  const tokens = lexTokens(text);
+  let i = 0;
+  const word = (w: string) => tokens[i]?.kind === 'word' && tokens[i]!.upper === w;
+  const punct = (p: string) => tokens[i]?.kind === 'punct' && tokens[i]!.text === p;
+  /** i の開き括弧に対応する閉じ括弧の位置 */
+  const closing = (open: number) => {
+    let depth = 0;
+    for (let j = open; j < tokens.length; j += 1) {
+      if (tokens[j]!.kind !== 'punct') continue;
+      if (tokens[j]!.text === '(') depth += 1;
+      else if (tokens[j]!.text === ')' && (depth -= 1) === 0) return j;
+    }
+    return -1;
+  };
+  if (!word('PARTITION')) return undefined;
+  i += 1;
+  if (!word('BY')) return undefined;
+  i += 1;
+  if (word('LINEAR')) i += 1;
+  const method = tokens[i]?.upper;
+  if (method !== 'HASH' && method !== 'KEY' && method !== 'RANGE' && method !== 'LIST') return undefined;
+  i += 1;
+  let columnsForm = false;
+  if (method === 'KEY' && word('ALGORITHM')) i += 3;
+  if ((method === 'RANGE' || method === 'LIST') && word('COLUMNS')) {
+    columnsForm = true;
+    i += 1;
+  }
+  if (!punct('(')) return undefined;
+  const end = closing(i);
+  if (end < 0) return undefined;
+  const inner = tokens.slice(i + 1, end);
+  const columns =
+    method === 'KEY' || columnsForm
+      ? inner.filter((t) => t.kind === 'word' || t.kind === 'quoted').map((t) => t.value)
+      : columnsInExpr(text.slice(inner[0]?.start ?? 0, inner[inner.length - 1]?.end ?? 0), columnNames);
+  i = end + 1;
+  const partitions: PartitionInfo['partitions'] = [];
+  // PARTITIONS n と SUBPARTITION … を読み飛ばし、パーティションの定義の括弧を探す
+  while (i < tokens.length && !punct('(')) i += 1;
+  if (punct('(')) {
+    const defsEnd = closing(i);
+    for (let j = i + 1; j < defsEnd; j += 1) {
+      const token = tokens[j]!;
+      if (token.kind !== 'word' || token.upper !== 'PARTITION') continue;
+      const name = tokens[j + 1];
+      if (!name || (name.kind !== 'word' && name.kind !== 'quoted')) continue;
+      const values: DdlToken[][] = [];
+      let k = j + 2;
+      if (tokens[k]?.upper === 'VALUES') {
+        k += tokens[k + 1]?.upper === 'LESS' ? 3 : 2;
+        if (tokens[k]?.kind === 'word' && tokens[k]!.upper === 'MAXVALUE') values.push([tokens[k]!]);
+        else if (tokens[k]?.kind === 'punct' && tokens[k]!.text === '(') {
+          const valuesEnd = closing(k);
+          // 値は括弧の中のカンマで区切る（LIST COLUMNS の (1, 2) のような組は 1 つの値）
+          let current: DdlToken[] = [];
+          let depth = 0;
+          for (let m = k + 1; m < valuesEnd; m += 1) {
+            const t = tokens[m]!;
+            if (t.kind === 'punct' && t.text === '(') depth += 1;
+            if (t.kind === 'punct' && t.text === ')') depth -= 1;
+            if (depth === 0 && t.kind === 'punct' && t.text === ',') {
+              values.push(current);
+              current = [];
+            } else current.push(t);
+          }
+          if (current.length > 0) values.push(current);
+        }
+      }
+      partitions.push({ name: name.value, values });
+    }
+  }
+  return { method, columnsForm, columns, noColumns: (method === 'KEY' || columnsForm) && columns.length === 0, partitions };
+}
+
+/**
+ * 一時表とパーティションの誤り（26.6 Restrictions and Limitations on Partitioning、15.1.20.2 CREATE TEMPORARY TABLE）。
+ * どれも MySQL 8.4.13 で確かめた
+ */
+function partitionError(table: DdlCreateTable): string | undefined {
+  if (table.temporary) {
+    if (table.foreignKeys.length > 0) return '一時表には外部キーを作れないので、MySQL はエラーにします（ERROR 1215）。';
+    if (table.indexes.some((index) => index.kind === 'FULLTEXT')) return '一時表には全文索引を作れないので、MySQL はエラーにします（ERROR 1796）。';
+    if (table.partition) return '一時表はパーティションに分けられないので、MySQL はエラーにします（ERROR 1562）。';
+  }
+  if (!table.partition) return undefined;
+  if (table.foreignKeys.length > 0) return 'パーティションに分ける表には外部キーを作れないので、MySQL はエラーにします（ERROR 1506）。';
+  if (table.indexes.some((index) => index.kind === 'FULLTEXT')) {
+    return 'パーティションに分ける表には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。';
+  }
+  const names = table.columns.map((column) => column.name);
+  const info = readPartition(table.partition.text, names);
+  if (!info) return undefined;
+  const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+  let columns = info.columns;
+  if (info.method === 'KEY' && info.noColumns) {
+    // KEY () は主キーの列を使う。主キーが無ければ、列がすべて NOT NULL の一意索引を使う
+    const notNullUnique = table.indexes.find(
+      (index) =>
+        index.kind === 'UNIQUE' &&
+        index.parts.every((part) => part.column !== undefined && table.columns[columnIndex(table, part.column)]?.nullable === false),
+    );
+    const key = primary ?? notNullUnique;
+    if (!key) return 'PARTITION BY KEY () には主キーか、列がすべて NOT NULL の一意索引が要るので、MySQL はエラーにします（ERROR 1488）。';
+    columns = key.parts.flatMap((part) => (part.column === undefined ? [] : [part.column]));
+  }
+  for (const index of table.indexes) {
+    if (index.kind !== 'PRIMARY' && index.kind !== 'UNIQUE') continue;
+    const missing = columns.find((column) => !index.parts.some((part) => part.length === undefined && sameName(part.column, column)));
+    if (missing) {
+      const label = index.kind === 'PRIMARY' ? '主キー' : `一意索引 ${indexName(index)} `;
+      return `${label}に、パーティションの分け方に使う列 ${missing} が入っていないので、MySQL はエラーにします（ERROR 1503）。`;
+    }
+  }
+  const partitionNames = info.partitions.map((p) => p.name);
+  const twice = partitionNames.find((name, i) => partitionNames.findIndex((n) => sameName(n, name)) !== i);
+  if (twice) return `パーティション ${twice} が 2 つあるので、MySQL はエラーにします（ERROR 1517）。`;
+  if (info.method === 'RANGE') {
+    const bounds = info.partitions.map((p) => p.values[0] ?? []);
+    const maxAt = bounds.findIndex((b) => b.length === 1 && b[0]!.kind === 'word' && b[0]!.upper === 'MAXVALUE');
+    if (maxAt >= 0 && maxAt < bounds.length - 1) {
+      return 'VALUES LESS THAN MAXVALUE は最後のパーティションにしか書けないので、MySQL はエラーにします（ERROR 1481）。';
+    }
+    // 整数だけで書いた上限は書いた順に大きくならなければならない
+    if (!info.columnsForm) {
+      const numbers = bounds.slice(0, maxAt >= 0 ? maxAt : bounds.length).map((b) => integerValue(b));
+      if (numbers.every((n) => n !== undefined)) {
+        const at = numbers.findIndex((n, i) => i > 0 && n! <= numbers[i - 1]!);
+        if (at > 0) return `パーティション ${partitionNames[at]} の VALUES LESS THAN が前のパーティションより大きくないので、MySQL はエラーにします（ERROR 1493）。`;
+      }
+    }
+  }
+  if (info.method === 'LIST' && !info.columnsForm) {
+    const seen = new Set<bigint>();
+    for (const partition of info.partitions) {
+      for (const value of partition.values) {
+        const n = integerValue(value);
+        if (n === undefined) continue;
+        if (seen.has(n)) return `LIST の値 ${n} を 2 つのパーティションに書いたので、MySQL はエラーにします（ERROR 1495）。`;
+        seen.add(n);
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 整数だけの値（- を付けたものも）。ほかの形なら undefined */
+function integerValue(tokens: readonly DdlToken[]): bigint | undefined {
+  const text = tokens.map((t) => t.text).join('');
+  return /^-?\d+$/.test(text) ? BigInt(text) : undefined;
 }
 
 /** 索引を足したあとの表の写し（要らなくなる、外部キーのために MySQL が作った索引は除く） */
