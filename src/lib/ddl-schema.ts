@@ -156,6 +156,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
         } else {
           const warnings = [
+            ...engineWarnings(state.table),
             ...strictModeWarnings(state.table.columns),
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
@@ -215,6 +216,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         } else {
           ensureForeignKeyIndexes(state);
           const warnings = [
+            ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE')) ? engineWarnings(state.table) : []),
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
               statement.actions.flatMap((a) =>
@@ -1821,6 +1823,23 @@ function charsetPairError(charset: string | undefined, collation: string | undef
     return `${where}の照合順序 ${collation} は文字セット ${charset} のものではないので、MySQL はエラーにします（ERROR 1253）。`;
   }
   return undefined;
+}
+
+/**
+ * MySQL のストレージエンジンの名前（16 Alternative Storage Engines。別名と、サーバーの設定で使えるものを含む）。
+ * これに無い名前は既定の sql_mode（NO_ENGINE_SUBSTITUTION）ではエラー、そうでなければ既定のエンジンで作る（MySQL 8.4.13 で確かめた）
+ */
+const STORAGE_ENGINES = new Set([
+  'INNODB', 'INNOBASE', 'MYISAM', 'MEMORY', 'HEAP', 'CSV', 'ARCHIVE', 'BLACKHOLE', 'MRG_MYISAM', 'MERGE', 'MRG_MERGE',
+  'FEDERATED', 'NDB', 'NDBCLUSTER', 'NDBINFO', 'PERFORMANCE_SCHEMA', 'EXAMPLE', 'TEMPTABLE', 'RAPID', 'MYSQL_RAPID',
+]);
+
+function engineWarnings(table: DdlCreateTable): string[] {
+  const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
+  if (engine === undefined || STORAGE_ENGINES.has(engine.toUpperCase())) return [];
+  return [
+    `ストレージエンジン ${engine} は MySQL に無いので、既定の sql_mode では MySQL がエラーにします（ERROR 1286）。sql_mode に NO_ENGINE_SUBSTITUTION が無ければ、既定のエンジンで作ります。`,
+  ];
 }
 
 /** 表と列の文字セットと照合順序の名前の誤り */
