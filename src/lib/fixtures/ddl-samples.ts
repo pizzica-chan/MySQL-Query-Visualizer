@@ -294,6 +294,10 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT, KEY i (a), UNIQUE i (a))', code: '1061' },
   { sql: 'CREATE TABLE z (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))', code: '1068' },
   { sql: 'CREATE TABLE z (a INT, KEY (zz))', code: '1072' },
+  { sql: 'CREATE TABLE z (a INT, KEY `PRIMARY` (a))', code: '1280' },
+  { sql: 'CREATE TABLE z (a INT, CONSTRAINT `primary` UNIQUE (a))', code: '1280' },
+  { sql: 'CREATE TABLE z (a INT); CREATE INDEX `PRIMARY` ON z (a)', code: '1280' },
+  { sql: 'CREATE TABLE z (a INT, KEY i (a)); ALTER TABLE z RENAME INDEX i TO `PRIMARY`', code: '1280' },
   { sql: 'CREATE TABLE z (a INT, KEY (a, a))', code: '1060' },
   { sql: 'CREATE TABLE z (a INT, PRIMARY KEY (a, a))', code: '1060' },
   {
@@ -371,6 +375,10 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT, CHECK (a > 0)); CREATE TABLE y (a INT, CONSTRAINT z_chk_1 CHECK (a > 0))', code: '3822' },
   { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); CREATE TABLE y (b INT); ALTER TABLE y ADD CONSTRAINT c CHECK (b > 0)', code: '3822' },
   // 外部キーが参照する列
+  {
+    sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, CONSTRAINT f FOREIGN KEY (a) REFERENCES z (id)); ALTER TABLE y DROP FOREIGN KEY f, ADD CONSTRAINT F FOREIGN KEY (a) REFERENCES z (id)',
+    code: '1826',
+  },
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (nothere))', code: '3734' },
   { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT); ALTER TABLE y ADD FOREIGN KEY (a) REFERENCES z (nothere)', code: '3734' },
   // 参照先の列から始まる索引が無い（restrict_fk_on_non_standard_key を OFF にしても ERROR 1822 になる）
@@ -411,6 +419,7 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z DROP COLUMN a, DROP COLUMN b',
   'CREATE TABLE z (a INT, b INT AS (a + 1), c INT); ALTER TABLE z RENAME COLUMN a TO x, MODIFY b INT AS (x + 1)',
   'CREATE TABLE z (a INT NULL); ALTER TABLE z ADD PRIMARY KEY (a)',
+  'CREATE TABLE z (a INT, KEY primary_x (a))',
   'CREATE TABLE z (a VARCHAR(768), UNIQUE (a)) CHARSET=utf8mb4',
   'CREATE TABLE z (a VARCHAR(800), UNIQUE (a)) CHARSET=latin1',
   'CREATE TABLE z (a TEXT, UNIQUE (a(768))) CHARSET=utf8mb4',

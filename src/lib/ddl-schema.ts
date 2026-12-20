@@ -171,10 +171,19 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         const snapshot = takeSnapshot(tables);
         const columnsBefore = [...state.table.columns];
+        // 同じ文で消す外部キーの名前。MySQL は、同じ文で同じ名前の外部キーを足せず（ERROR 1826）、
+        // MySQL が付ける名前の番号も、消す外部キーの番号の次から付ける（MySQL 8.4.13 で確かめた）
+        const droppedForeignKeys = statement.actions.flatMap((a) => (a.kind === 'dropForeignKey' ? [a.name.name] : []));
+        const sameNameAdded = statement.actions.find(
+          (a) => a.kind === 'addForeignKey' && droppedForeignKeys.some((name) => sameName(name, a.foreignKey.constraintName)),
+        );
         const keyLengthBefore = state.known ? keyLengthProblems(state.table).map((p) => p.message) : [];
         const indexesBefore = [...state.table.indexes];
         const foreignKeysBefore = [...state.table.foreignKeys];
-        let error: string | undefined;
+        let error: string | undefined =
+          sameNameAdded?.kind === 'addForeignKey'
+            ? `外部キー ${sameNameAdded.foreignKey.constraintName} を消す文で、同じ名前の外部キーを足すと、MySQL はエラーにします（ERROR 1826）。消す文と足す文を分けます。`
+            : undefined;
         for (const action of statement.actions) {
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
             const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
@@ -182,7 +191,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             if (previous) previousColumns.set(action, withIndexFlags(state.table, previous));
           }
           error ??= actionError(state, action, tables);
-          applyAlterAction(state, action, tables);
+          applyAlterAction(state, action, tables, droppedForeignKeys);
         }
         makePrimaryKeyNotNull(state, statement);
         const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
@@ -465,6 +474,9 @@ function addIndexError(state: DdlTableState, index: DdlIndex): string | undefine
   if (index.kind === 'PRIMARY' && table.indexes.some((other) => other.kind === 'PRIMARY')) {
     return `表 ${tableName(table.table)} にはもう主キーがあるので、MySQL はエラーにします（ERROR 1068）。`;
   }
+  if (name !== undefined && index.kind !== 'PRIMARY' && sameName(name, 'PRIMARY')) {
+    return `索引に ${name} という名前は付けられないので、MySQL はエラーにします（ERROR 1280）。PRIMARY は主キーの名前です。`;
+  }
   if (name !== undefined && findIndex(table, name)) return `索引 ${name} はもうあるので、MySQL はエラーにします（ERROR 1061）。`;
   const part = index.parts.find((p) => p.column !== undefined && columnIndex(table, p.column) < 0);
   if (part) return `列 ${part.column} は表 ${tableName(table.table)} に無いので、索引を作れず、MySQL はエラーにします（ERROR 1072）。`;
@@ -641,6 +653,9 @@ function structureError(table: DdlCreateTable): string | undefined {
     return '主キーが 2 つあるので、MySQL はエラーにします（ERROR 1068）。';
   }
   const names = table.indexes.filter((index) => index.kind !== 'PRIMARY').map(indexName);
+  // PRIMARY は主キーの名前なので、ほかの索引には付けられない（大文字と小文字は区別しない）
+  const primaryName = names.find((name) => sameName(name, 'PRIMARY'));
+  if (primaryName) return `索引に ${primaryName} という名前は付けられないので、MySQL はエラーにします（ERROR 1280）。PRIMARY は主キーの名前です。`;
   const sameIndex = names.find((name, i) => names.findIndex((n) => sameName(n, name)) !== i);
   if (sameIndex) return `索引 ${sameIndex} が 2 つあるので、MySQL はエラーにします（ERROR 1061）。`;
   for (const index of table.indexes) {
@@ -1088,7 +1103,12 @@ function changesDefinition(action: DdlAlterAction): boolean {
   return !['keys', 'tablespace', 'force', 'secondaryLoad', 'orderBy', 'validation', 'algorithm', 'lock'].includes(action.kind);
 }
 
-function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: readonly DdlTableState[]): void {
+function applyAlterAction(
+  state: DdlTableState,
+  action: DdlAlterAction,
+  tables: readonly DdlTableState[],
+  droppedForeignKeys: readonly string[] = [],
+): void {
   const { table } = state;
   const span = action.sourceSpan;
   if (changesDefinition(action)) state.altered = true;
@@ -1105,7 +1125,7 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
       addIndex(state, action.index, span);
       return;
     case 'addForeignKey': {
-      const foreignKey = nameForeignKey(state, { ...action.foreignKey });
+      const foreignKey = nameForeignKey(state, { ...action.foreignKey }, droppedForeignKeys);
       table.foreignKeys.push(foreignKey);
       mark(state, foreignKey, 'added', span);
       return;
@@ -1278,9 +1298,10 @@ function applyAlterAction(state: DdlTableState, action: DdlAlterAction, tables: 
  * CONSTRAINT の名前を書かなかった外部キーに、MySQL が付ける名前（表_ibfk_番号）を付ける。
  * 番号はその表の今ある表_ibfk_番号のうち最も大きい番号の次（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
  */
-function nameForeignKey(state: DdlTableState, foreignKey: DdlForeignKey): DdlForeignKey {
+function nameForeignKey(state: DdlTableState, foreignKey: DdlForeignKey, alsoTaken: readonly string[] = []): DdlForeignKey {
   if (foreignKey.constraintName !== undefined) return foreignKey;
-  const number = nextNumber(state.table.foreignKeys.map((f) => f.constraintName), `${state.table.table.name}_ibfk_`);
+  const names = [...state.table.foreignKeys.map((f) => f.constraintName), ...alsoTaken];
+  const number = nextNumber(names, `${state.table.table.name}_ibfk_`);
   return { ...foreignKey, constraintName: `${state.table.table.name}_ibfk_${number}`, generatedName: true };
 }
 

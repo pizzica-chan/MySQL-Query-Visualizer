@@ -362,6 +362,15 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problems.map((p) => [p.fails, p.message.includes(`ERROR ${code}`)])).toEqual([[false, true]]);
     });
 
+    it('外部キーに MySQL が付ける名前の番号は、同じ文で消した外部キーの番号の次から付ける', () => {
+      // MySQL 8.4.13 の SHOW CREATE TABLE と同じ: 同じ文で消すと c_ibfk_3、別の文で消すと c_ibfk_1 を使い直す
+      const base = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT, b INT, FOREIGN KEY (pid) REFERENCES p (id), FOREIGN KEY (b) REFERENCES p (id));';
+      const names = (sql: string) =>
+        schemaOf(base + sql).schema.tables.find((t) => t.table.table.name === 'c')!.table.foreignKeys.map((f) => f.constraintName);
+      expect(names('ALTER TABLE c DROP FOREIGN KEY c_ibfk_2, ADD FOREIGN KEY (b) REFERENCES p (id)')).toEqual(['c_ibfk_1', 'c_ibfk_3']);
+      expect(names('ALTER TABLE c DROP FOREIGN KEY c_ibfk_2; ALTER TABLE c ADD FOREIGN KEY (b) REFERENCES p (id)')).toEqual(['c_ibfk_1', 'c_ibfk_2']);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);
