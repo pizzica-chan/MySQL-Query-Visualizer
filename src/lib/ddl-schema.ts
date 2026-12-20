@@ -397,16 +397,24 @@ function positionError(state: DdlTableState, statement: DdlAlterTable, columnsBe
 }
 
 /**
- * ALTER TABLE のあとも残る生成列の式が、消した列や名前を変えた列を使っている。MySQL は式を書き換えないのでエラーにする。
+ * ALTER TABLE のあとも残る生成列・式の既定値・関数の索引の式が、消した列や名前を変えた列を使っている。MySQL は式を書き換えないのでエラーにする。
  * 同じ文で生成列も消すか、式を書き直せばエラーにならない（MySQL 8.4.13 で確かめた）
  */
 function generatedDependencyError(state: DdlTableState, columnsBefore: readonly DdlColumn[]): string | undefined {
   const gone = columnsBefore.filter((column) => columnIndex(state.table, column.name) < 0).map((column) => column.name);
   if (gone.length === 0) return undefined;
+  const cannot = '消したり名前を変えたりすると MySQL はエラーにします';
   for (const column of state.table.columns) {
-    if (!column.generated) continue;
-    const used = columnsInExpr(column.generated.expr, gone)[0];
-    if (used) return `列 ${used} は生成列 ${column.name} の式が使っているので、消したり名前を変えたりすると MySQL はエラーにします（ERROR 3108）。`;
+    const generated = column.generated && columnsInExpr(column.generated.expr, gone)[0];
+    if (generated) return `列 ${generated} は生成列 ${column.name} の式が使っているので、${cannot}（ERROR 3108）。`;
+    const byDefault = column.default?.kind === 'expr' && columnsInExpr(column.default.text, gone)[0];
+    if (byDefault) return `列 ${byDefault} は列 ${column.name} の既定値の式が使っているので、${cannot}（ERROR 3766）。`;
+  }
+  for (const index of state.table.indexes) {
+    for (const part of index.parts) {
+      const used = part.expr !== undefined && columnsInExpr(part.expr, gone)[0];
+      if (used) return `列 ${used} は索引 ${indexName(index)} の式が使っているので、${cannot}（ERROR 3837）。`;
+    }
   }
   return undefined;
 }
