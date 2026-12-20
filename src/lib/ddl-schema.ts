@@ -11,7 +11,8 @@ import type {
   DdlStatement,
   DdlTableOption,
 } from './ddl-types';
-import { lexDdl } from './ddl-lexer';
+import { MYSQL_RESERVED_WORDS } from './mysql-reserved-words';
+import { lexDdl, type DdlToken } from './ddl-lexer';
 import type { SourceSpan } from './types';
 
 /**
@@ -568,11 +569,14 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
       return afterError(action.position);
     case 'addIndex':
       return addIndexError(state, action.index);
-    case 'addCheck':
+    case 'addCheck': {
       if (action.check.name !== undefined && table.checks.some((check) => sameName(check.name, action.check.name))) {
         return `CHECK 制約 ${action.check.name} はもうあるので、MySQL はエラーにします（ERROR 3822）。`;
       }
-      return undefined;
+      // ALTER TABLE で足す CHECK 制約の無い列は、CREATE TABLE と違う番号のエラーになる（MySQL 8.4.13 で確かめた）
+      const unknown = unknownColumnInExpr(action.check.expr, table.columns.map((c) => c.name));
+      return unknown ? `CHECK 制約が、表 ${tableName(table.table)} に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 1054）。` : undefined;
+    }
     case 'dropColumn':
       return noColumn(action.column.name, '1091');
     case 'dropIndex':
@@ -946,6 +950,16 @@ function expressionError(table: DdlCreateTable): string | undefined {
     }
   }
   for (const check of table.checks) {
+    if (check.column !== undefined) {
+      const other = columnsInExpr(check.expr, names).find((name) => !sameName(name, check.column));
+      if (other) {
+        return `列 ${check.column} に書いた CHECK 制約が、ほかの列 ${other} を使っているので、MySQL はエラーにします（ERROR 3813）。ほかの列も使う CHECK 制約は、表の CHECK 制約として書きます。`;
+      }
+    }
+    const unknown = unknownColumnInExpr(check.expr, names);
+    if (unknown) {
+      return `CHECK 制約${check.name ? ` ${check.name}` : ''}が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 3820）。`;
+    }
     const auto = checkColumns(check, names).find((name) => autoColumns.some((column) => sameName(column.name, name)));
     if (auto) {
       return `CHECK 制約${check.name ? ` ${check.name}` : ''}が AUTO_INCREMENT の列 ${auto} を使っているので、MySQL はエラーにします（ERROR 3818）。`;
@@ -1495,6 +1509,45 @@ function ensureForeignKeyIndexes(state: DdlTableState): void {
     if (change) state.changes.set(index, { kind: 'added', sourceSpan: change.sourceSpan });
   }
 }
+
+/**
+ * 式の中で列の名前として書いたもののうち、表に無い名前。関数の名前・予約語・型の名前・時間の単位などは列と見なさない。
+ * 読み方の分からない語は列と見なさないので、無い列を見逃すことはあっても、ある列を無いとは言わない
+ */
+function unknownColumnInExpr(expr: string, columnNames: readonly string[]): string | undefined {
+  let tokens: DdlToken[];
+  try {
+    tokens = lexDdl(expr).tokens;
+  } catch {
+    return undefined;
+  }
+  for (const [i, token] of tokens.entries()) {
+    if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+    if (columnNames.some((name) => sameName(name, token.value))) continue;
+    const previous = tokens[i - 1];
+    const next = tokens[i + 1];
+    // 関数の呼び出し、データベース名や表の名前で修飾した名前（a.b の a と b）
+    if (next?.kind === 'punct' && (next.text === '(' || next.text === '.')) continue;
+    if (previous?.kind === 'punct' && previous.text === '.') continue;
+    if (token.kind === 'word') {
+      if (MYSQL_RESERVED_WORDS.has(token.upper) || NOT_COLUMN_WORDS.has(token.upper) || token.upper.startsWith('_')) continue;
+      // DATE '2020-01-01' などの型付きの値、COLLATE・AS・INTERVAL の後ろの名前と単位
+      if (next?.kind === 'string') continue;
+      if (previous?.kind === 'word' && ['COLLATE', 'AS', 'CHARSET', 'SET', 'INTERVAL', 'USING'].includes(previous.upper)) continue;
+      if (previous?.kind === 'number' || previous?.kind === 'string') continue;
+    }
+    return token.value;
+  }
+  return undefined;
+}
+
+/** 予約語ではないが、式の中で列の名前にならない語（時間の単位、CAST の型、真偽の値など） */
+const NOT_COLUMN_WORDS = new Set([
+  'DATE', 'TIME', 'TIMESTAMP', 'DATETIME', 'YEAR', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'MICROSECOND', 'QUARTER',
+  'SIGNED', 'UNSIGNED', 'JSON', 'UNKNOWN', 'TRUE', 'FALSE', 'NULL', 'ESCAPE', 'BOOLEAN', 'BOOL', 'TEXT', 'NCHAR',
+  'END', 'MEMBER', 'SOUNDS', 'ARRAY',
+  'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'CURRENT_USER', 'LOCALTIME', 'LOCALTIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP',
+]);
 
 /** 式の中で使っている列の名前（表の列の名前の中から探す。文字列とコメントの中は見ない） */
 function columnsInExpr(expr: string, columnNames: readonly string[]): string[] {
