@@ -194,6 +194,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           applyAlterAction(state, action, tables, droppedForeignKeys);
         }
         makePrimaryKeyNotNull(state, statement);
+        pruneForeignKeyIndexes(state.table);
         const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
         error ??= generatedDependencyError(state, columnsBefore);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
@@ -477,7 +478,8 @@ function addIndexError(state: DdlTableState, index: DdlIndex): string | undefine
   if (name !== undefined && index.kind !== 'PRIMARY' && sameName(name, 'PRIMARY')) {
     return `索引に ${name} という名前は付けられないので、MySQL はエラーにします（ERROR 1280）。PRIMARY は主キーの名前です。`;
   }
-  if (name !== undefined && findIndex(table, name)) return `索引 ${name} はもうあるので、MySQL はエラーにします（ERROR 1061）。`;
+  const sameNamed = name === undefined ? undefined : findIndex(table, name);
+  if (sameNamed && !replacesForeignKeyIndex(index, sameNamed)) return `索引 ${name} はもうあるので、MySQL はエラーにします（ERROR 1061）。`;
   const part = index.parts.find((p) => p.column !== undefined && columnIndex(table, p.column) < 0);
   if (part) return `列 ${part.column} は表 ${tableName(table.table)} に無いので、索引を作れず、MySQL はエラーにします（ERROR 1072）。`;
   return undefined;
@@ -1314,7 +1316,8 @@ function addIndex(state: DdlTableState, index: DdlIndex, span?: SourceSpan): voi
   let named = index;
   if (index.kind !== 'PRIMARY' && index.name === undefined) {
     const base = index.constraintName ?? index.parts[0]?.column ?? 'functional_index';
-    const taken = (name: string) => state.table.indexes.some((other) => sameName(indexName(other), name));
+    const taken = (name: string) =>
+      state.table.indexes.some((other) => sameName(indexName(other), name) && !replacesForeignKeyIndex(index, other));
     let name = base;
     for (let n = 2; taken(name); n += 1) name = `${base}_${n}`;
     named = { ...index, name, ...(index.constraintName === undefined ? { generatedName: true } : {}) };
@@ -1377,14 +1380,27 @@ function renameGeneratedNames(state: DdlTableState, to: DdlName): void {
  * あとで同じ列を先頭に持つ索引を足すと、MySQL が作った索引は消える。外部キーを消しても、MySQL が作った索引は残る。
  * どれも MySQL 8.4.13 の SHOW CREATE TABLE で確かめた（15.1.20.5 FOREIGN KEY Constraints）
  */
+/** index の最初の列が columns か（索引の列のほうが多くてよい） */
+function covers(index: DdlIndex, columns: readonly string[]): boolean {
+  return columns.length <= index.parts.length && columns.every((column, i) => sameName(index.parts[i]!.column, column));
+}
+
+/**
+ * 外部キーのために MySQL が作った索引 old が、新しく書いた索引 index で要らなくなるか。要らなくなった索引は MySQL が消すので、
+ * 同じ名前の索引を書いてもエラーにならず、MySQL が付ける名前も、消える索引の名前を使える（MySQL 8.4.13 で確かめた）
+ */
+function replacesForeignKeyIndex(index: DdlIndex, old: DdlIndex): boolean {
+  return !!old.fromForeignKey && !index.fromForeignKey && covers(index, old.parts.map((p) => p.column ?? ''));
+}
+
+/** 書いた索引が同じ列を先頭に持つようになった、MySQL が作った索引を消す */
+function pruneForeignKeyIndexes(table: DdlCreateTable): void {
+  table.indexes = table.indexes.filter((index) => !table.indexes.some((other) => replacesForeignKeyIndex(other, index)));
+}
+
 function ensureForeignKeyIndexes(state: DdlTableState): void {
   const { table } = state;
-  const covers = (index: DdlIndex, columns: readonly string[]) =>
-    columns.length <= index.parts.length && columns.every((column, i) => sameName(index.parts[i]!.column, column));
-  // 書いた索引が同じ列を先頭に持つようになった、MySQL が作った索引は消える
-  table.indexes = table.indexes.filter(
-    (index) => !index.fromForeignKey || !table.indexes.some((other) => !other.fromForeignKey && covers(other, index.parts.map((p) => p.column ?? ''))),
-  );
+  pruneForeignKeyIndexes(table);
   for (const foreignKey of table.foreignKeys) {
     if (table.indexes.some((index) => covers(index, foreignKey.columns))) continue;
     const name = foreignKey.generatedName ? undefined : foreignKey.constraintName;
@@ -1425,6 +1441,18 @@ function dropIndexNamed(state: DdlTableState, name: string, span: SourceSpan): v
   const at = state.table.indexes.findIndex((index) => sameName(indexName(index), name));
   if (at < 0) return;
   const [index] = state.table.indexes.splice(at, 1);
+  // 主キーの列は MySQL が NOT NULL にしてあるので、主キーを消しても NOT NULL のまま（MySQL 8.4.13 で確かめた）
+  if (index!.kind === 'PRIMARY') {
+    for (const part of index!.parts) {
+      const columnAt = part.column === undefined ? -1 : columnIndex(state.table, part.column);
+      const column = state.table.columns[columnAt];
+      if (!column || column.nullable !== undefined) continue;
+      const notNull = { ...column, nullable: false };
+      state.table.columns[columnAt] = notNull;
+      const change = state.changes.get(column);
+      if (change) state.changes.set(notNull, change);
+    }
+  }
   state.removed.push({ label: index!.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index!)}`, sourceSpan: span });
   state.altered = true;
 }
@@ -1568,7 +1596,8 @@ function indexesFromColumn(column: DdlColumn): DdlIndex[] {
   if (column.primaryKey) {
     indexes.push({ kind: 'PRIMARY', parts: [part], otherOptions: [], fromColumn: column.name, sourceSpan: column.sourceSpan });
   }
-  if (column.unique) {
+  // SERIAL と SERIAL DEFAULT VALUE は UNIQUE を兼ねる（CREATE TABLE の列の読み方と同じ）
+  if (column.unique || column.serialDefaultValue || column.type.name === 'SERIAL') {
     indexes.push({ kind: 'UNIQUE', parts: [part], otherOptions: [], fromColumn: column.name, sourceSpan: column.sourceSpan });
   }
   return indexes;

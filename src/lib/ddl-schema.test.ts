@@ -371,6 +371,24 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(names('ALTER TABLE c DROP FOREIGN KEY c_ibfk_2; ALTER TABLE c ADD FOREIGN KEY (b) REFERENCES p (id)')).toEqual(['c_ibfk_1', 'c_ibfk_2']);
     });
 
+    it('MySQL と同じ索引と NOT NULL になる（SERIAL の一意索引、外部キーの索引を置き換える索引、主キーを消した列）', () => {
+      // どれも MySQL 8.4.13 の information_schema と同じ
+      const indexesOf = (sql: string, table: string) =>
+        schemaOf(sql)
+          .schema.tables.find((t) => t.table.table.name === table && !t.droppedBy)!
+          .table.indexes.map((index) => `${indexName(index)}(${index.parts.map((p) => p.column).join(',')})${index.fromForeignKey ? '*' : ''}`);
+      expect(indexesOf('CREATE TABLE t (id SERIAL PRIMARY KEY)', 't')).toEqual(['PRIMARY(id)', 'id(id)']);
+      expect(indexesOf('CREATE TABLE t (a INT); ALTER TABLE t ADD id SERIAL', 't')).toEqual(['id(id)']);
+      expect(indexesOf('CREATE TABLE t (a INT); ALTER TABLE t ADD b INT SERIAL DEFAULT VALUE', 't')).toEqual(['b(b)']);
+      const parent = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (a INT, b INT, FOREIGN KEY (a) REFERENCES p (id));';
+      expect(indexesOf(parent, 'c')).toEqual(['a(a)*']);
+      expect(indexesOf(`${parent} ALTER TABLE c ADD KEY (a)`, 'c')).toEqual(['a(a)']);
+      expect(indexesOf(`${parent} CREATE INDEX a ON c (a)`, 'c')).toEqual(['a(a)']);
+      expect(indexesOf(`${parent} ALTER TABLE c ADD KEY (a, b)`, 'c')).toEqual(['a(a,b)']);
+      const dropped = schemaOf('CREATE TABLE t (a INT, b INT, PRIMARY KEY (a)); ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b)');
+      expect(dropped.schema.tables[0]!.table.columns.map((c) => c.nullable)).toEqual([false, false]);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);

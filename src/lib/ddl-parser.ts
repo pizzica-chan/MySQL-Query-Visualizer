@@ -643,7 +643,8 @@ class StatementParser {
     if (column.primaryKey) {
       indexes.push({ kind: 'PRIMARY', parts: [part], otherOptions: [], fromColumn: column.name, sourceSpan: column.sourceSpan });
     }
-    if (column.unique || column.serialDefaultValue) {
+    // SERIAL と SERIAL DEFAULT VALUE は UNIQUE を兼ねる（13.1.1 Numeric Data Type Syntax）
+    if (column.unique || column.serialDefaultValue || column.type.name === 'SERIAL') {
       indexes.push({ kind: 'UNIQUE', parts: [part], otherOptions: [], fromColumn: column.name, sourceSpan: column.sourceSpan });
     }
     return { column, indexes };
