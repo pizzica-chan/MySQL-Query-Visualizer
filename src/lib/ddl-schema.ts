@@ -953,6 +953,28 @@ function expressionError(table: DdlCreateTable): string | undefined {
       }
     }
   }
+  // 式で書いた既定値（13.6 Data Type Default Values。MySQL 8.4.13 で確かめた）
+  for (const [i, column] of table.columns.entries()) {
+    if (column.default?.kind !== 'expr') continue;
+    const expr = column.default.text;
+    const where = `列 ${column.name} の既定値の式`;
+    const variable = lexTokens(expr).find((token) => token.kind === 'variable');
+    if (variable) return `${where}に変数 ${variable.text} を書いたので、MySQL はエラーにします（ERROR 3772）。`;
+    if (lexTokens(expr).some((token) => token.kind === 'word' && token.upper === 'SELECT')) {
+      return `${where}にサブクエリを書いたので、MySQL はエラーにします（ERROR 3769）。`;
+    }
+    const unknown = unknownColumnInExpr(expr, names);
+    if (unknown) return `${where}が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 1054）。`;
+    for (const used of columnsInExpr(expr, names)) {
+      const at = columnIndex(table, used);
+      const target = table.columns[at]!;
+      if (autoColumns.includes(target)) return `${where}が AUTO_INCREMENT の列 ${target.name} を使っているので、MySQL はエラーにします（ERROR 3768）。`;
+      // あとに書いた、式の既定値を持つ列と、自分自身は使えない（あとに書いたほかの列は使える）
+      if (at === i || (at > i && target.default?.kind === 'expr')) {
+        return `${where}が、${at === i ? '自分自身' : `あとに書いた列 ${target.name}`}を使っているので、MySQL はエラーにします（ERROR 3767）。`;
+      }
+    }
+  }
   for (const check of table.checks) {
     if (check.column !== undefined) {
       const other = columnsInExpr(check.expr, names).find((name) => !sameName(name, check.column));
@@ -1556,6 +1578,15 @@ const CHECK_DISALLOWED_FUNCTIONS = new Set([
 ]);
 /** 括弧を付けずに書ける、CHECK_DISALLOWED_FUNCTIONS の関数 */
 const DISALLOWED_WITHOUT_PARENS = new Set(['CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP', 'CURRENT_USER', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP']);
+
+/** 式を字句に分ける。読めなければ空 */
+function lexTokens(expr: string): DdlToken[] {
+  try {
+    return lexDdl(expr).tokens;
+  } catch {
+    return [];
+  }
+}
 
 /** CHECK 制約の式に書けないもの（呼ぶたびに値が変わりうる関数、変数、サブクエリ）。エラーの文の後半を返す */
 function disallowedInCheck(expr: string): string | undefined {
