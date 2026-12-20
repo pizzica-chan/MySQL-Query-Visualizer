@@ -5,6 +5,7 @@ import {
   DDL_INVALID_SAMPLES,
   DDL_NO_ERROR_SAMPLES,
   DDL_NON_STANDARD_KEY_SAMPLES,
+  DDL_STRICT_MODE_SAMPLES,
   DDL_VALID_SAMPLES,
 } from './fixtures/ddl-samples';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
@@ -210,6 +211,26 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
       });
     });
     statements.push({ name: '後片付け', sql: 'DROP DATABASE IF EXISTS ddl_check' });
+    const errors = new Map(runStatements([], statements).map((f) => [f.name, f.error]));
+    const mismatched = statements.filter(({ name }) => {
+      const error = errors.get(name);
+      const expected = /: ERROR (\d+)$/.exec(name)?.[1];
+      return expected ? error?.split(':')[0] !== expected : error !== undefined;
+    });
+    expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
+  }, 600_000);
+
+  it('既定の sql_mode ではエラーになると注意した DDL は、sql_mode を空にすると実行できる', () => {
+    ensureMySql();
+    const reset = 'DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check';
+    const statements: Statement[] = [];
+    DDL_STRICT_MODE_SAMPLES.forEach(({ sql, code }, index) => {
+      const parts = sql.split(/;\s*/);
+      statements.push({ name: `${index}: 準備`, sql: [reset, 'SET sql_mode = DEFAULT', ...parts.slice(0, -1)].join('; ') });
+      statements.push({ name: `${index}: ERROR ${code}`, sql: parts[parts.length - 1]! });
+      statements.push({ name: `sql_mode を空にしたとき ${index}`, sql: [reset, "SET sql_mode = ''", ...parts].join('; ') });
+    });
+    statements.push({ name: '後片付け', sql: 'SET sql_mode = DEFAULT; DROP DATABASE IF EXISTS ddl_check' });
     const errors = new Map(runStatements([], statements).map((f) => [f.name, f.error]));
     const mismatched = statements.filter(({ name }) => {
       const error = errors.get(name);

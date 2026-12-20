@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { DDL_SAMPLE_SQL, parseDdl } from './ddl-parser';
 import { applyDdlStatements, indexName, type DdlTableState } from './ddl-schema';
-import { DDL_ERROR_SAMPLES, DDL_NO_ERROR_SAMPLES, DDL_NON_STANDARD_KEY_SAMPLES, DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
+import {
+  DDL_ERROR_SAMPLES,
+  DDL_NO_ERROR_SAMPLES,
+  DDL_NON_STANDARD_KEY_SAMPLES,
+  DDL_STRICT_MODE_SAMPLES,
+  DDL_VALID_SAMPLES,
+} from './fixtures/ddl-samples';
 
 function schemaOf(sql: string) {
   const script = parseDdl(sql);
@@ -348,6 +354,12 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       const { script, schema } = schemaOf(sql);
       const problems = schema.problems.get(script.statements[script.statements.length - 1]!) ?? [];
       expect(problems.map((p) => [p.fails, p.message.includes('ERROR 6125')])).toEqual([[false, true]]);
+    });
+
+    it.each(DDL_STRICT_MODE_SAMPLES.map(({ sql, code }) => [sql, code]))('%s は、既定の sql_mode では ERROR %s になると注意する', (sql, code) => {
+      const { script, schema } = schemaOf(sql);
+      const problems = schema.problems.get(script.statements[script.statements.length - 1]!) ?? [];
+      expect(problems.map((p) => [p.fails, p.message.includes(`ERROR ${code}`)])).toEqual([[false, true]]);
     });
 
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {

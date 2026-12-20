@@ -332,6 +332,8 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: "CREATE TABLE z (a ENUM('x', 'y') DEFAULT 'z')", code: '1067' },
   { sql: "CREATE TABLE z (a ENUM('x', 'y') DEFAULT '')", code: '1067' },
   { sql: "CREATE TABLE z (a SET('x', 'y') DEFAULT 'x,z')", code: '1067' },
+  { sql: "CREATE TABLE z (a DATE DEFAULT '2020-13-01')", code: '1067' },
+  { sql: "CREATE TABLE z (a DATETIME DEFAULT '2020-01-32 00:00:00')", code: '1067' },
   // 全文索引と空間索引
   { sql: 'CREATE TABLE z (a INT, FULLTEXT (a))', code: '1283' },
   { sql: "CREATE TABLE z (a ENUM('x'), FULLTEXT (a))", code: '1283' },
@@ -374,6 +376,9 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   "CREATE TABLE z (a VARCHAR(2) DEFAULT 'ab ')",
   "CREATE TABLE z (a TINYINT DEFAULT '127')",
   "CREATE TABLE z (a INT UNSIGNED DEFAULT '-0')",
+  "CREATE TABLE z (a DATE DEFAULT '2020-12-31', b DATETIME DEFAULT '2020-01-01 00:00:00')",
+  'CREATE TABLE z (a VARCHAR(16383) CHARSET utf8mb4)',
+  "CREATE TABLE z (a ENUM('x', 'y'), b SET('x', 'y'))",
   'CREATE TABLE z (a BIGINT UNSIGNED DEFAULT 18446744073709551615, b BIGINT DEFAULT -9223372036854775808)',
   'CREATE TABLE z (a DECIMAL(65, 30), b FLOAT(53), c DOUBLE(255, 30), d BIT(64), e DATETIME(6), f CHAR(255), g CHAR(0))',
   'CREATE TABLE z (a POINT NOT NULL, SPATIAL KEY (a))',
@@ -401,4 +406,23 @@ export const DDL_NON_STANDARD_KEY_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b)); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))',
   'CREATE TABLE z (a INT, KEY (a)); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))',
   'CREATE TABLE z (a INT, KEY (a)); CREATE TABLE y (x INT); ALTER TABLE y ADD FOREIGN KEY (x) REFERENCES z (a)',
+];
+
+/**
+ * 既定の sql_mode（厳格モード・NO_ZERO_DATE・NO_ZERO_IN_DATE）ではエラーになり、sql_mode を空にすると作れる DDL。
+ * このツールはエラーとは決めずに注意を出す。mysql-real.verify.test.ts が両方の sql_mode で確かめる
+ */
+export const DDL_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a VARCHAR(16384) CHARSET utf8mb4)', code: '1074' },
+  { sql: 'CREATE TABLE z (a VARCHAR(16384)) CHARSET=utf8mb4', code: '1074' },
+  { sql: 'CREATE TABLE z (a VARCHAR(65536) CHARSET latin1)', code: '1074' },
+  { sql: 'CREATE TABLE z (a VARCHAR(70000))', code: '1074' },
+  { sql: 'CREATE TABLE z (a VARBINARY(65536))', code: '1074' },
+  { sql: 'CREATE TABLE z (a VARCHAR(10)); ALTER TABLE z MODIFY a VARCHAR(70000)', code: '1074' },
+  { sql: "CREATE TABLE z (a ENUM('x', 'x'))", code: '1291' },
+  { sql: "CREATE TABLE z (a SET('x', 'x'))", code: '1291' },
+  { sql: "CREATE TABLE z (a DATE DEFAULT '0000-00-00')", code: '1067' },
+  { sql: "CREATE TABLE z (a DATETIME DEFAULT '0000-00-00 00:00:00')", code: '1067' },
+  { sql: "CREATE TABLE z (a DATE DEFAULT '2020-00-01')", code: '1067' },
+  { sql: 'CREATE TABLE z (a TIMESTAMP DEFAULT 0)', code: '1067' },
 ];

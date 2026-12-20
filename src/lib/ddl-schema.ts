@@ -153,7 +153,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           problems.set(statement, [{ message: error, fails: true }]);
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
         } else {
-          const warnings = foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys);
+          const warnings = [
+            ...strictModeWarnings(state.table.columns),
+            ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
+          ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
         break;
@@ -190,7 +193,17 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           failed(statement, error, snapshot);
         } else {
           ensureForeignKeyIndexes(state);
-          const warnings = foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys);
+          const warnings = [
+            // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
+            ...strictModeWarnings(
+              statement.actions.flatMap((a) =>
+                a.kind === 'addColumn' || a.kind === 'changeColumn' || a.kind === 'modifyColumn'
+                  ? state.table.columns.filter((c) => sameName(c.name, a.column.name))
+                  : [],
+              ),
+            ),
+            ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
+          ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
         break;
@@ -625,6 +638,11 @@ function defaultError(table: DdlCreateTable): string | undefined {
     }
     const text = quotedText(value.text);
     if (text === undefined) continue;
+    // 月が 12、日が 31 を超える日付は、ALLOW_INVALID_DATES を入れてもエラーになる（MySQL 8.4.13 で確かめた）
+    const date = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]|$)/.exec(text);
+    if (date && ['DATE', 'DATETIME', 'TIMESTAMP'].includes(column.type.name) && (Number(date[2]) > 12 || Number(date[3]) > 31)) {
+      return `${invalid} ${value.text} は日付として正しくないので、MySQL はエラーにします（ERROR 1067）。`;
+    }
     const length = Number(column.type.params[0] ?? 1);
     if (['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VARCHARACTER', 'NVARCHAR'].includes(column.type.name)) {
       // 後ろの空白は切り詰めてよい（MySQL 8.4.13 で確かめた）
@@ -644,6 +662,54 @@ function defaultError(table: DdlCreateTable): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * 既定の sql_mode（厳格モード・NO_ZERO_DATE・NO_ZERO_IN_DATE を含む）ではエラーになるが、sql_mode を変えると作れる列の定義。
+ * エラーとは決めず、注意として伝える。どれも MySQL 8.4.13 で確かめた
+ */
+function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
+  const warnings: string[] = [];
+  const inDefaultMode = '既定の sql_mode では MySQL がエラーにします';
+  for (const column of columns) {
+    const { type } = column;
+    // VARCHAR の長さの上限は、1 文字のバイト数で決まる（13.3.2 The CHAR and VARCHAR Types）。
+    // 厳格モードでなければ、MySQL は TEXT などの型に変えて作る
+    const length = Number(type.params[0]);
+    const charset = columnCharset(column);
+    const max =
+      ['VARBINARY'].includes(type.name) || charset === 'binary' || charset === 'latin1' || charset === 'ascii'
+        ? 65535
+        : charset === 'utf8mb4'
+          ? 16383
+          : undefined;
+    if (['VARCHAR', 'VARCHARACTER', 'NVARCHAR', 'VARBINARY'].includes(type.name) && Number.isFinite(length)) {
+      const limit = max ?? 65535;
+      if (length > limit) {
+        warnings.push(
+          `列 ${column.name} の長さ ${length} は ${type.name} の上限 ${limit} を超えるので、${inDefaultMode}（ERROR 1074）。厳格モードでなければ、TEXT などの型に変えて作ります。`,
+        );
+      }
+    }
+    if ((type.name === 'ENUM' || type.name === 'SET') && type.values) {
+      const values = type.values;
+      const twice = values.find((value, i) => values.indexOf(value) !== i);
+      if (twice !== undefined) {
+        warnings.push(`列 ${column.name} の ${type.name} に値 '${twice}' が 2 つあるので、${inDefaultMode}（ERROR 1291）。`);
+      }
+    }
+    const value = column.default;
+    if (value?.kind === 'literal' && ['DATE', 'DATETIME', 'TIMESTAMP'].includes(type.name)) {
+      const text = quotedText(value.text) ?? value.text;
+      const zero = /^0+$/.test(text) || /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]|$)/.exec(text)?.slice(1).some((part) => Number(part) === 0);
+      if (zero) {
+        warnings.push(
+          `列 ${column.name} の既定値 ${value.text} は、年・月・日に 0 を含むので、${inDefaultMode}（ERROR 1067。sql_mode の NO_ZERO_DATE と NO_ZERO_IN_DATE）。`,
+        );
+      }
+    }
+  }
+  return warnings;
 }
 
 /**
