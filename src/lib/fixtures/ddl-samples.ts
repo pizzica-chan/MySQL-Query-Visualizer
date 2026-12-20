@@ -275,3 +275,95 @@ export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
   { name: 'ADD と DROP PARTITION', sql: 'ALTER TABLE t ADD d INT, DROP PARTITION p0', errorIncludes: '「DROP」' },
   { name: 'SET DEFAULT に括弧で囲まない関数', sql: 'ALTER TABLE t ALTER a SET DEFAULT CURRENT_TIMESTAMP', errorIncludes: '「CURRENT_TIMESTAMP」' },
 ];
+
+/**
+ * 構文は正しいが、表の定義から MySQL がエラーにすると分かる DDL（ddl-schema.ts の予測）。
+ * ddl-schema.test.ts がこのツールの予測を確かめ、mysql-real.verify.test.ts が、本物の MySQL 8.4 で、
+ * 既定の sql_mode でも sql_mode を空にしても、最後の文がそのエラーになることを確かめる
+ */
+export interface DdlErrorSample {
+  sql: string;
+  /** MySQL のエラー番号 */
+  code: string;
+}
+
+export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  // 列と索引の並び
+  { sql: 'CREATE TABLE z (a INT, a INT)', code: '1060' },
+  { sql: 'CREATE TABLE z (a INT, KEY i (a), KEY i (a))', code: '1061' },
+  { sql: 'CREATE TABLE z (a INT, KEY i (a), UNIQUE i (a))', code: '1061' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))', code: '1068' },
+  { sql: 'CREATE TABLE z (a INT, KEY (zz))', code: '1072' },
+  { sql: 'CREATE TABLE z (a INT, KEY (a, a))', code: '1060' },
+  { sql: 'CREATE TABLE z (a INT, PRIMARY KEY (a, a))', code: '1060' },
+  {
+    sql: 'CREATE TABLE z (a INT, b INT, c INT, d INT, e INT, f INT, g INT, h INT, i INT, j INT, k INT, l INT, m INT, n INT, o INT, p INT, q INT, KEY (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q))',
+    code: '1070',
+  },
+  { sql: 'CREATE TABLE z (a INT); ALTER TABLE z DROP COLUMN a', code: '1090' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z DROP a, DROP b', code: '1090' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z RENAME COLUMN a TO b', code: '1060' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z CHANGE a b INT', code: '1060' },
+  { sql: 'CREATE TABLE z (a INT); CREATE TABLE y (a INT); RENAME TABLE z TO y', code: '1050' },
+  { sql: 'CREATE TABLE z (a INT); CREATE TABLE y (a INT); ALTER TABLE z RENAME TO y', code: '1050' },
+  // 型の長さと桁数
+  { sql: 'CREATE TABLE z (a CHAR(256))', code: '1074' },
+  { sql: 'CREATE TABLE z (a BINARY(256))', code: '1074' },
+  { sql: 'CREATE TABLE z (a DECIMAL(70))', code: '1426' },
+  { sql: 'CREATE TABLE z (a NUMERIC(66))', code: '1426' },
+  { sql: 'CREATE TABLE z (a DECIMAL(40, 31))', code: '1425' },
+  { sql: 'CREATE TABLE z (a DECIMAL(10, 20))', code: '1427' },
+  { sql: 'CREATE TABLE z (a DOUBLE(10, 20))', code: '1427' },
+  { sql: 'CREATE TABLE z (a REAL(10, 20))', code: '1427' },
+  { sql: 'CREATE TABLE z (a FLOAT(40, 31))', code: '1425' },
+  { sql: 'CREATE TABLE z (a DOUBLE(256, 2))', code: '1439' },
+  { sql: 'CREATE TABLE z (a FLOAT(54))', code: '1063' },
+  { sql: 'CREATE TABLE z (a DATETIME(7))', code: '1426' },
+  { sql: 'CREATE TABLE z (a TIME(7))', code: '1426' },
+  { sql: 'CREATE TABLE z (a BIT(65))', code: '1439' },
+  { sql: 'CREATE TABLE z (a BIT(0))', code: '3013' },
+  // 既定値
+  { sql: 'CREATE TABLE z (a INT NOT NULL DEFAULT NULL)', code: '1067' },
+  { sql: 'CREATE TABLE z (a TINYINT DEFAULT 1000)', code: '1067' },
+  { sql: "CREATE TABLE z (a TINYINT DEFAULT '128')", code: '1067' },
+  { sql: 'CREATE TABLE z (a TINYINT UNSIGNED DEFAULT -1)', code: '1067' },
+  { sql: "CREATE TABLE z (a VARCHAR(3) DEFAULT 'abcd')", code: '1067' },
+  { sql: "CREATE TABLE z (a CHAR(2) DEFAULT 'abc')", code: '1067' },
+  { sql: "CREATE TABLE z (a ENUM('x', 'y') DEFAULT 'z')", code: '1067' },
+  { sql: "CREATE TABLE z (a ENUM('x', 'y') DEFAULT '')", code: '1067' },
+  { sql: "CREATE TABLE z (a SET('x', 'y') DEFAULT 'x,z')", code: '1067' },
+  // 全文索引と空間索引
+  { sql: 'CREATE TABLE z (a INT, FULLTEXT (a))', code: '1283' },
+  { sql: "CREATE TABLE z (a ENUM('x'), FULLTEXT (a))", code: '1283' },
+  { sql: 'CREATE TABLE z (a INT, SPATIAL KEY (a))', code: '1687' },
+  { sql: 'CREATE TABLE z (a GEOMETRY, SPATIAL KEY (a))', code: '1252' },
+  // 生成列と CHECK 制約
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) DEFAULT 3)', code: '1221' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (c + 1), c INT AS (a + 1))', code: '3107' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (b + 1))', code: '3107' },
+  { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, b INT AS (a + 1))', code: '3109' },
+  { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, CHECK (a > 0))', code: '3818' },
+  { sql: 'CREATE TABLE z (id SERIAL, CHECK (id > 0))', code: '3818' },
+];
+
+/** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
+export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT, b INT AS (a) VIRTUAL, c INT AS (b) STORED)',
+  "CREATE TABLE z (a SET('x', 'y') DEFAULT 'y,x')",
+  "CREATE TABLE z (a SET('x', 'y') DEFAULT '')",
+  "CREATE TABLE z (a ENUM('x', 'y') DEFAULT 'X')",
+  "CREATE TABLE z (a VARCHAR(2) DEFAULT 'ab ')",
+  "CREATE TABLE z (a TINYINT DEFAULT '127')",
+  "CREATE TABLE z (a INT UNSIGNED DEFAULT '-0')",
+  'CREATE TABLE z (a BIGINT UNSIGNED DEFAULT 18446744073709551615, b BIGINT DEFAULT -9223372036854775808)',
+  'CREATE TABLE z (a DECIMAL(65, 30), b FLOAT(53), c DOUBLE(255, 30), d BIT(64), e DATETIME(6), f CHAR(255), g CHAR(0))',
+  'CREATE TABLE z (a POINT NOT NULL, SPATIAL KEY (a))',
+  'CREATE TABLE z (a TEXT, b VARCHAR(10), FULLTEXT (a, b))',
+  'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a(5)))',
+  'CREATE TABLE z (a INT, b INT AS (a + 1), CHECK (b > 0))',
+  'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, b INT DEFAULT NULL)',
+  'CREATE TABLE z (a INT); RENAME TABLE z TO y, y TO z',
+  'CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); CREATE TABLE y (a INT)',
+  'CREATE TEMPORARY TABLE z (a INT); CREATE TABLE z (b INT); ALTER TABLE z ADD c INT',
+  'CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT',
+];

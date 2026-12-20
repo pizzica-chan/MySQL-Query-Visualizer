@@ -75,11 +75,17 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     problems.set(statement, [{ message, fails: true }]);
     notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に当てていません。${message}`, sourceSpan: statement.sourceSpan });
   };
-  /** 名前で表を探す。削除した表は探さない。同じ名前で作り直したときは、あとの表 */
-  const find = (name: DdlName): DdlTableState | undefined => {
-    for (let i = tables.length - 1; i >= 0; i -= 1) {
-      const state = tables[i]!;
-      if (!state.droppedBy && sameTable(state.table.table, name)) return state;
+  /**
+   * 名前で表を探す。削除した表は探さない。同じ名前で作り直したときは、あとの表。
+   * 一時表は同じ名前の普通の表を隠すので、一時表を先に探す（temporary を書いたときは、その種類の表だけを探す）
+   */
+  const find = (name: DdlName, temporary?: boolean): DdlTableState | undefined => {
+    const kinds = temporary === undefined ? [true, false] : [temporary];
+    for (const kind of kinds) {
+      for (let i = tables.length - 1; i >= 0; i -= 1) {
+        const state = tables[i]!;
+        if (!state.droppedBy && state.table.temporary === kind && sameTable(state.table.table, name)) return state;
+      }
     }
     return undefined;
   };
@@ -94,7 +100,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     switch (statement.kind) {
       case 'createTable': {
         // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない。書かなければエラーになる
-        if (find(statement.table)) {
+        if (find(statement.table, statement.temporary)) {
           if (!statement.ifNotExists) {
             const message = `表 ${tableName(statement.table)} はこの SQL の前の文で作ってあるので、MySQL はエラーにします（ERROR 1050）。`;
             problems.set(statement, [{ message, fails: true }]);
@@ -210,9 +216,16 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         else ensureForeignKeyIndexes(state);
         break;
       }
-      case 'renameTable':
+      case 'renameTable': {
+        const snapshot = takeSnapshot(tables);
+        let error: string | undefined;
         for (const { from, to } of statement.renames) {
           const state = find(from);
+          const existing = find(to);
+          if (existing && existing !== state) {
+            error = `表 ${tableName(to)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
+            break;
+          }
           if (!state) {
             notCreated(from, 'RENAME TABLE の名前の変更', statement.sourceSpan);
             continue;
@@ -223,9 +236,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           state.table.table = to;
           state.altered = true;
         }
+        if (error) failed(statement, error, snapshot);
         break;
+      }
       case 'dropTable': {
-        const dropping = statement.tables.map(find).filter((state): state is DdlTableState => state !== undefined);
+        const dropping = statement.tables.map((name) => find(name, statement.temporary ? true : undefined)).filter((state): state is DdlTableState => state !== undefined);
         // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら消せない（ERROR 3730）。
         // mysqldump の出力のように foreign_key_checks を 0 にしてから消すことが多いので、表の定義には当てる
         for (const state of dropping) {
@@ -260,6 +275,8 @@ function statementLabel(statement: DdlStatement): string {
       return `CREATE INDEX ${statement.index.name ?? ''}`.trim();
     case 'dropIndex':
       return `DROP INDEX ${statement.index.name}`;
+    case 'renameTable':
+      return 'RENAME TABLE';
     default:
       return 'この文';
   }
@@ -332,6 +349,12 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
       if (!used.some((c) => sameName(c, name))) return false;
       return !onlyWithOthers || used.some((c) => !sameName(c, name));
     });
+  if (action.kind === 'renameTable') {
+    const other = tables.find(
+      (s) => s !== state && !s.droppedBy && s.table.temporary === table.temporary && sameTable(s.table.table, action.newName),
+    );
+    if (other) return `表 ${tableName(action.newName)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
+  }
   if (action.kind === 'dropColumn') {
     const name = action.column.name;
     if (columnIndex(table, name) < 0) return undefined;
@@ -474,6 +497,198 @@ const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VA
  * どれも MySQL 8.4.13 で確かめたエラー
  */
 function definitionError(table: DdlCreateTable): string | undefined {
+  return structureError(table) ?? typeError(table) ?? defaultError(table) ?? indexKindError(table) ?? expressionError(table) ?? autoIncrementError(table);
+}
+
+/** 列と索引の並びの誤り（同じ名前の列・索引、2 つ目の主キー、無い列を使う索引など） */
+function structureError(table: DdlCreateTable): string | undefined {
+  if (table.columns.length === 0) {
+    return '表の列をすべて削除することになるので、MySQL はエラーにします（ERROR 1090）。表ごと消すときは DROP TABLE を使います。';
+  }
+  const duplicate = table.columns.find((column, i) => table.columns.findIndex((c) => sameName(c.name, column.name)) !== i);
+  if (duplicate) return `列 ${duplicate.name} が 2 つあるので、MySQL はエラーにします（ERROR 1060）。`;
+  if (table.indexes.filter((index) => index.kind === 'PRIMARY').length > 1) {
+    return '主キーが 2 つあるので、MySQL はエラーにします（ERROR 1068）。';
+  }
+  const names = table.indexes.filter((index) => index.kind !== 'PRIMARY').map(indexName);
+  const sameIndex = names.find((name, i) => names.findIndex((n) => sameName(n, name)) !== i);
+  if (sameIndex) return `索引 ${sameIndex} が 2 つあるので、MySQL はエラーにします（ERROR 1061）。`;
+  for (const index of table.indexes) {
+    const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+    const columns = index.parts.flatMap((part) => (part.column === undefined ? [] : [part.column]));
+    const missing = columns.find((column) => columnIndex(table, column) < 0);
+    if (missing) return `列 ${missing} は表 ${tableName(table.table)} に無いので、索引を作れず、MySQL はエラーにします（ERROR 1072）。`;
+    const twice = columns.find((column, i) => columns.findIndex((c) => sameName(c, column)) !== i);
+    if (twice) return `${label}に列 ${twice} を 2 回書いたので、MySQL はエラーにします（ERROR 1060）。`;
+    if (index.parts.length > 16) return `索引に入れられる列は 16 個までなので、${label}は作れず、MySQL はエラーにします（ERROR 1070）。`;
+  }
+  return undefined;
+}
+
+/** DECIMAL・NUMERIC と同じ型の名前 */
+const DECIMAL_TYPES = new Set(['DECIMAL', 'DEC', 'NUMERIC', 'FIXED']);
+/** FLOAT・DOUBLE と同じ型の名前 */
+const FLOAT_TYPES = new Set(['FLOAT', 'DOUBLE', 'DOUBLE PRECISION', 'REAL', 'FLOAT4', 'FLOAT8']);
+/** 秒の小数部の桁数を書ける型 */
+const FRACTIONAL_TIME_TYPES = new Set(['DATETIME', 'TIME', 'TIMESTAMP']);
+/** 位置の情報を入れる型（空間索引に入れられる） */
+const SPATIAL_TYPES = new Set(['GEOMETRY', 'POINT', 'LINESTRING', 'POLYGON', 'MULTIPOINT', 'MULTILINESTRING', 'MULTIPOLYGON', 'GEOMETRYCOLLECTION', 'GEOMCOLLECTION']);
+
+/**
+ * 型に書いた長さと桁数の誤り（13.1 Numeric Data Types、13.2 Date and Time Data Types、13.3 String Data Types）。
+ * どれも sql_mode を空にしても MySQL 8.4.13 がエラーにした。厳格モードでなければ、MySQL は長すぎる VARCHAR を
+ * TEXT などに変えて作るので、VARCHAR の長さの上限はここでは調べない
+ */
+function typeError(table: DdlCreateTable): string | undefined {
+  for (const column of table.columns) {
+    const { type } = column;
+    const [first, second] = type.params.map(Number);
+    const where = `列 ${column.name} で MySQL はエラーにします`;
+    if (['CHAR', 'CHARACTER', 'NCHAR', 'BINARY'].includes(type.name) && first !== undefined && first > 255) {
+      return `${type.name} の長さは 255 までなので、${where}（ERROR 1074）。`;
+    }
+    if (DECIMAL_TYPES.has(type.name) || (FLOAT_TYPES.has(type.name) && second !== undefined)) {
+      if (DECIMAL_TYPES.has(type.name) && first !== undefined && first > 65) {
+        return `${type.name} の全体の桁数は 65 までなので、${where}（ERROR 1426）。`;
+      }
+      if (FLOAT_TYPES.has(type.name) && first !== undefined && first > 255) {
+        return `${type.name} の全体の桁数は 255 までなので、${where}（ERROR 1439）。`;
+      }
+      if (first !== undefined && second !== undefined && second > first) {
+        return `小数点以下の桁数 ${second} が全体の桁数 ${first} より大きいので、${where}（ERROR 1427）。`;
+      }
+      if (second !== undefined && second > 30) return `小数点以下の桁数は 30 までなので、${where}（ERROR 1425）。`;
+    }
+    if (type.name === 'FLOAT' && second === undefined && first !== undefined && first > 53) {
+      return `FLOAT(p) の精度は 53 までなので、${where}（ERROR 1063）。`;
+    }
+    if (FRACTIONAL_TIME_TYPES.has(type.name) && first !== undefined && first > 6) {
+      return `秒の小数部の桁数は 6 までなので、${where}（ERROR 1426）。`;
+    }
+    if (type.name === 'BIT' && first !== undefined && (first < 1 || first > 64)) {
+      return `BIT の長さは 1 から 64 までなので、${where}（ERROR ${first < 1 ? '3013' : '1439'}）。`;
+    }
+  }
+  return undefined;
+}
+
+/** 整数の型の値の範囲（13.1.2 Integer Types） */
+const INTEGER_BITS: Record<string, number> = { TINYINT: 8, SMALLINT: 16, MEDIUMINT: 24, INT: 32, BIGINT: 64 };
+
+/** 引用符で囲んだ文字列の中身。囲んでいなければ undefined */
+function quotedText(text: string): string | undefined {
+  const m = /^(['"])([\s\S]*)\1$/.exec(text);
+  if (!m) return undefined;
+  const quote = m[1]!;
+  return m[2]!.split(quote + quote).join(quote).replace(/\\(.)/g, '$1');
+}
+
+/**
+ * 既定値の誤り。どれも sql_mode を空にしても MySQL 8.4.13 がエラーにした（ERROR 1067）。
+ * NOT NULL の列の DEFAULT NULL、整数の型の範囲を超える値、CHAR・VARCHAR の長さを超える文字列、ENUM・SET の一覧に無い値
+ */
+function defaultError(table: DdlCreateTable): string | undefined {
+  for (const column of table.columns) {
+    const value = column.default;
+    if (!value) continue;
+    const invalid = `列 ${column.name} の既定値`;
+    if (value.kind === 'null') {
+      if (column.nullable === false && !column.autoIncrement) {
+        return `NOT NULL の列 ${column.name} に DEFAULT NULL を書いたので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+      continue;
+    }
+    if (value.kind !== 'literal') continue;
+    const integer = INTEGER_TYPES[column.type.name];
+    const bits = integer === undefined ? undefined : INTEGER_BITS[integer];
+    const raw = quotedText(value.text) ?? value.text;
+    if (bits !== undefined && /^[+-]?\d+$/.test(raw.trim())) {
+      const n = BigInt(raw.trim());
+      const min = column.type.unsigned ? 0n : -(2n ** BigInt(bits - 1));
+      const max = column.type.unsigned ? 2n ** BigInt(bits) - 1n : 2n ** BigInt(bits - 1) - 1n;
+      if (n < min || n > max) {
+        return `${invalid} ${value.text} は ${integer}${column.type.unsigned ? ' UNSIGNED' : ''} の範囲を超えるので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+    }
+    const text = quotedText(value.text);
+    if (text === undefined) continue;
+    const length = Number(column.type.params[0] ?? 1);
+    if (['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VARCHARACTER', 'NVARCHAR'].includes(column.type.name)) {
+      // 後ろの空白は切り詰めてよい（MySQL 8.4.13 で確かめた）
+      if ([...text.replace(/ +$/, '')].length > length) {
+        return `${invalid}が ${column.type.text} の長さより長いので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+    }
+    const values = column.type.values;
+    if (values && (column.type.name === 'ENUM' || column.type.name === 'SET')) {
+      // 大文字と小文字は区別しないで比べる（区別する照合順序では、ほかにもエラーになる値がある）
+      const known = (v: string) => values.some((x) => x.toLowerCase() === v.toLowerCase());
+      const items = column.type.name === 'SET' ? (text === '' ? [] : text.split(',')) : [text];
+      const unknown = items.find((item) => !known(item));
+      if (unknown !== undefined) {
+        return `${invalid} '${unknown}' は ${column.type.name} の値の一覧に無いので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 全文索引と空間索引に入れられない列（15.1.15 CREATE INDEX の Full-Text Indexes と Spatial Indexes）。
+ * どれも MySQL 8.4.13 で確かめた
+ */
+function indexKindError(table: DdlCreateTable): string | undefined {
+  for (const index of table.indexes) {
+    if (index.kind !== 'FULLTEXT' && index.kind !== 'SPATIAL') continue;
+    for (const part of index.parts) {
+      const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+      if (!column) continue;
+      if (index.kind === 'FULLTEXT') {
+        const text = column.type.textual && column.type.name !== 'ENUM' && column.type.name !== 'SET' && column.type.charset !== 'binary';
+        if (!text) {
+          return `全文索引に入れられるのは CHAR・VARCHAR・TEXT の列だけなので、列 ${column.name} で MySQL はエラーにします（ERROR 1283）。`;
+        }
+      } else if (!SPATIAL_TYPES.has(column.type.name)) {
+        return `空間索引に入れられるのは GEOMETRY などの位置の型の列だけなので、列 ${column.name} で MySQL はエラーにします（ERROR 1687）。`;
+      } else if (column.nullable !== false) {
+        return `空間索引の列は NOT NULL でなければならないので、列 ${column.name} で MySQL はエラーにします（ERROR 1252）。`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 生成列と CHECK 制約の式の誤り（15.1.20.8 CREATE TABLE and Generated Columns、15.1.20.6 CHECK Constraints）。
+ * どれも MySQL 8.4.13 で確かめた
+ */
+function expressionError(table: DdlCreateTable): string | undefined {
+  const names = table.columns.map((column) => column.name);
+  const autoColumns = table.columns.filter((column) => column.autoIncrement || column.type.name === 'SERIAL' || column.serialDefaultValue);
+  for (const [i, column] of table.columns.entries()) {
+    if (!column.generated) continue;
+    if (column.default) return `生成列 ${column.name} には DEFAULT を書けないので、MySQL はエラーにします（ERROR 1221）。`;
+    for (const used of columnsInExpr(column.generated.expr, names)) {
+      const at = columnIndex(table, used);
+      const target = table.columns[at]!;
+      if (target.generated && at >= i) {
+        return `生成列 ${column.name} の式が、${at === i ? '自分自身' : `あとに書いた生成列 ${target.name}`}を使っているので、MySQL はエラーにします（ERROR 3107）。`;
+      }
+      if (autoColumns.includes(target)) {
+        return `生成列 ${column.name} の式が AUTO_INCREMENT の列 ${target.name} を使っているので、MySQL はエラーにします（ERROR 3109）。`;
+      }
+    }
+  }
+  for (const check of table.checks) {
+    const auto = checkColumns(check, names).find((name) => autoColumns.some((column) => sameName(column.name, name)));
+    if (auto) {
+      return `CHECK 制約${check.name ? ` ${check.name}` : ''}が AUTO_INCREMENT の列 ${auto} を使っているので、MySQL はエラーにします（ERROR 3818）。`;
+    }
+  }
+  return undefined;
+}
+
+function autoIncrementError(table: DdlCreateTable): string | undefined {
   // SERIAL と SERIAL DEFAULT VALUE は、AUTO_INCREMENT と UNIQUE の索引を兼ねる
   const serial = (column: DdlColumn) => column.type.name === 'SERIAL' || column.serialDefaultValue;
   const autoColumns = table.columns.filter((column) => column.autoIncrement || serial(column));

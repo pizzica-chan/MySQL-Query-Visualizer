@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DDL_SAMPLE_SQL, parseDdl } from './ddl-parser';
 import { applyDdlStatements, indexName, type DdlTableState } from './ddl-schema';
-import { DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
+import { DDL_ERROR_SAMPLES, DDL_NO_ERROR_SAMPLES, DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
 
 function schemaOf(sql: string) {
   const script = parseDdl(sql);
@@ -329,6 +329,25 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       'CREATE TABLE z (a SERIAL)',
     ])('%s はエラーにならない', (sql) => {
       expect(definitionOf(sql)).toBe('');
+    });
+
+    // fixtures/ddl-samples.ts の DDL_ERROR_SAMPLES。本物の MySQL でも同じエラーになることを mysql-real.verify.test.ts が確かめる
+    it.each(DDL_ERROR_SAMPLES.map(({ sql, code }) => [sql, code]))('%s は ERROR %s', (sql, code) => {
+      const { script, schema } = schemaOf(sql);
+      const last = script.statements[script.statements.length - 1]!;
+      const problems = schema.problems.get(last) ?? [];
+      expect(problems.filter((p) => p.fails).map((p) => p.message).join('\n')).toContain(`ERROR ${code}`);
+    });
+
+    it.each(DDL_NO_ERROR_SAMPLES)('%s は、どの文もエラーにならない', (sql) => {
+      const { schema } = schemaOf(sql);
+      expect([...schema.problems.values()].flat().filter((p) => p.fails)).toEqual([]);
+    });
+
+    it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
+      const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
+      const live = schema.tables.filter((s) => !s.droppedBy);
+      expect(live.map((s) => [s.table.temporary, columnsOf(s)])).toEqual([[false, ['a', 'c']]]);
     });
 
     it('エラーになる ALTER TABLE は表の定義に当てず、当てなかったことを書く', () => {
