@@ -145,11 +145,16 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         tables.push(state);
         const error =
           (state.known ? definitionError(state.table) : undefined) ??
+          constraintNameError(state, tables) ??
+          foreignKeyParentError(state, tables, state.table.foreignKeys) ??
           foreignKeyTypeError(state, tables, { foreignKeys: state.table.foreignKeys, columns: [] });
         if (error) {
           tables.pop();
           problems.set(statement, [{ message: error, fails: true }]);
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
+        } else {
+          const warnings = foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys);
+          if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
         break;
       }
@@ -172,14 +177,22 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           error ??= actionError(state, action, tables);
           applyAlterAction(state, action, tables);
         }
+        const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
         if (state.known) error ??= definitionError(state.table);
+        error ??= constraintNameError(state, tables);
+        error ??= foreignKeyParentError(state, tables, addedForeignKeys);
         error ??= foreignKeyTypeError(state, tables, {
-          foreignKeys: state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f)),
+          foreignKeys: addedForeignKeys,
           columns: statement.actions.flatMap((a) => (a.kind === 'changeColumn' || a.kind === 'modifyColumn' ? [a.column.name] : [])),
         });
-        if (error) failed(statement, error, snapshot);
-        else ensureForeignKeyIndexes(state);
+        if (error) {
+          failed(statement, error, snapshot);
+        } else {
+          ensureForeignKeyIndexes(state);
+          const warnings = foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys);
+          if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
+        }
         break;
       }
       case 'createIndex': {
@@ -784,6 +797,92 @@ function typeMismatch(child: DdlColumn, parent: DdlColumn): string | undefined {
  * 外部キーの列と参照先の列の型が合わないとき、MySQL はエラーにする（ERROR 3780。foreign_key_checks を 0 にしてもエラーになる）。
  * 調べるのは、この文で足した外部キーと、この文で書き直した列を使う外部キーだけ
  */
+/**
+ * 外部キーと CHECK 制約の名前はデータベースの中でほかの表と重なってはいけない（MySQL が付けた名前も含む。
+ * 大文字と小文字は区別しない）。一時表の制約の名前は重なってよい。どれも MySQL 8.4.13 で確かめた
+ */
+function constraintNameError(state: DdlTableState, tables: readonly DdlTableState[]): string | undefined {
+  if (state.table.temporary) return undefined;
+  const others = tables.filter((other) => other !== state && !other.droppedBy && !other.table.temporary);
+  for (const foreignKey of state.table.foreignKeys) {
+    const owner = others.find((other) => other.table.foreignKeys.some((f) => sameName(f.constraintName, foreignKey.constraintName)));
+    if (owner) {
+      return `外部キーの名前 ${foreignKey.constraintName} は表 ${tableName(owner.table.table)} で使っているので、MySQL はエラーにします（ERROR 1826）。外部キーの名前は、データベースの中で重ならないようにします。`;
+    }
+  }
+  for (const check of state.table.checks) {
+    const owner = others.find((other) => other.table.checks.some((c) => sameName(c.name, check.name)));
+    if (owner) {
+      return `CHECK 制約の名前 ${check.name} は表 ${tableName(owner.table.table)} で使っているので、MySQL はエラーにします（ERROR 3822）。CHECK 制約の名前は、データベースの中で重ならないようにします。`;
+    }
+  }
+  return undefined;
+}
+
+/** 外部キーが参照する表。この SQL で作っていなければ undefined */
+function parentOf(state: DdlTableState, tables: readonly DdlTableState[], foreignKey: DdlForeignKey): DdlTableState | undefined {
+  if (sameTable(state.table.table, foreignKey.reference.table)) return state;
+  return tables.find((t) => !t.droppedBy && !t.table.temporary && sameTable(t.table.table, foreignKey.reference.table));
+}
+
+/** index の最初の列が columns とちょうど同じ並びか（長さを付けた列は数えない）。exact なら列の数も同じ */
+function indexStartsWith(index: DdlIndex, columns: readonly string[], exact: boolean): boolean {
+  if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') return false;
+  if (exact ? index.parts.length !== columns.length : index.parts.length < columns.length) return false;
+  return columns.every((column, i) => index.parts[i]!.length === undefined && sameName(index.parts[i]!.column, column));
+}
+
+/**
+ * 参照先の表に無い列を参照する外部キーと、参照先の列から始まる索引が参照先の表に無い外部キー。
+ * どちらも foreign_key_checks を 0 にしても、restrict_fk_on_non_standard_key を OFF にしてもエラーになる（MySQL 8.4.13 で確かめた）
+ */
+function foreignKeyParentError(
+  state: DdlTableState,
+  tables: readonly DdlTableState[],
+  foreignKeys: readonly DdlForeignKey[],
+): string | undefined {
+  for (const foreignKey of foreignKeys) {
+    const parent = parentOf(state, tables, foreignKey);
+    if (!parent?.known) continue;
+    const missing = foreignKey.reference.columns.find((column) => columnIndex(parent.table, column) < 0);
+    if (missing) {
+      return `外部キー ${foreignKey.constraintName} が参照する列 ${missing} は、表 ${tableName(parent.table.table)} に無いので、MySQL はエラーにします（ERROR 3734）。`;
+    }
+    const columns = foreignKey.reference.columns;
+    if (columns.length > 0 && !parent.table.indexes.some((index) => indexStartsWith(index, columns, false))) {
+      return `外部キー ${foreignKey.constraintName} が参照する表 ${tableName(parent.table.table)} に、列 ${columns.join(', ')} から始まる索引が無いので、MySQL はエラーにします（既定の設定では ERROR 6125、restrict_fk_on_non_standard_key が OFF なら ERROR 1822）。`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 参照先の列が主キーか一意索引の列とちょうど同じ並びでない外部キー。MySQL 8.4 の既定
+ * （restrict_fk_on_non_standard_key が ON）ではエラーになる（ERROR 6125。MySQL 8.4.13 で確かめた）。
+ * その設定を OFF にすると作れるので、エラーとは決めず、注意として伝える
+ */
+function foreignKeyUniqueKeyWarnings(
+  state: DdlTableState,
+  tables: readonly DdlTableState[],
+  foreignKeys: readonly DdlForeignKey[],
+): string[] {
+  const warnings: string[] = [];
+  for (const foreignKey of foreignKeys) {
+    const parent = parentOf(state, tables, foreignKey);
+    const columns = foreignKey.reference.columns;
+    if (!parent?.known || columns.length === 0) continue;
+    const unique = parent.table.indexes.some(
+      (index) => (index.kind === 'PRIMARY' || index.kind === 'UNIQUE') && indexStartsWith(index, columns, true),
+    );
+    if (!unique) {
+      warnings.push(
+        `外部キー ${foreignKey.constraintName} が参照する表 ${tableName(parent.table.table)} の列 ${columns.join(', ')} は、主キーや一意索引の列と同じ並びではないので、MySQL 8.4 の既定の設定ではエラーになります（ERROR 6125）。restrict_fk_on_non_standard_key を OFF にすると作れます。`,
+      );
+    }
+  }
+  return warnings;
+}
+
 function foreignKeyTypeError(
   state: DdlTableState,
   tables: readonly DdlTableState[],

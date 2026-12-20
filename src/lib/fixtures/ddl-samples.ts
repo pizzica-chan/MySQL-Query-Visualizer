@@ -344,6 +344,25 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, b INT AS (a + 1))', code: '3109' },
   { sql: 'CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY, CHECK (a > 0))', code: '3818' },
   { sql: 'CREATE TABLE z (id SERIAL, CHECK (id > 0))', code: '3818' },
+  // 制約の名前はデータベースの中でほかの表と重なってはいけない
+  {
+    sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, CONSTRAINT f FOREIGN KEY (a) REFERENCES z (id)); CREATE TABLE x (a INT, CONSTRAINT F FOREIGN KEY (a) REFERENCES z (id))',
+    code: '1826',
+  },
+  {
+    sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (id)); CREATE TABLE x (a INT, CONSTRAINT y_ibfk_1 FOREIGN KEY (a) REFERENCES z (id))',
+    code: '1826',
+  },
+  { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); CREATE TABLE y (a INT, CONSTRAINT C CHECK (a > 0))', code: '3822' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (a > 0)); CREATE TABLE y (a INT, CONSTRAINT z_chk_1 CHECK (a > 0))', code: '3822' },
+  { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); CREATE TABLE y (b INT); ALTER TABLE y ADD CONSTRAINT c CHECK (b > 0)', code: '3822' },
+  // 外部キーが参照する列
+  { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (nothere))', code: '3734' },
+  { sql: 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT); ALTER TABLE y ADD FOREIGN KEY (a) REFERENCES z (nothere)', code: '3734' },
+  // 参照先の列から始まる索引が無い（restrict_fk_on_non_standard_key を OFF にしても ERROR 1822 になる）
+  { sql: 'CREATE TABLE z (a INT, b INT); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))', code: '6125' },
+  { sql: 'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b)); CREATE TABLE y (x INT, w INT, FOREIGN KEY (x, w) REFERENCES z (b, a))', code: '6125' },
+  { sql: 'CREATE TABLE z (a VARCHAR(20), UNIQUE (a(5))); CREATE TABLE y (x VARCHAR(20), FOREIGN KEY (x) REFERENCES z (a))', code: '6125' },
 ];
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
@@ -366,4 +385,20 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); CREATE TABLE y (a INT)',
   'CREATE TEMPORARY TABLE z (a INT); CREATE TABLE z (b INT); ALTER TABLE z ADD c INT',
   'CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT',
+  'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); DROP TABLE z; CREATE TABLE y (a INT, CONSTRAINT c CHECK (a > 0))',
+  'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); CREATE TEMPORARY TABLE y (a INT, CONSTRAINT c CHECK (a > 0))',
+  'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); CREATE TABLE y LIKE z',
+  'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b)); CREATE TABLE y (x INT, w INT, FOREIGN KEY (x, w) REFERENCES z (a, b))',
+  'CREATE TABLE z (a INT, b INT, UNIQUE (a, b)); CREATE TABLE y (x INT, w INT, FOREIGN KEY (x, w) REFERENCES z (a, b))',
+  'CREATE TABLE z (a INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES z (a))',
+];
+
+/**
+ * MySQL 8.4 の既定の設定（restrict_fk_on_non_standard_key が ON）でエラーになる外部キー。
+ * 設定で作れるようになるので、このツールはエラーとは決めずに注意を出す（ERROR 6125）
+ */
+export const DDL_NON_STANDARD_KEY_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT, b INT, PRIMARY KEY (a, b)); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))',
+  'CREATE TABLE z (a INT, KEY (a)); CREATE TABLE y (x INT, FOREIGN KEY (x) REFERENCES z (a))',
+  'CREATE TABLE z (a INT, KEY (a)); CREATE TABLE y (x INT); ALTER TABLE y ADD FOREIGN KEY (x) REFERENCES z (a)',
 ];
