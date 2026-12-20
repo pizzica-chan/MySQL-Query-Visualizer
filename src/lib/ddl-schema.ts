@@ -199,6 +199,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         makePrimaryKeyNotNull(state, statement);
         pruneForeignKeyIndexes(state.table);
         const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
+        error ??= positionError(state, statement, columnsBefore);
         error ??= generatedDependencyError(state, columnsBefore);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
         if (state.known) error ??= definitionError(state.table);
@@ -371,6 +372,27 @@ function makePrimaryKeyNotNull(state: DdlTableState, statement: DdlAlterTable): 
     state.table.columns[at] = notNull;
     mark(state, notNull, state.changes.get(column)?.kind ?? 'changed', statement.sourceSpan);
   }
+}
+
+/**
+ * AFTER に書いた列が同じ文で消すか名前を変える列か、動かす列そのもの。MySQL は AFTER の列を文のあとの表で探すので、
+ * エラーにする（MySQL 8.4.13 で確かめた。前の変更で足した列や名前を変えたあとの列は使える）
+ */
+function positionError(state: DdlTableState, statement: DdlAlterTable, columnsBefore: readonly DdlColumn[]): string | undefined {
+  for (const action of statement.actions) {
+    if (action.kind !== 'addColumn' && action.kind !== 'changeColumn' && action.kind !== 'modifyColumn') continue;
+    const after = action.position && 'after' in action.position ? action.position.after.name : undefined;
+    if (after === undefined) continue;
+    const moved = action.kind === 'changeColumn' ? action.oldName.name : action.kind === 'modifyColumn' ? action.column.name : undefined;
+    if (moved !== undefined && sameName(moved, after)) {
+      return `列 ${after} は自分自身の後ろ（AFTER ${after}）には動かせないので、MySQL はエラーにします（ERROR 1054）。`;
+    }
+    const existedBefore = columnsBefore.some((column) => sameName(column.name, after));
+    if (existedBefore && columnIndex(state.table, after) < 0) {
+      return `AFTER に書いた列 ${after} は、同じ文で消すか名前を変えるので、MySQL はエラーにします（ERROR 1054）。`;
+    }
+  }
+  return undefined;
 }
 
 /**
