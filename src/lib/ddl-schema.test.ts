@@ -372,6 +372,15 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problemsOf('CREATE TABLE z (a VARCHAR(700), UNIQUE (a))')).toEqual([]);
     });
 
+    it('InnoDB の ROW_FORMAT=FIXED は、innodb_strict_mode で変わるので注意する', () => {
+      const problemsOf = (sql: string) => [...schemaOf(sql).schema.problems.values()].flat();
+      const expected = [[false, true]];
+      const check = (sql: string) => problemsOf(sql).map((p) => [p.fails, p.message.includes('ERROR 1031')]);
+      expect(check('CREATE TABLE z (a INT) ROW_FORMAT=FIXED')).toEqual(expected);
+      expect(check('CREATE TABLE z (a INT); ALTER TABLE z ROW_FORMAT=FIXED')).toEqual(expected);
+      expect(check('CREATE TABLE z (a INT) ENGINE=MyISAM ROW_FORMAT=FIXED')).toEqual([]);
+    });
+
     it('外部キーに MySQL が付ける名前の番号は、同じ文で消した外部キーの番号の次から付ける', () => {
       // MySQL 8.4.13 の SHOW CREATE TABLE と同じ: 同じ文で消すと c_ibfk_3、別の文で消すと c_ibfk_1 を使い直す
       const base = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT, b INT, FOREIGN KEY (pid) REFERENCES p (id), FOREIGN KEY (b) REFERENCES p (id));';

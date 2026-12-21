@@ -285,6 +285,19 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(run(' CHARACTER SET latin1')).not.toContain('ERROR');
   });
 
+  it('InnoDB の ROW_FORMAT=FIXED は、innodb_strict_mode が ON ならエラー、OFF なら作れる', () => {
+    ensureMySql();
+    // sql_mode では変わらないが、innodb_strict_mode で変わるので、このツールは注意だけを出す
+    const run = (setting: string) =>
+      docker(
+        ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw'],
+        `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; ${setting}CREATE TABLE z (a INT) ROW_FORMAT=FIXED; DROP DATABASE ddl_check;`,
+      ).stderr;
+    expect(run('')).toContain('ERROR 1031');
+    expect(run("SET sql_mode = ''; ")).toContain('ERROR 1031');
+    expect(run('SET innodb_strict_mode = OFF; ')).not.toContain('ERROR');
+  });
+
   it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
     for (const { sql } of DDL_VALID_SAMPLES) expect(() => parseDdl(sql)).not.toThrow();
     for (const { sql } of DDL_INVALID_SAMPLES) expect(() => parseDdl(sql)).toThrow();

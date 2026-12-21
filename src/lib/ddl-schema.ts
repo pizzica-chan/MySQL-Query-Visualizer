@@ -299,7 +299,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
                 ? [`列 ${a.column.name} は AUTO_INCREMENT なので、MySQL は SET DEFAULT をエラーにはしませんが、既定値を付けません。`]
                 : [],
             ),
-            ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE')) ? engineWarnings(state.table) : []),
+            ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE' || o.name === 'ROW_FORMAT'))
+              ? engineWarnings(state.table)
+              : []),
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
               statement.actions.flatMap((a) =>
@@ -1097,10 +1099,12 @@ function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number], un
  */
 function keyLengthProblems(table: DdlCreateTable): { message: string; fails: boolean; index: DdlIndex; bytes: number; limit: number }[] {
   const option = (name: string) => table.options.find((o) => o.name === name)?.value.toUpperCase();
-  const engine = option('ENGINE');
-  if (engine !== undefined && engine !== 'INNODB') return [];
+  const engine = otherEngine(table)?.toUpperCase();
   const rowFormat = option('ROW_FORMAT');
-  const limit = rowFormat === 'COMPACT' || rowFormat === 'REDUNDANT' ? 767 : 3072;
+  // MyISAM は 1000 バイト、MEMORY は 3072 バイト（MySQL 8.4.13 で確かめた）。ほかのエンジンは調べない
+  const limit =
+    engine === 'MYISAM' ? 1000 : engine === 'MEMORY' || engine === 'HEAP' ? 3072 : engine !== undefined ? undefined : rowFormat === 'COMPACT' || rowFormat === 'REDUNDANT' ? 767 : 3072;
+  if (limit === undefined) return [];
   const problems: { message: string; fails: boolean; index: DdlIndex; bytes: number; limit: number }[] = [];
   for (const index of table.indexes) {
     if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') continue;
@@ -1543,8 +1547,17 @@ function autoIncrementError(table: DdlCreateTable): string | undefined {
     return `AUTO_INCREMENT の列は 1 つの表に 1 つだけなので、MySQL はエラーにします（ERROR 1075）。`;
   }
   const auto = autoColumns[0];
-  if (auto && !serial(auto) && !table.indexes.some((index) => sameName(index.parts[0]?.column, auto.name))) {
-    return `AUTO_INCREMENT の列 ${auto.name} が、どの索引の最初の列にもなっていないので、MySQL はエラーにします（ERROR 1075）。`;
+  // MyISAM・BLACKHOLE・MERGE の表では、索引の 2 つ目以降の列でもよい（MySQL 8.4.13 で確かめた）
+  const anyPosition = ['MYISAM', 'BLACKHOLE', 'MERGE', 'MRG_MYISAM', 'MRG_MERGE'].includes(otherEngine(table)?.toUpperCase() ?? '');
+  if (auto && !serial(auto)) {
+    const indexed = table.indexes.some((index) =>
+      anyPosition ? index.parts.some((part) => sameName(part.column, auto.name)) : sameName(index.parts[0]?.column, auto.name),
+    );
+    if (!indexed) {
+      return anyPosition
+        ? `AUTO_INCREMENT の列 ${auto.name} が、どの索引にも入っていないので、MySQL はエラーにします（ERROR 1075）。`
+        : `AUTO_INCREMENT の列 ${auto.name} が、どの索引の最初の列にもなっていないので、MySQL はエラーにします（ERROR 1075）。`;
+    }
   }
   for (const column of table.columns) {
     if (column.default?.kind === 'literal' && NO_LITERAL_DEFAULT_TYPES.has(column.type.name)) {
@@ -2702,6 +2715,13 @@ const DISABLED_ENGINES = new Set(['FEDERATED', 'NDB', 'NDBCLUSTER', 'NDBINFO', '
 
 function engineWarnings(table: DdlCreateTable): string[] {
   const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
+  // InnoDB の表は ROW_FORMAT=FIXED にできない（innodb_strict_mode が OFF なら DYNAMIC で作った。MySQL 8.4.13 で確かめた）
+  const rowFormat = table.options.find((o) => o.name === 'ROW_FORMAT')?.value;
+  if (rowFormat?.toUpperCase() === 'FIXED' && (engine === undefined || ['INNODB', 'INNOBASE'].includes(engine.toUpperCase()))) {
+    return [
+      'InnoDB の表には ROW_FORMAT=FIXED を使えないので、既定の設定（innodb_strict_mode が ON）では MySQL がエラーにします（ERROR 1031）。innodb_strict_mode が OFF なら、注意を出して ROW_FORMAT=DYNAMIC で作ります。',
+    ];
+  }
   if (engine === undefined) return [];
   if (DISABLED_ENGINES.has(engine.toUpperCase())) {
     return [
@@ -2754,6 +2774,13 @@ function engineError(table: DdlCreateTable): string | undefined {
   };
   const autoIncrement = (column: DdlColumn) => column.autoIncrement || column.type.name === 'SERIAL' || column.serialDefaultValue;
   const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+  // 降順の索引を作れるのは InnoDB だけ（MySQL 8.4.13 で、MyISAM・MEMORY・BLACKHOLE・ARCHIVE がエラーにした）
+  const descending = table.indexes.find((index) => index.parts.some((part) => part.order === 'DESC'));
+  const descendingError = () => {
+    if (!descending) return undefined;
+    const label = descending.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(descending)} `;
+    return `${where}には降順（DESC）の索引を作れないので、${label}があると、MySQL はエラーにします（ERROR 1178）。`;
+  };
   const notNull = (column: DdlColumn) =>
     column.nullable === false || autoIncrement(column) || primary?.parts.some((part) => part.column !== undefined && sameName(part.column, column.name));
   switch (upper) {
@@ -2764,6 +2791,7 @@ function engineError(table: DdlCreateTable): string | undefined {
         spatialError() ??
         (lob && `${where}には TEXT・BLOB・JSON の列を作れないので、列 ${lob.name} があると、MySQL はエラーにします（ERROR 1163）。`) ??
         indexError({ fulltext: true, virtual: true }) ??
+        descendingError() ??
         generatedError()
       );
     }
@@ -2790,7 +2818,7 @@ function engineError(table: DdlCreateTable): string | undefined {
       if (index && nullable) {
         return `${where}の索引には NULL を許す列を入れられないので、列 ${nullable.name} に NOT NULL を書かないと、MySQL はエラーにします（ERROR 1121）。`;
       }
-      const generatedProblem = generatedError();
+      const generatedProblem = descendingError() ?? generatedError();
       if (generatedProblem) return generatedProblem;
       const onlyAutoIncrement =
         index?.parts.length === 1 && index.parts[0]!.column !== undefined && table.columns.some((column) => autoIncrement(column) && sameName(column.name, index.parts[0]!.column!));
@@ -2802,9 +2830,9 @@ function engineError(table: DdlCreateTable): string | undefined {
       return undefined;
     }
     case 'BLACKHOLE':
-      return indexError({ spatial: true, virtual: true }) ?? generatedError();
+      return indexError({ spatial: true, virtual: true }) ?? descendingError() ?? generatedError();
     case 'MYISAM':
-      return indexError({ virtual: true });
+      return indexError({ virtual: true }) ?? descendingError();
     default:
       return merge ? generatedError() : undefined;
   }
