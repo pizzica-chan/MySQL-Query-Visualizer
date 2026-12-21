@@ -781,6 +781,18 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
       return noColumn(action.column.name) ?? afterError(action.position) ?? storedStatusError(table, action.column.name, action.column);
     case 'renameIndex':
       return findIndex(table, action.oldName.name) ? undefined : `索引 ${action.oldName.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
+    case 'alterCheck': {
+      // ALTER CHECK は CHECK 制約だけ、ALTER CONSTRAINT は CHECK 制約のほか、主キー・一意索引・外部キーの名前も探すが、
+      // それらの ENFORCED は変えられない（MySQL 8.4.13 で確かめた）
+      if (table.checks.some((check) => sameName(check.name, action.name.name))) return undefined;
+      if (!action.constraint) return `CHECK 制約 ${action.name.name} は${where}無いので、MySQL はエラーにします（ERROR 3821）。`;
+      const other =
+        table.foreignKeys.some((f) => sameName(f.constraintName, action.name.name)) ||
+        ['PRIMARY', 'UNIQUE'].includes(findIndex(table, action.name.name)?.kind ?? '');
+      return other
+        ? `制約 ${action.name.name} は主キー・一意索引・外部キーなので、ENFORCED を変えられず、MySQL はエラーにします（ERROR 3941）。`
+        : `制約 ${action.name.name} は${where}無いので、MySQL はエラーにします（ERROR 3940）。`;
+    }
     case 'setIndexVisibility':
       return findIndex(table, action.index.name) ? undefined : `索引 ${action.index.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
     case 'orderBy': {
@@ -902,6 +914,13 @@ function foreignKeyColumnError(table: DdlCreateTable): string | undefined {
     }
   }
   return undefined;
+}
+
+/** CURRENT_TIMESTAMP(3) などの秒の小数の桁。括弧を書かなければ 0。日時の関数でなければ undefined */
+function functionDigits(text: string): number | undefined {
+  const m = /^\s*(?:CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)\s*(?:\(\s*(\d*)\s*\))?\s*$/i.exec(text);
+  if (!m) return undefined;
+  return m[1] ? Number(m[1]) : 0;
 }
 
 /** 名前の長さの上限（11.2.1 Identifier Length Limits。文字の数で数える） */
@@ -1050,6 +1069,13 @@ function typeError(table: DdlCreateTable): string | undefined {
     if (['CHAR', 'CHARACTER', 'NCHAR', 'BINARY'].includes(type.name) && first !== undefined && first > 255) {
       return `${type.name} の長さは 255 までなので、${where}（ERROR 1074）。`;
     }
+    // YEAR に書ける表示幅は 4 だけ（13.2.4 The YEAR Type。MySQL 8.4.13 で確かめた）
+    if (type.name === 'YEAR' && first !== undefined && first !== 4) return `YEAR に書ける幅は 4 だけなので、${where}（ERROR 1818）。`;
+    if (BLOB_TEXT_TYPES.has(type.name) && first !== undefined && first > 4294967295) {
+      return `${type.name} の長さは 4294967295 までなので、${where}（ERROR 1439）。`;
+    }
+    const comma = type.name === 'SET' ? type.values?.find((value) => value.includes(',')) : undefined;
+    if (comma !== undefined) return `SET の値 '${comma}' にカンマがあるので、${where}（ERROR 1367）。SET の値はカンマで区切って入れるためです。`;
     if (DECIMAL_TYPES.has(type.name) || (FLOAT_TYPES.has(type.name) && second !== undefined)) {
       if (DECIMAL_TYPES.has(type.name) && first !== undefined && first > 65) {
         return `${type.name} の全体の桁数は 65 までなので、${where}（ERROR 1426）。`;
@@ -1196,8 +1222,14 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
       warnings.push(`列 ${column.name} のコメントが ${MAX_COLUMN_COMMENT} 文字を超えるので、${inDefaultMode}（ERROR 1629）。厳格モードでなければ、切り詰めて作ります。`);
     }
     if ((type.name === 'ENUM' || type.name === 'SET') && type.values) {
+      // 後ろの空白は除いて比べる。照合順序が _ci と分かるときは大文字と小文字も区別しない（MySQL 8.4.13 で確かめた）
+      const collation = column.collate?.toLowerCase() ?? (columnCharset(column) ? DEFAULT_COLLATIONS[columnCharset(column)!] : undefined);
+      const key = (value: string) => {
+        const trimmed = value.replace(/ +$/, '');
+        return collation?.endsWith('_ci') ? trimmed.toLowerCase() : trimmed;
+      };
       const values = type.values;
-      const twice = values.find((value, i) => values.indexOf(value) !== i);
+      const twice = values.find((value, i) => values.findIndex((other) => key(other) === key(value)) !== i);
       if (twice !== undefined) {
         warnings.push(`列 ${column.name} の ${type.name} に値 '${twice}' が 2 つあるので、${inDefaultMode}（ERROR 1291）。`);
       }
@@ -1313,6 +1345,8 @@ function expressionError(table: DdlCreateTable): string | undefined {
   for (const [i, column] of table.columns.entries()) {
     if (!column.generated) continue;
     if (column.default) return `生成列 ${column.name} には DEFAULT を書けないので、MySQL はエラーにします（ERROR 1221）。`;
+    if (column.autoIncrement) return `生成列 ${column.name} には AUTO_INCREMENT を書けないので、MySQL はエラーにします（ERROR 1221）。`;
+    if (column.onUpdate) return `生成列 ${column.name} には ON UPDATE を書けないので、MySQL はエラーにします（ERROR 1221）。`;
     const disallowed = disallowedInGenerated(column.generated.expr);
     if (disallowed) return `生成列 ${column.name} の式に${disallowed}`;
     const unknown = unknownColumnInExpr(column.generated.expr, names);
@@ -1363,6 +1397,9 @@ function expressionError(table: DdlCreateTable): string | undefined {
     if (unknown) {
       return `CHECK 制約${check.name ? ` ${check.name}` : ''}が、表に無い列 ${unknown} を使っているので、MySQL はエラーにします（ERROR 3820）。`;
     }
+    if (nonBooleanExpr(check.expr, names)) {
+      return `CHECK 制約${check.name ? ` ${check.name}` : ''}の式が真偽の値ではない（列・値・計算だけ）ので、MySQL はエラーにします（ERROR 3812）。`;
+    }
     const auto = checkColumns(check, names).find((name) => autoColumns.some((column) => sameName(column.name, name)));
     if (auto) {
       return `CHECK 制約${check.name ? ` ${check.name}` : ''}が AUTO_INCREMENT の列 ${auto} を使っているので、MySQL はエラーにします（ERROR 3818）。`;
@@ -1396,6 +1433,19 @@ function autoIncrementError(table: DdlCreateTable): string | undefined {
     }
     if (column.onUpdate && !['TIMESTAMP', 'DATETIME'].includes(column.type.name)) {
       return `ON UPDATE は TIMESTAMP と DATETIME の列にしか書けないので、列 ${column.name} で MySQL はエラーにします（ERROR 1294）。`;
+    }
+    // CURRENT_TIMESTAMP などの秒の小数の桁は、列の桁と同じでなければならない（13.2.5 Automatic Initialization and Updating
+    // for TIMESTAMP and DATETIME。MySQL 8.4.13 で確かめた）
+    if (['TIMESTAMP', 'DATETIME'].includes(column.type.name)) {
+      const digits = Number(column.type.params[0] ?? 0);
+      const defaultDigits = column.default?.kind === 'function' ? functionDigits(column.default.text) : undefined;
+      if (defaultDigits !== undefined && defaultDigits !== digits) {
+        return `列 ${column.name} の DEFAULT ${column.default!.text} の秒の小数の桁が、列の桁 ${digits} と違うので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+      const updateDigits = column.onUpdate?.kind === 'function' ? functionDigits(column.onUpdate.text) : undefined;
+      if (updateDigits !== undefined && updateDigits !== digits) {
+        return `列 ${column.name} の ON UPDATE ${column.onUpdate!.text} の秒の小数の桁が、列の桁 ${digits} と違うので、MySQL はエラーにします（ERROR 1294）。`;
+      }
     }
   }
   for (const index of table.indexes) {
@@ -2586,6 +2636,24 @@ function withIndex(table: DdlCreateTable, index: DdlIndex): DdlCreateTable {
   const copy = { ...table, indexes: [...table.indexes, index] };
   pruneForeignKeyIndexes(copy);
   return copy;
+}
+
+/**
+ * 式が列・値・NULL と四則の計算だけでできていて、真偽の値にならないか（CHECK (a)・CHECK (a + 1) など。ERROR 3812）。
+ * 比較・論理の演算子や関数の呼び出しがあるときと、読み方の分からない語があるときは、真偽の値かもしれないので false
+ * （MySQL 8.4.13 で確かめた。関数の呼び出しは、ABS(a) のようにエラーになるものもあるが、見分けないので調べない）
+ */
+function nonBooleanExpr(expr: string, columnNames: readonly string[]): boolean {
+  const tokens = lexTokens(expr);
+  if (tokens.length === 0) return false;
+  return tokens.every((token, i) => {
+    if (token.kind === 'number' || token.kind === 'string') return true;
+    if (token.kind === 'punct') return ['+', '-', '*', '/', '%', '(', ')'].includes(token.text);
+    if (token.kind === 'word' && ['NULL', 'DIV', 'MOD'].includes(token.upper)) return true;
+    const next = tokens[i + 1];
+    if (next?.kind === 'punct' && next.text === '(') return false;
+    return (token.kind === 'word' || token.kind === 'quoted') && columnNames.some((name) => sameName(name, token.value));
+  });
 }
 
 /** 式を字句に分ける。読めなければ空 */

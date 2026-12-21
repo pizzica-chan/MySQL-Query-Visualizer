@@ -288,6 +288,29 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); ALTER TABLE z ALTER CHECK x NOT ENFORCED', code: '3821' },
+  { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); ALTER TABLE z ALTER CONSTRAINT x NOT ENFORCED', code: '3940' },
+  { sql: 'CREATE TABLE z (a INT, UNIQUE KEY u (a)); ALTER TABLE z ALTER CONSTRAINT u NOT ENFORCED', code: '3941' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); ALTER TABLE z ALTER CONSTRAINT `PRIMARY` NOT ENFORCED', code: '3941' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (a))', code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, CHECK ((a)))', code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (1))', code: '3812' },
+  { sql: "CREATE TABLE z (a INT, CHECK ('x'))", code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (NULL))', code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (a * 2 - 1))', code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, CHECK (a DIV 2))', code: '3812' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a) VIRTUAL AUTO_INCREMENT)', code: '1221' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a) STORED AUTO_INCREMENT)', code: '1221' },
+  { sql: 'CREATE TABLE z (a TIMESTAMP, b TIMESTAMP AS (a) ON UPDATE CURRENT_TIMESTAMP)', code: '1221' },
+  { sql: 'CREATE TABLE z (a YEAR(2))', code: '1818' },
+  { sql: 'CREATE TABLE z (a YEAR(3))', code: '1818' },
+  { sql: "CREATE TABLE z (a SET('a,b'))", code: '1367' },
+  { sql: 'CREATE TABLE z (c TEXT(4294967296))', code: '1439' },
+  { sql: 'CREATE TABLE z (c BLOB(4294967296))', code: '1439' },
+  { sql: 'CREATE TABLE z (b DATETIME(3) DEFAULT NOW())', code: '1067' },
+  { sql: 'CREATE TABLE z (b DATETIME DEFAULT NOW(3))', code: '1067' },
+  { sql: 'CREATE TABLE z (b TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP)', code: '1294' },
+  { sql: 'CREATE TABLE z (b TIMESTAMP ON UPDATE NOW(2))', code: '1294' },
   { sql: 'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a DESC))', code: '1221' },
   { sql: 'CREATE TABLE z (a VARCHAR(10)); ALTER TABLE z ADD FULLTEXT (a ASC)', code: '1221' },
   { sql: 'CREATE TABLE z (a POINT NOT NULL, SPATIAL KEY (a DESC))', code: '1221' },
@@ -580,6 +603,18 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT, CHECK (NOT a))',
+  'CREATE TABLE z (a INT, CHECK (a IS NULL))',
+  'CREATE TABLE z (a INT, CHECK (TRUE))',
+  'CREATE TABLE z (a INT, CHECK (a > 0) NOT ENFORCED, CHECK (a < 10) ENFORCED)',
+  'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); ALTER TABLE z ALTER CONSTRAINT c NOT ENFORCED',
+  'CREATE TABLE z (a INT, CHECK (a > 0)); ALTER TABLE z ALTER CHECK z_chk_1 ENFORCED',
+  'CREATE TABLE z (a YEAR(4))',
+  "CREATE TABLE z (a ENUM('a,b'))",
+  "CREATE TABLE z (a ENUM('a', 'A') COLLATE utf8mb4_bin)",
+  'CREATE TABLE z (a TEXT(100), b BLOB(70000))',
+  'CREATE TABLE z (b DATETIME(6) DEFAULT LOCALTIMESTAMP(6))',
+  'CREATE TABLE z (a DATETIME DEFAULT NOW(), b DATETIME(3) DEFAULT NOW(3) ON UPDATE CURRENT_TIMESTAMP(3))',
   'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a(5)))',
   'CREATE TABLE z (a VARCHAR(10), KEY ((UPPER(a)) DESC))',
   'CREATE TABLE z (a INT, KEY ((a + 1), (a + 1)))',
@@ -728,6 +763,9 @@ export const DDL_NON_STANDARD_KEY_SAMPLES: readonly string[] = [
  * このツールはエラーとは決めずに注意を出す。mysql-real.verify.test.ts が両方の sql_mode で確かめる
  */
 export const DDL_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: "CREATE TABLE z (a SET('a', 'A') CHARSET latin1)", code: '1291' },
+  { sql: "CREATE TABLE z (a ENUM('a ', 'a'))", code: '1291' },
+  { sql: "CREATE TABLE z (a SET('a ', 'a'))", code: '1291' },
   { sql: `CREATE TABLE z (a INT COMMENT '${'x'.repeat(1025)}')`, code: '1629' },
   { sql: `CREATE TABLE z (a INT) COMMENT '${'x'.repeat(2049)}'`, code: '1628' },
   { sql: `CREATE TABLE z (a INT, KEY (a) COMMENT '${'x'.repeat(1025)}')`, code: '1688' },
