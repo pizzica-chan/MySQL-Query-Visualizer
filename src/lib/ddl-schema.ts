@@ -51,6 +51,8 @@ export interface DdlTableState {
    * 問い合わせから列を作るときは知らないので、無い列や索引を使う誤りを調べない
    */
   known: boolean;
+  /** ALTER TABLE でパーティションを足したり消したりしたので、partition の文が今のパーティションと合わないか */
+  partitionEdited?: boolean;
 }
 
 export interface DdlSchema {
@@ -536,6 +538,7 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
   if (state.known) {
     const missing = missingError(state, action);
     if (missing) return missing;
+    if (action.kind === 'partition') return partitionOperationError(state, action);
   }
   const columnNames = table.columns.map((c) => c.name);
   const usedByCheck = (name: string, onlyWithOthers: boolean) =>
@@ -703,6 +706,10 @@ function definitionError(table: DdlCreateTable): string | undefined {
     structureError(table) ??
     typeError(table) ??
     defaultError(table) ??
+    // パーティションに分けた表の全文索引は、列の型より先に調べられる（MySQL 8.4.13 で確かめた）
+    (table.partition && !table.temporary && table.indexes.some((index) => index.kind === 'FULLTEXT')
+      ? 'パーティションに分ける表には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。'
+      : undefined) ??
     indexKindError(table) ??
     expressionError(table) ??
     functionalIndexError(table) ??
@@ -1459,9 +1466,13 @@ function applyAlterAction(
       if (action.operation === 'PARTITION BY') {
         table.partition = { text: action.text, sourceSpan: span };
         mark(state, table.partition, 'changed', span);
+        state.partitionEdited = false;
       } else if (action.operation === 'REMOVE PARTITIONING') {
         delete table.partition;
         state.removed.push({ label: 'パーティション', sourceSpan: span });
+        state.partitionEdited = false;
+      } else if (['ADD PARTITION', 'DROP PARTITION', 'COALESCE PARTITION', 'REORGANIZE PARTITION'].includes(action.operation)) {
+        state.partitionEdited = true;
       }
       return;
     default:
@@ -1744,7 +1755,6 @@ function readPartition(text: string, columnNames: readonly string[]): PartitionI
   let count: bigint | undefined;
   let subcount: bigint | undefined;
   let subpartitioned = false;
-  const partitions: PartitionDefinition[] = [];
   // PARTITIONS n と SUBPARTITION … を読み、パーティションの定義の括弧を探す
   while (i < tokens.length && !punct('(')) {
     if (word('PARTITIONS')) count = countAfter();
@@ -1758,44 +1768,7 @@ function readPartition(text: string, columnNames: readonly string[]): PartitionI
     }
     i += 1;
   }
-  if (punct('(')) {
-    const defsEnd = closing(i);
-    let depth = 0;
-    for (let j = i + 1; j < defsEnd; j += 1) {
-      const token = tokens[j]!;
-      if (token.kind === 'punct' && token.text === '(') depth += 1;
-      if (token.kind === 'punct' && token.text === ')') depth -= 1;
-      // パーティションの定義の中の SUBPARTITION の定義は数えない
-      if (depth !== 0 || token.kind !== 'word' || token.upper !== 'PARTITION') continue;
-      const name = tokens[j + 1];
-      if (!name || (name.kind !== 'word' && name.kind !== 'quoted')) continue;
-      const definition: PartitionDefinition = { name: name.value, clause: undefined, paren: false, values: [] };
-      let k = j + 2;
-      if (tokens[k]?.upper === 'VALUES') {
-        definition.clause = tokens[k + 1]?.upper === 'LESS' ? 'LESS' : 'IN';
-        k += definition.clause === 'LESS' ? 3 : 2;
-        if (tokens[k]?.kind === 'word' && tokens[k]!.upper === 'MAXVALUE') definition.values.push([tokens[k]!]);
-        else if (tokens[k]?.kind === 'punct' && tokens[k]!.text === '(') {
-          definition.paren = true;
-          const valuesEnd = closing(k);
-          // 値は括弧の中のカンマで区切る（LIST COLUMNS の (1, 2) のような組は 1 つの値）
-          let current: DdlToken[] = [];
-          let valueDepth = 0;
-          for (let m = k + 1; m < valuesEnd; m += 1) {
-            const t = tokens[m]!;
-            if (t.kind === 'punct' && t.text === '(') valueDepth += 1;
-            if (t.kind === 'punct' && t.text === ')') valueDepth -= 1;
-            if (valueDepth === 0 && t.kind === 'punct' && t.text === ',') {
-              definition.values.push(current);
-              current = [];
-            } else current.push(t);
-          }
-          if (current.length > 0) definition.values.push(current);
-        }
-      }
-      partitions.push(definition);
-    }
-  }
+  const partitions = punct('(') ? readPartitionDefinitions(text.slice(tokens[i]!.start)) : [];
   return {
     method,
     columnsForm,
@@ -1809,6 +1782,140 @@ function readPartition(text: string, columnNames: readonly string[]): PartitionI
     subcount,
     partitions,
   };
+}
+
+/** tokens の open の開き括弧に対応する閉じ括弧の位置。無ければ -1 */
+function closingParen(tokens: readonly DdlToken[], open: number): number {
+  let depth = 0;
+  for (let j = open; j < tokens.length; j += 1) {
+    if (tokens[j]!.kind !== 'punct') continue;
+    if (tokens[j]!.text === '(') depth += 1;
+    else if (tokens[j]!.text === ')' && (depth -= 1) === 0) return j;
+  }
+  return -1;
+}
+
+/** text の最初の括弧の中の、パーティションの定義（PARTITION p0 VALUES …, …）を読む */
+function readPartitionDefinitions(text: string): PartitionDefinition[] {
+  const tokens = lexTokens(text);
+  const open = tokens.findIndex((t) => t.kind === 'punct' && t.text === '(');
+  if (open < 0) return [];
+  const defsEnd = closingParen(tokens, open);
+  if (defsEnd < 0) return [];
+  const partitions: PartitionDefinition[] = [];
+  let depth = 0;
+  for (let j = open + 1; j < defsEnd; j += 1) {
+    const token = tokens[j]!;
+    if (token.kind === 'punct' && token.text === '(') depth += 1;
+    if (token.kind === 'punct' && token.text === ')') depth -= 1;
+    // パーティションの定義の中の SUBPARTITION の定義は数えない
+    if (depth !== 0 || token.kind !== 'word' || token.upper !== 'PARTITION') continue;
+    const name = tokens[j + 1];
+    if (!name || (name.kind !== 'word' && name.kind !== 'quoted')) continue;
+    const definition: PartitionDefinition = { name: name.value, clause: undefined, paren: false, values: [] };
+    let k = j + 2;
+    if (tokens[k]?.upper === 'VALUES') {
+      definition.clause = tokens[k + 1]?.upper === 'LESS' ? 'LESS' : 'IN';
+      k += definition.clause === 'LESS' ? 3 : 2;
+      if (tokens[k]?.kind === 'word' && tokens[k]!.upper === 'MAXVALUE') definition.values.push([tokens[k]!]);
+      else if (tokens[k]?.kind === 'punct' && tokens[k]!.text === '(') {
+        definition.paren = true;
+        const valuesEnd = closingParen(tokens, k);
+        // 値は括弧の中のカンマで区切る（LIST COLUMNS の (1, 2) のような組は 1 つの値）
+        let current: DdlToken[] = [];
+        let valueDepth = 0;
+        for (let m = k + 1; m < valuesEnd; m += 1) {
+          const t = tokens[m]!;
+          if (t.kind === 'punct' && t.text === '(') valueDepth += 1;
+          if (t.kind === 'punct' && t.text === ')') valueDepth -= 1;
+          if (valueDepth === 0 && t.kind === 'punct' && t.text === ',') {
+            definition.values.push(current);
+            current = [];
+          } else current.push(t);
+        }
+        if (current.length > 0) definition.values.push(current);
+      }
+    }
+    partitions.push(definition);
+  }
+  return partitions;
+}
+
+/** 今のパーティションの名前。定義を書かなかった HASH・KEY は、MySQL が付ける p0、p1、… */
+function partitionNamesOf(info: PartitionInfo): string[] {
+  if (info.partitions.length > 0) return info.partitions.map((p) => p.name);
+  return Array.from({ length: Number(info.count ?? 1n) }, (_, i) => `p${i}`);
+}
+
+/**
+ * パーティションを操作する ALTER TABLE の誤り。どれも MySQL 8.4.13 で確かめた。
+ * ANALYZE・CHECK・OPTIMIZE・REPAIR PARTITION は、誤りを文のエラーにせず結果の行に出すので、ここでは調べない
+ */
+function partitionOperationError(state: DdlTableState, action: Extract<DdlAlterAction, { kind: 'partition' }>): string | undefined {
+  const { operation } = action;
+  if (operation === 'PARTITION BY' || ['ANALYZE PARTITION', 'CHECK PARTITION', 'OPTIMIZE PARTITION', 'REPAIR PARTITION'].includes(operation)) {
+    return undefined;
+  }
+  const { table } = state;
+  if (!table.partition) return `表 ${tableName(table.table)} はパーティションに分けていないので、${operation} は使えず、MySQL はエラーにします（ERROR 1505）。`;
+  // 前の文でパーティションを足したり消したりしたときは、今のパーティションが分からないので調べない
+  if (state.partitionEdited) return undefined;
+  const info = readPartition(table.partition.text, table.columns.map((column) => column.name));
+  if (!info) return undefined;
+  const current = partitionNamesOf(info);
+  const tokens = lexTokens(action.text);
+  // 操作の語の後ろの名前（DROP PARTITION p0, p1 の p0 と p1）。ALL は名前ではない
+  const named = tokens
+    .slice(2)
+    .filter((t) => t.kind === 'word' || t.kind === 'quoted')
+    .map((t) => t.value);
+  const unknownOf = (names: readonly string[]) => names.find((name) => !current.some((n) => sameName(n, name)));
+  const ranged = info.method === 'RANGE' || info.method === 'LIST';
+  const numberAfter = tokens.slice(2).find((t) => t.kind === 'number');
+  switch (operation) {
+    case 'DROP PARTITION': {
+      if (!ranged) return 'DROP PARTITION は RANGE か LIST で分けた表にしか使えないので、MySQL はエラーにします（ERROR 1512）。';
+      // MySQL は名前を調べる前に、書いた名前の数がパーティションの数に届くかを調べる（同じ名前を 2 回書いても 2 つと数える）
+      if (named.length >= current.length) {
+        return 'パーティションをすべて消すことになるので、MySQL はエラーにします（ERROR 1508）。表ごと消すときは DROP TABLE を使います。';
+      }
+      const unknown = unknownOf(named);
+      return unknown ? `パーティション ${unknown} が無いので、MySQL はエラーにします（ERROR 1507）。` : undefined;
+    }
+    case 'COALESCE PARTITION': {
+      if (ranged) return 'COALESCE PARTITION は HASH か KEY で分けた表にしか使えないので、MySQL はエラーにします（ERROR 1509）。';
+      const n = numberAfter && /^\d+$/.test(numberAfter.text) ? BigInt(numberAfter.text) : undefined;
+      if (n === 0n) return 'COALESCE PARTITION には 1 以上の数を書かなければならないので、MySQL はエラーにします（ERROR 1515）。';
+      if (n !== undefined && n >= BigInt(current.length)) {
+        return `パーティションは ${current.length} 個なので、${n} 個減らすとすべて消すことになり、MySQL はエラーにします（ERROR 1508）。`;
+      }
+      return undefined;
+    }
+    case 'ADD PARTITION': {
+      if (tokens[2]?.kind === 'word' && tokens[2].upper === 'PARTITIONS') {
+        if (ranged) return `${info.method} で分けた表には ADD PARTITION PARTITIONS は使えず、パーティションをすべて定義しなければならないので、MySQL はエラーにします（ERROR 1492）。`;
+        if (numberAfter?.text === '0') return 'ADD PARTITION PARTITIONS には 1 以上の数を書かなければならないので、MySQL はエラーにします（ERROR 1514）。';
+        return undefined;
+      }
+      const existing: PartitionDefinition[] =
+        info.partitions.length > 0 ? info.partitions : current.map((name) => ({ name, clause: undefined, paren: false, values: [] }));
+      return partitionDefinitionError({ ...info, count: undefined, partitions: [...existing, ...readPartitionDefinitions(action.text)] });
+    }
+    case 'REBUILD PARTITION': {
+      const unknown = named[0]?.toUpperCase() === 'ALL' ? undefined : unknownOf(named);
+      return unknown ? `パーティション ${unknown} が無いので、MySQL はエラーにします（ERROR 1507）。` : undefined;
+    }
+    case 'TRUNCATE PARTITION': {
+      const unknown = named[0]?.toUpperCase() === 'ALL' ? undefined : unknownOf(named);
+      return unknown ? `パーティション ${unknown} が無いので、MySQL はエラーにします（ERROR 1735）。` : undefined;
+    }
+    case 'EXCHANGE PARTITION': {
+      const unknown = named[0] === undefined ? undefined : unknownOf([named[0]]);
+      return unknown ? `パーティション ${unknown} が無いので、MySQL はエラーにします（ERROR 1735）。` : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** 値が (…) の組なら、組の中の値を返す。組でなければ undefined */
