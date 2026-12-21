@@ -288,6 +288,12 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a DESC))', code: '1221' },
+  { sql: 'CREATE TABLE z (a VARCHAR(10)); ALTER TABLE z ADD FULLTEXT (a ASC)', code: '1221' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL, SPATIAL KEY (a DESC))', code: '1221' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL, b POINT NOT NULL, SPATIAL KEY (a, b))', code: '1070' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL SRID 0, SPATIAL KEY (a(5)))', code: '1089' },
+  { sql: 'CREATE TABLE z (a INT, KEY (((a))))', code: '3762' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) STORED); ALTER TABLE z MODIFY b INT AS (a + 2) VIRTUAL', code: '3106' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) VIRTUAL); ALTER TABLE z MODIFY b INT AS (a + 2) STORED', code: '3106' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) VIRTUAL); ALTER TABLE z MODIFY b INT', code: '3106' },
@@ -574,6 +580,9 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a(5)))',
+  'CREATE TABLE z (a VARCHAR(10), KEY ((UPPER(a)) DESC))',
+  'CREATE TABLE z (a INT, KEY ((a + 1), (a + 1)))',
   'CREATE TABLE z (a INT, b VARCHAR(10), KEY (b(8))); ALTER TABLE z MODIFY b VARCHAR(5)',
   'CREATE TABLE z (a INT, b VARCHAR(10), UNIQUE (b(8))); ALTER TABLE z MODIFY b INT',
   'CREATE TABLE z (a INT, b VARCHAR(10), KEY (b(8))); ALTER TABLE z MODIFY b VARCHAR(9); ALTER TABLE z ADD INDEX (b(9))',

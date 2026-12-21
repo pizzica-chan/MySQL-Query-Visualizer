@@ -1223,6 +1223,14 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
 function indexKindError(table: DdlCreateTable): string | undefined {
   for (const index of table.indexes) {
     if (index.kind !== 'FULLTEXT' && index.kind !== 'SPATIAL') continue;
+    // 全文索引と空間索引には、ASC・DESC も（ERROR 1221）、2 つ目の列も（空間索引は ERROR 1070）書けない（MySQL 8.4.13 で確かめた）
+    const kindName = index.kind === 'FULLTEXT' ? '全文索引' : '空間索引';
+    if (index.parts.some((part) => part.order !== undefined)) {
+      return `${kindName}には ASC・DESC を書けないので、MySQL はエラーにします（ERROR 1221）。`;
+    }
+    if (index.kind === 'SPATIAL' && index.parts.length > 1) {
+      return '空間索引に入れられる列は 1 つだけなので、MySQL はエラーにします（ERROR 1070）。';
+    }
     for (const part of index.parts) {
       const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
       if (!column) continue;
@@ -1235,6 +1243,8 @@ function indexKindError(table: DdlCreateTable): string | undefined {
         return `空間索引に入れられるのは GEOMETRY などの位置の型の列だけなので、列 ${column.name} で MySQL はエラーにします（ERROR 1687）。`;
       } else if (column.nullable !== false) {
         return `空間索引の列は NOT NULL でなければならないので、列 ${column.name} で MySQL はエラーにします（ERROR 1252）。`;
+      } else if (part.length !== undefined) {
+        return `空間索引には列の長さを書けないので、列 ${column.name} で MySQL はエラーにします（ERROR 1089）。`;
       }
     }
   }
@@ -1984,7 +1994,10 @@ function functionalIndexError(table: DdlCreateTable): string | undefined {
       if (part.expr === undefined) continue;
       if (index.kind === 'PRIMARY') return '主キーには式を書けないので、MySQL はエラーにします（ERROR 3756）。';
       if (index.kind === 'FULLTEXT') return '全文索引には式を書けないので、MySQL はエラーにします（ERROR 3759）。';
-      const tokens = lexTokens(part.expr);
+      // ((a)) のように括弧を重ねても、列だけの式と見なす（MySQL 8.4.13 で確かめた）
+      let tokens = lexTokens(part.expr);
+      const isPunct = (token: DdlToken | undefined, text: string) => token?.kind === 'punct' && token.text === text;
+      while (tokens.length >= 3 && isPunct(tokens[0], '(') && isPunct(tokens[tokens.length - 1], ')')) tokens = tokens.slice(1, -1);
       if (tokens.length === 1 && names.some((name) => sameName(name, tokens[0]!.value))) {
         return `${label}の式が列 ${tokens[0]!.value} だけなので、MySQL はエラーにします（ERROR 3762）。列の索引として書きます。`;
       }
