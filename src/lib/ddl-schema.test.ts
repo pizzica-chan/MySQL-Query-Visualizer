@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DDL_SAMPLE_SQL, parseDdl } from './ddl-parser';
 import { applyDdlStatements, indexName, type DdlTableState } from './ddl-schema';
 import {
+  DDL_ALLOW_INVALID_DATES_SAMPLES,
   DDL_ERROR_SAMPLES,
   DDL_NO_ERROR_SAMPLES,
   DDL_NON_STANDARD_KEY_SAMPLES,
@@ -377,6 +378,11 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
     it.each(INNODB_STRICT_MODE_SAMPLES.map(({ sql, code }) => [sql, code]))('%s は、innodb_strict_mode で変わるので ERROR %s と注意する', (sql, code) => {
       const problems = [...schemaOf(sql).schema.problems.values()].flat();
       expect(problems.map((p) => [p.fails, p.message.includes(`ERROR ${code}`)])).toEqual([[false, true]]);
+    });
+
+    it.each(DDL_ALLOW_INVALID_DATES_SAMPLES)('%s は、ALLOW_INVALID_DATES で変わるので ERROR 1067 と注意する', (sql) => {
+      const problems = [...schemaOf(sql).schema.problems.values()].flat();
+      expect(problems.map((p) => [p.fails, p.message.includes('ERROR 1067'), p.message.includes('ALLOW_INVALID_DATES')])).toEqual([[false, true, true]]);
     });
 
     it('InnoDB 以外の表の ROW_FORMAT=FIXED と KEY_BLOCK_SIZE には注意しない', () => {

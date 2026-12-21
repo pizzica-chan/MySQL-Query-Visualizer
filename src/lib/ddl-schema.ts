@@ -1456,6 +1456,163 @@ function typeError(table: DdlCreateTable): string | undefined {
 /** 整数の型の値の範囲（13.1.2 Integer Types） */
 const INTEGER_BITS: Record<string, number> = { TINYINT: 8, SMALLINT: 16, MEDIUMINT: 24, INT: 32, BIGINT: 64 };
 
+/** 10 進数の値（digits × 10^exponent）。数として読めなければ undefined */
+function parseDecimalText(text: string): { digits: bigint; exponent: number } | undefined {
+  const m = /^\s*([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/.exec(text);
+  if (!m || (m[2] === '' && (m[3] ?? '') === '')) return undefined;
+  const fraction = m[3] ?? '';
+  const digits = BigInt(`${m[1] === '-' ? '-' : ''}${m[2] || '0'}${fraction}`);
+  return { digits, exponent: Number(m[4] ?? 0) - fraction.length };
+}
+
+/** value を小数点以下 scale 桁に丸めて 10^scale 倍した整数（0.5 は 0 から遠い側に丸める） */
+function scaledDecimal(value: { digits: bigint; exponent: number }, scale: number): bigint {
+  const shift = value.exponent + scale;
+  if (shift >= 0) return value.digits * 10n ** BigInt(Math.min(shift, 400));
+  const divisor = 10n ** BigInt(Math.min(-shift, 400));
+  const negative = value.digits < 0n;
+  const abs = negative ? -value.digits : value.digits;
+  const rounded = (abs + divisor / 2n) / divisor;
+  return negative ? -rounded : rounded;
+}
+
+/** 文字列・数・ビットと 16 進の値の、整数としての値。書き方が分からなければ undefined */
+function bitLiteralValue(text: string): bigint | undefined {
+  const bit = /^[bB]'([01]*)'$/.exec(text) ?? /^0b([01]+)$/.exec(text);
+  if (bit) return bit[1] === '' ? 0n : BigInt(`0b${bit[1]}`);
+  const hex = /^[xX]'([0-9a-fA-F]*)'$/.exec(text) ?? /^0x([0-9a-fA-F]+)$/.exec(text);
+  if (hex) return hex[1] === '' ? 0n : BigInt(`0x${hex[1]}`);
+  if (/^\d+$/.test(text)) return BigInt(text);
+  const quoted = quotedText(text);
+  if (quoted === undefined) return undefined;
+  return [...new TextEncoder().encode(quoted)].reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
+}
+
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/**
+ * 列の型に合わない既定値（13 Data Types）。sql_mode を空にしてもエラーになるものは fails を true、
+ * 既定の sql_mode ではエラーになるが sql_mode を変えると作れるものは false にする。どれも MySQL 8.4.13 で確かめた
+ */
+function defaultValueProblem(column: DdlColumn): { message: string; fails: boolean } | undefined {
+  const value = column.default;
+  if (value?.kind !== 'literal') return undefined;
+  const { type } = column;
+  const written = value.text;
+  const quoted = quotedText(written);
+  const invalid = `列 ${column.name} の既定値 ${written}`;
+  const fail = (reason: string) => ({ message: `${invalid} ${reason}ので、MySQL はエラーにします（ERROR 1067）。`, fails: true });
+  const number = quoted ?? (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(written) ? written : undefined);
+  // 引用符で囲まない数が DOUBLE に入らないほど大きいと、列の型によらず、数を読むところでエラーになる
+  if (quoted === undefined && number !== undefined && !Number.isFinite(Number(number))) {
+    return { message: `${invalid} は大きすぎて数として読めないので、MySQL はエラーにします（ERROR 1367）。`, fails: true };
+  }
+  const integer = INTEGER_TYPES[type.name];
+  if (integer) {
+    if (quoted !== undefined && !parseDecimalText(quoted)) return fail('は数として読めない');
+    const parsed = number === undefined ? undefined : parseDecimalText(number);
+    // 符号の無い型に負の数は入らない（丸めると 0 になる数も。MySQL 8.4.13 で確かめた）
+    if (parsed && type.unsigned && parsed.digits < 0n) return fail(`は ${integer} UNSIGNED の範囲を超える`);
+    // 整数だけの値は defaultError が調べる
+    if (!parsed || parsed.exponent === 0) return undefined;
+    const n = scaledDecimal(parsed, 0);
+    const bits = BigInt(INTEGER_BITS[integer] ?? 64);
+    const min = type.unsigned ? 0n : -(2n ** (bits - 1n));
+    const max = type.unsigned ? 2n ** bits - 1n : 2n ** (bits - 1n) - 1n;
+    return n < min || n > max ? fail(`は ${integer}${type.unsigned ? ' UNSIGNED' : ''} の範囲を超える`) : undefined;
+  }
+  const decimal = DECIMAL_TYPES.has(type.name);
+  const sizedFloat = FLOAT_TYPES.has(type.name) && type.params.length === 2;
+  if (decimal || sizedFloat) {
+    const parsed = number === undefined ? undefined : parseDecimalText(number);
+    if (!parsed) {
+      if (quoted === undefined) return undefined;
+      if (sizedFloat) return fail('は数として読めない');
+      return {
+        message: `${invalid} は数として読めないので、既定の sql_mode では MySQL がエラーにします（ERROR 1067）。厳格モードでなければ、0 にして作ります。`,
+        fails: false,
+      };
+    }
+    const precision = Number(type.params[0] ?? 10);
+    const scale = Number(type.params[1] ?? 0);
+    const n = scaledDecimal(parsed, scale);
+    if ((type.unsigned && parsed.digits < 0n) || n >= 10n ** BigInt(precision) || n <= -(10n ** BigInt(precision))) {
+      return fail(`は ${type.text} の範囲を超える`);
+    }
+    return undefined;
+  }
+  if (FLOAT_TYPES.has(type.name)) {
+    if (number === undefined) return undefined;
+    const parsed = parseDecimalText(number);
+    if (!parsed) return fail('は数として読めない');
+    const n = Number(number.trim());
+    // FLOAT は精度を書かないか 24 以下のとき単精度（REAL は sql_mode で変わるので調べない）
+    const single = type.name === 'FLOAT' || type.name === 'FLOAT4' ? Number(type.params[0] ?? 0) <= 24 : false;
+    if (!Number.isFinite(n) || (quoted === undefined && type.unsigned && parsed.digits < 0n)) return fail(`は ${type.text} の範囲を超える`);
+    if (single && Math.abs(n) > 3.402823466e38) {
+      // 引用符で囲んだ値は、厳格モードでなければ範囲の端の値にして作る（MySQL 8.4.13 で確かめた）
+      if (quoted === undefined) return fail(`は ${type.text} の範囲を超える`);
+      return {
+        message: `${invalid} は ${type.text} の範囲を超えるので、既定の sql_mode では MySQL がエラーにします（ERROR 1067）。厳格モードでなければ、範囲の端の値にして作ります。`,
+        fails: false,
+      };
+    }
+    return undefined;
+  }
+  if (['DATE', 'DATETIME', 'TIMESTAMP'].includes(type.name) && quoted !== undefined) {
+    if (!/\d/.test(quoted)) return fail('は日付として読めない');
+    const m = /^\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2})(?:\.\d+)?)?\s*$/.exec(quoted);
+    if (!m) return undefined;
+    const [year, month, day, hour, minute, second] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number, number, number];
+    // 月と日が 0 の日付と、12 月・31 日を超える日付は、ほかで調べる
+    if (month === 0 || day === 0 || month > 12 || day > 31) return undefined;
+    if (type.name !== 'DATE' && (hour > 23 || minute > 59 || second > 59)) return fail('は時刻として正しくない');
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    const days = month === 2 && leap ? 29 : DAYS_IN_MONTH[month - 1]!;
+    if (day > days) {
+      if (type.name === 'TIMESTAMP') return fail('は日付として正しくない');
+      return {
+        message: `${invalid} は、その月に無い日なので、既定の sql_mode では MySQL がエラーにします（ERROR 1067）。sql_mode に ALLOW_INVALID_DATES を入れると作れます。`,
+        fails: false,
+      };
+    }
+    // TIMESTAMP の範囲は UTC の 1970-01-01 00:00:01 から 2038-01-19 03:14:07 まで。既定値はセッションの時間帯で読むので、
+    // どの時間帯でも外れる日付だけを調べる
+    if (type.name === 'TIMESTAMP') {
+      const date = year * 10000 + month * 100 + day;
+      if (date < 19691231 || date > 20380120) return fail('は TIMESTAMP の範囲（1970 年から 2038 年 1 月 19 日まで）を超える');
+    }
+    return undefined;
+  }
+  if (type.name === 'TIME' && quoted !== undefined) {
+    if (!/\d/.test(quoted)) return fail('は時刻として読めない');
+    const m = /^\s*-?(?:(\d+)\s+)?(\d+):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?\s*$/.exec(quoted);
+    if (!m) return undefined;
+    const [days, hours, minutes, seconds] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number];
+    if (minutes > 59 || seconds > 59) return fail('は時刻として正しくない');
+    // TIME の範囲は -838:59:59 から 838:59:59 まで
+    if (days * 24 + hours > 838) return fail('は TIME の範囲（-838:59:59 から 838:59:59 まで）を超える');
+    return undefined;
+  }
+  if (type.name === 'YEAR') {
+    const text = (quoted ?? written).trim();
+    if (!/^\d+$/.test(text)) return quoted !== undefined || /^[+-]/.test(text) ? fail('は YEAR の値として読めない') : undefined;
+    const n = Number(text);
+    return n === 0 || (n >= 1 && n <= 99) || (n >= 1901 && n <= 2155) ? undefined : fail('は YEAR の範囲（1901 から 2155 まで）に無い');
+  }
+  if (type.name === 'BIT') {
+    const n = bitLiteralValue(written);
+    const bits = Number(type.params[0] ?? 1);
+    return n !== undefined && n >= 2n ** BigInt(bits) ? fail(`は ${type.text} に入らない`) : undefined;
+  }
+  if ((type.name === 'BINARY' || type.name === 'VARBINARY') && quoted !== undefined) {
+    // 長さはバイトの数。後ろの空白も数える（MySQL 8.4.13 で確かめた）
+    const length = Number(type.params[0] ?? 1);
+    return new TextEncoder().encode(quoted).length > length ? fail(`は ${type.text} の長さ（バイトの数）より長い`) : undefined;
+  }
+  return undefined;
+}
+
 /** 引用符で囲んだ文字列の中身。囲んでいなければ undefined */
 function quotedText(text: string): string | undefined {
   const m = /^(['"])([\s\S]*)\1$/.exec(text);
@@ -1477,9 +1634,21 @@ function defaultError(table: DdlCreateTable): string | undefined {
       if (column.nullable === false && !column.autoIncrement) {
         return `NOT NULL の列 ${column.name} に DEFAULT NULL を書いたので、MySQL はエラーにします（ERROR 1067）。`;
       }
+      // 主キーの列は NOT NULL になるので、DEFAULT NULL を書けない。列に書いた PRIMARY KEY なら ERROR 1067、
+      // 表に書いた PRIMARY KEY (列) なら ERROR 1171 になる（MySQL 8.4.13 で確かめた）
+      const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+      if ((column.primaryKey || (primary?.fromColumn !== undefined && sameName(primary.fromColumn, column.name))) && !column.autoIncrement) {
+        return `主キーの列 ${column.name} には DEFAULT NULL を書けないので、MySQL はエラーにします（ERROR 1067）。`;
+      }
+      // AUTO_INCREMENT の列は、列に書いた PRIMARY KEY でも ERROR 1171 になる
+      if (primary?.parts.some((part) => part.column !== undefined && sameName(part.column, column.name))) {
+        return `主キーの列は NOT NULL にするので、DEFAULT NULL を書いた列 ${column.name} は主キーに入れられず、MySQL はエラーにします（ERROR 1171）。`;
+      }
       continue;
     }
     if (value.kind !== 'literal') continue;
+    const valueProblem = defaultValueProblem(column);
+    if (valueProblem?.fails) return valueProblem.message;
     const integer = INTEGER_TYPES[column.type.name];
     const bits = integer === undefined ? undefined : INTEGER_BITS[integer];
     const raw = quotedText(value.text) ?? value.text;
@@ -1519,10 +1688,6 @@ function defaultError(table: DdlCreateTable): string | undefined {
   return undefined;
 }
 
-/**
- * 既定の sql_mode（厳格モード・NO_ZERO_DATE・NO_ZERO_IN_DATE を含む）ではエラーになるが、sql_mode を変えると作れる列の定義。
- * エラーとは決めず、注意として伝える。どれも MySQL 8.4.13 で確かめた
- */
 /** コメントの長さの上限（15.1.20 CREATE TABLE Statement。文字の数で数える） */
 const MAX_COLUMN_COMMENT = 1024;
 const MAX_INDEX_COMMENT = 1024;
@@ -1547,6 +1712,10 @@ function commentWarnings(table: DdlCreateTable, checkTable: boolean, indexes: re
   return warnings;
 }
 
+/**
+ * 既定の sql_mode（厳格モード・NO_ZERO_DATE・NO_ZERO_IN_DATE を含む）ではエラーになるが、sql_mode を変えると作れる列の定義。
+ * エラーとは決めず、注意として伝える。どれも MySQL 8.4.13 で確かめた
+ */
 function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
   const warnings: string[] = [];
   const inDefaultMode = '既定の sql_mode では MySQL がエラーにします';
@@ -1586,6 +1755,8 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
         warnings.push(`列 ${column.name} の ${type.name} に値 '${twice}' が 2 つあるので、${inDefaultMode}（ERROR 1291）。`);
       }
     }
+    const valueProblem = defaultValueProblem(column);
+    if (valueProblem && !valueProblem.fails) warnings.push(valueProblem.message);
     const value = column.default;
     if (value?.kind === 'literal' && ['DATE', 'DATETIME', 'TIMESTAMP'].includes(type.name)) {
       const text = quotedText(value.text) ?? value.text;

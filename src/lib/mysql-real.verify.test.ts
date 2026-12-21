@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
+  DDL_ALLOW_INVALID_DATES_SAMPLES,
   DDL_ERROR_SAMPLES,
   DDL_INVALID_SAMPLES,
   DDL_NO_ERROR_SAMPLES,
@@ -299,6 +300,19 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
       const relaxed = run('SET innodb_strict_mode = OFF; ', sql);
       return strict.includes(`ERROR ${code}`) && !relaxed.includes('ERROR') ? [] : [`${sql}\n    ON: ${strict}\n    OFF: ${relaxed}`];
     });
+    expect(mismatched).toEqual([]);
+  });
+
+  it('その月に無い日の既定値は、どちらの sql_mode でもエラーになり、ALLOW_INVALID_DATES を入れると作れる', () => {
+    ensureMySql();
+    const run = (setting: string, sql: string) =>
+      docker(
+        ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw'],
+        `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; ${setting}${sql}; DROP DATABASE ddl_check;`,
+      ).stderr;
+    const mismatched = DDL_ALLOW_INVALID_DATES_SAMPLES.filter(
+      (sql) => !run('', sql).includes('ERROR 1067') || !run("SET sql_mode = ''; ", sql).includes('ERROR 1067') || run("SET sql_mode = 'ALLOW_INVALID_DATES'; ", sql).includes('ERROR'),
+    );
     expect(mismatched).toEqual([]);
   });
 
