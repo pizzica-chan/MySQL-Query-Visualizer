@@ -45,6 +45,12 @@ describe('App — DDL の解析', () => {
     expect(types).toEqual(['BIGINT UNSIGNED', 'VARCHAR(255)']);
   });
 
+  it('型の別名を書いた列には、MySQL が作る型を添える', () => {
+    renderWith({ mode: 'analyze', sql: 'CREATE TABLE t (a BOOL, b VARCHAR(10) CHARACTER SET binary, c INT(11), d INTEGER)' });
+    const notes = [...host.querySelectorAll('.ddl-column-type')].map((cell) => cell.querySelector('.ddl-column-stored-type')?.textContent ?? '');
+    expect(notes).toEqual(['MySQL では TINYINT(1)', 'MySQL では VARBINARY(10)', '', 'MySQL では INT']);
+  });
+
   it('表の定義には、あとの ALTER TABLE を当てた列を出し、足した列と変えた列に印を付ける', () => {
     renderWith({
       mode: 'analyze',

@@ -13,6 +13,7 @@ import { SQL_TEST_CASES } from './fixtures/sql-cases';
 import { SQL_MODE_CASES, SQL_MODE_TABLES } from './fixtures/sql-mode-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
 import { parseDdl } from './ddl-parser';
+import { storedTypeLabel } from './ddl-effect';
 import { parseMySqlQuery } from './parser';
 
 /**
@@ -239,6 +240,35 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     });
     expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
+
+  it('型の別名は、表の定義タブに添える型で MySQL が列を作る', () => {
+    ensureMySql();
+    const columns = [
+      'BOOL', 'BOOLEAN', 'SERIAL', 'INT1', 'INT2', 'INT3', 'MIDDLEINT', 'INTEGER', 'INT4', 'INT8', 'INTEGER(5)', 'INT(11)', 'INT(5) ZEROFILL',
+      'DEC', 'DEC(5)', 'NUMERIC(7,2)', 'FIXED', 'DECIMAL(6)', 'FLOAT4', 'FLOAT8', 'DOUBLE PRECISION', 'DOUBLE PRECISION(8,3)',
+      'CHARACTER', 'CHARACTER(4)', 'NCHAR(3)', 'NATIONAL CHAR(2)', 'NATIONAL CHARACTER', 'VARCHARACTER(5)', 'NVARCHAR(5)', 'CHARACTER VARYING(6)',
+      'CHAR VARYING(6)', 'NCHAR VARYING(3)', 'NCHAR VARCHAR(3)', 'NATIONAL VARCHAR(5)', 'NATIONAL CHAR VARYING(5)', 'NATIONAL CHARACTER VARYING(5)',
+      'LONG', 'LONG VARCHAR', 'LONG VARBINARY', 'VARCHAR(10) CHARACTER SET binary', 'CHAR(3) CHARSET binary', 'CHAR CHARSET binary',
+      'TINYTEXT CHARSET binary', 'TEXT CHARSET binary', 'MEDIUMTEXT CHARSET binary', 'LONGTEXT CHARSET binary', 'BINARY', 'VARCHAR(5)', 'TEXT',
+    ];
+    const sql = `CREATE TABLE z (${columns.map((type, i) => `c${i} ${type}`).join(', ')})`;
+    const parsed = parseDdl(sql).statements[0]!;
+    if (parsed.kind !== 'createTable') throw new Error('CREATE TABLE ではありません');
+    const query = `SELECT column_type FROM information_schema.columns WHERE table_schema = 'ddl_check' AND table_name = 'z' ORDER BY ordinal_position`;
+    const result = docker(
+      ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw', '-N'],
+      `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; ${sql}; ${query}; DROP DATABASE ddl_check;`,
+    );
+    const actual = result.stdout.trim().split('\n');
+    // information_schema の型は小文字で、ENUM などの値も入る。ここでは名前と括弧の数だけを比べる
+    const expected = parsed.columns.map((column) => {
+      const { type } = column;
+      return (storedTypeLabel(type) ?? (type.params.length > 0 ? `${type.name}(${type.params.join(',')})` : type.name)).toLowerCase();
+    });
+    // 整数の表示幅（INT(11) の 11）は MySQL 8.4 では残らないが、書いたとおりに見せて、添える型は出さない。ZEROFILL は UNSIGNED も付く
+    const normalize = (text: string) => text.replace(/ (?:unsigned )?zerofill$/, '').replace(/^((?:tiny|small|medium|big)?int)\(\d+\)$/, '$1');
+    expect(actual.map(normalize)).toEqual(expected.map(normalize));
+  });
 
   it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
     for (const { sql } of DDL_VALID_SAMPLES) expect(() => parseDdl(sql)).not.toThrow();

@@ -4,6 +4,7 @@ import {
   describeDdlStatements,
   indexLabel,
   keyPartsLabel,
+  storedTypeLabel,
   tableLabel,
   type DdlStatementEffect,
 } from '../lib/ddl-effect';
@@ -242,7 +243,10 @@ function DdlTableCard({
                       <span className="ddl-key ddl-key--foreign" title="外部キー">FK</span>
                     )}
                   </td>
-                  <td className="ddl-column-type">{column.type.text}</td>
+                  <td className="ddl-column-type">
+                    {column.type.text}
+                    <StoredType type={column.type} />
+                  </td>
                   <td className="ddl-column-null">{nullLabel(column, primaryColumns)}</td>
                   <td className="ddl-column-default">{defaultLabel(column)}</td>
                   <td className="ddl-column-other">{otherLabels(column, tableCharset(statement)).join('、')}</td>
@@ -500,4 +504,11 @@ function DdlScriptNotes({ script, activeSourceSpan, onSourceSpanSelect }: Source
       </ul>
     </section>
   );
+}
+
+/** 書いた型と違う型で MySQL が列を作るとき、その型を添える（BOOL は TINYINT(1) など） */
+function StoredType({ type }: { type: DdlColumn['type'] }) {
+  const stored = storedTypeLabel(type);
+  if (stored === undefined) return null;
+  return <span className="ddl-column-stored-type">MySQL では {stored}</span>;
 }

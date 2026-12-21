@@ -3318,6 +3318,14 @@ kbd {
   white-space: nowrap;
 }
 
+/* 書いた型と違う型で MySQL が列を作るときの型（型の下に小さく出す） */
+.ddl-column-stored-type {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: var(--effect-fs-meta);
+  color: var(--text-dim);
+}
+
 .ddl-column-other {
   overflow-wrap: anywhere;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DDL_IMPLICIT_COMMIT_NOTE, describeDdlStatements } from './ddl-effect';
+import { DDL_IMPLICIT_COMMIT_NOTE, describeDdlStatements, storedTypeLabel } from './ddl-effect';
 import { parseDdl } from './ddl-parser';
 import { DDL_VALID_SAMPLES } from './fixtures/ddl-samples';
 
@@ -165,5 +165,32 @@ ALTER TABLE ch DROP INDEX k;`);
     expect(linesOf('ALTER TABLE t MODIFY name VARCHAR(100)').join('\n')).toContain(
       'もとの定義にあって書かなかった NOT NULL・DEFAULT・COMMENT・AUTO_INCREMENT などはなくなります',
     );
+  });
+});
+
+describe('型の別名と MySQL が作る型', () => {
+  // 本物の MySQL での型は mysql-real.verify.test.ts で確かめている
+  const storedOf = (type: string) => {
+    const statement = parseDdl(`CREATE TABLE t (a ${type})`).statements[0]!;
+    if (statement.kind !== 'createTable') throw new Error('CREATE TABLE ではありません');
+    return storedTypeLabel(statement.columns[0]!.type);
+  };
+  it.each([
+    ['BOOL', 'TINYINT(1)'],
+    ['SERIAL', 'BIGINT UNSIGNED'],
+    ['INTEGER', 'INT'],
+    ['DEC(5)', 'DECIMAL(5,0)'],
+    ['NUMERIC', 'DECIMAL(10,0)'],
+    ['DOUBLE PRECISION', 'DOUBLE'],
+    ['CHARACTER', 'CHAR(1)'],
+    ['NATIONAL VARCHAR(5)', 'VARCHAR(5)'],
+    ['LONG VARCHAR', 'MEDIUMTEXT'],
+    ['VARCHAR(10) CHARACTER SET binary', 'VARBINARY(10)'],
+    ['TEXT CHARSET binary', 'BLOB'],
+  ])('%s は %s で作る', (type, stored) => {
+    expect(storedOf(type)).toBe(stored);
+  });
+  it.each(['INT', 'INT(11)', 'VARCHAR(5)', 'DECIMAL(5,2)', 'REAL', 'TEXT(100)', 'CHAR(3)'])('%s には添えない', (type) => {
+    expect(storedOf(type)).toBeUndefined();
   });
 });

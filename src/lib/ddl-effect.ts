@@ -7,6 +7,7 @@ import type {
   DdlColumn,
   DdlColumnPosition,
   DdlCreateTable,
+  DdlDataType,
   DdlForeignKey,
   DdlIndex,
   DdlName,
@@ -304,6 +305,44 @@ function columnLines(column: DdlColumn, withChecks = true): DdlEffectLine[] {
   }
   if (withChecks) for (const check of column.checks) lines.push(checkLine(check));
   return lines;
+}
+
+/** 型の別名と、MySQL が作る型（13.1 Numeric Data Type Syntax ほか。information_schema.COLUMNS で確かめた） */
+const TYPE_ALIASES: Record<string, string> = {
+  INT1: 'TINYINT', INT2: 'SMALLINT', INT3: 'MEDIUMINT', MIDDLEINT: 'MEDIUMINT', INTEGER: 'INT', INT4: 'INT', INT8: 'BIGINT',
+  DEC: 'DECIMAL', NUMERIC: 'DECIMAL', FIXED: 'DECIMAL', FLOAT8: 'DOUBLE', 'DOUBLE PRECISION': 'DOUBLE',
+  CHARACTER: 'CHAR', NCHAR: 'CHAR', 'NATIONAL CHAR': 'CHAR', 'NATIONAL CHARACTER': 'CHAR',
+  VARCHARACTER: 'VARCHAR', NVARCHAR: 'VARCHAR', 'CHARACTER VARYING': 'VARCHAR', 'CHAR VARYING': 'VARCHAR', 'NCHAR VARYING': 'VARCHAR',
+  'NCHAR VARCHAR': 'VARCHAR', 'NATIONAL VARCHAR': 'VARCHAR', 'NATIONAL CHAR VARYING': 'VARCHAR', 'NATIONAL CHARACTER VARYING': 'VARCHAR',
+  LONG: 'MEDIUMTEXT', 'LONG VARCHAR': 'MEDIUMTEXT', 'LONG VARBINARY': 'MEDIUMBLOB',
+};
+
+/** 文字セット binary の文字列の型は、バイト列の型になる */
+const BINARY_CHARSET_TYPES: Record<string, string> = {
+  CHAR: 'BINARY', VARCHAR: 'VARBINARY', TINYTEXT: 'TINYBLOB', TEXT: 'BLOB', MEDIUMTEXT: 'MEDIUMBLOB', LONGTEXT: 'LONGBLOB',
+};
+
+/**
+ * 書いた型と違う型で MySQL が列を作るとき、その型（BOOL なら TINYINT(1)、VARCHAR(10) CHARACTER SET binary なら VARBINARY(10) など）。
+ * 同じなら undefined。REAL（sql_mode で DOUBLE か FLOAT になる）と、長さを書いた TEXT・BLOB（長さで型が決まる）は扱わない
+ */
+export function storedTypeLabel(type: DdlDataType): string | undefined {
+  const { name, params } = type;
+  if (name === 'BOOL' || name === 'BOOLEAN') return 'TINYINT(1)';
+  if (name === 'SERIAL') return 'BIGINT UNSIGNED';
+  if (name === 'FLOAT4') return params.length === 0 ? 'FLOAT' : undefined;
+  let base = TYPE_ALIASES[name] ?? name;
+  if ((base === 'TEXT' || base === 'BLOB') && params.length > 0) return undefined;
+  if (type.charset?.toLowerCase() === 'binary') base = BINARY_CHARSET_TYPES[base] ?? base;
+  let args = params;
+  if (base === 'DECIMAL') args = [params[0] ?? '10', params[1] ?? '0'];
+  else if ((base === 'CHAR' || base === 'BINARY') && params.length === 0) args = ['1'];
+  // 整数の表示幅（INT(11) の 11）は MySQL 8.4 では ZEROFILL のときしか残らない。別名を書いたときだけ伝えるので、幅は付けない
+  else if (['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'].includes(base) && base !== name && !type.zerofill) args = [];
+  else if (base === 'MEDIUMTEXT' || base === 'MEDIUMBLOB') args = [];
+  const stored = args.length > 0 ? `${base}(${args.join(',')})` : base;
+  const written = params.length > 0 ? `${name}(${params.join(',')})` : name;
+  return stored === written ? undefined : stored;
 }
 
 export function indexLabel(index: DdlIndex): string {
