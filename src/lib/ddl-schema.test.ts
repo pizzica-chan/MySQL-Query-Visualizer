@@ -432,6 +432,13 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(lastProblems('CREATE TABLE p (id INT) ENGINE = MEMORY; CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (zz))')).toEqual([[false, 'ERROR 1824']]);
     });
 
+    it('AUTO_INCREMENT の列の SET DEFAULT は、既定値を付けずに注意する', () => {
+      // MySQL 8.4.13: エラーにならず、SHOW CREATE TABLE に DEFAULT が出ない
+      const { script, schema } = schemaOf('CREATE TABLE z (a INT AUTO_INCREMENT PRIMARY KEY); ALTER TABLE z ALTER COLUMN a SET DEFAULT 5');
+      expect(schema.tables[0]!.table.columns[0]!.default).toBeUndefined();
+      expect((schema.problems.get(script.statements[1]!) ?? []).map((p) => [p.fails, p.message.includes('AUTO_INCREMENT')])).toEqual([[false, true]]);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);

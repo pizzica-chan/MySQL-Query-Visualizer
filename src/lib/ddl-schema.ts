@@ -210,6 +210,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         makePrimaryKeyNotNull(state, statement);
         pruneForeignKeyIndexes(state.table);
         const addedForeignKeys = state.table.foreignKeys.filter((f) => !foreignKeysBefore.includes(f));
+        // 列をすべて消すときは、ほかの誤りより先に ERROR 1090 になる（MySQL 8.4.13 で確かめた）
+        if (state.known && state.table.columns.length === 0) error ??= structureError(state.table);
         error ??= positionError(state, statement, columnsBefore);
         error ??= generatedDependencyError(state, columnsBefore);
         error ??= partitionReferencedError(state, statement, tables);
@@ -227,6 +229,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           ensureForeignKeyIndexes(state);
           const warnings = [
             ...dropIgnoredForeignKeys(state),
+            ...statement.actions.flatMap((a) =>
+              a.kind === 'setDefault' && state.table.columns[columnIndex(state.table, a.column.name)]?.autoIncrement
+                ? [`列 ${a.column.name} は AUTO_INCREMENT なので、MySQL は SET DEFAULT をエラーにはしませんが、既定値を付けません。`]
+                : [],
+            ),
             ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE')) ? engineWarnings(state.table) : []),
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
@@ -582,6 +589,8 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
   if (action.kind === 'dropColumn') {
     const name = action.column.name;
     if (columnIndex(table, name) < 0) return undefined;
+    // 最後の列を消すときは、外部キーより先に、列をすべて消す誤り（ERROR 1090）になる（MySQL 8.4.13 で確かめた）
+    if (table.columns.length === 1) return undefined;
     const own = table.foreignKeys.find((f) => f.columns.some((c) => sameName(c, name)));
     if (own) return `列 ${name} は外部キー ${own.constraintName} が使っているので、MySQL はエラーにします（ERROR 1828）。`;
     const child = referencingForeignKeys(tables, table.table).find(({ foreignKey }) =>
@@ -745,13 +754,54 @@ function definitionError(table: DdlCreateTable): string | undefined {
       ? 'パーティションに分ける表には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。'
       : undefined) ??
     indexKindError(table) ??
+    fulltextCollationError(table) ??
     expressionError(table) ??
     functionalIndexError(table) ??
     partitionError(table) ??
+    foreignKeyColumnError(table) ??
     charsetError(table) ??
     autoIncrementError(table) ??
     keyLengthProblems(table).find((p) => p.fails)?.message
   );
+}
+
+/**
+ * 外部キーの列と参照の動作の誤り（15.1.20.5 FOREIGN KEY Constraints、15.1.20.8 CREATE TABLE and Generated Columns）。
+ * どれも MySQL 8.4.13 で確かめた。InnoDB 以外の表の外部キーは MySQL が作らないので調べない
+ */
+function foreignKeyColumnError(table: DdlCreateTable): string | undefined {
+  if (otherEngine(table)) return undefined;
+  for (const foreignKey of table.foreignKeys) {
+    const columns = foreignKey.columns.flatMap((name) => {
+      const column = table.columns[columnIndex(table, name)];
+      return column ? [column] : [];
+    });
+    const name = foreignKey.constraintName;
+    const virtual = columns.find((column) => column.generated && !column.generated.stored);
+    if (virtual) return `外部キー ${name} の列 ${virtual.name} は VIRTUAL の生成列なので、MySQL はエラーにします（ERROR 3733）。`;
+    const setNull = foreignKey.reference.onDelete === 'SET NULL' ? 'ON DELETE SET NULL' : foreignKey.reference.onUpdate === 'SET NULL' ? 'ON UPDATE SET NULL' : undefined;
+    const generated = columns.find((column) => column.generated);
+    const generatedClause = setNull ?? (foreignKey.reference.onUpdate === 'CASCADE' ? 'ON UPDATE CASCADE' : undefined);
+    if (generated && generatedClause) {
+      return `外部キー ${name} の列 ${generated.name} は生成列なので、${generatedClause} を書けず、MySQL はエラーにします（ERROR 3104）。`;
+    }
+    // 主キーの列は、NULL を書かなくても NOT NULL になる
+    const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+    const notNull =
+      setNull &&
+      columns.find((column) => column.nullable === false || primary?.parts.some((part) => sameName(part.column, column.name)));
+    if (notNull) return `外部キー ${name} は ${setNull} なのに、列 ${notNull.name} が NOT NULL なので、MySQL はエラーにします（ERROR 1830）。`;
+    const changes = [foreignKey.reference.onDelete, foreignKey.reference.onUpdate].some((action) => action === 'CASCADE' || action === 'SET NULL');
+    if (changes) {
+      const stored = table.columns.find(
+        (column) => column.generated?.stored && columnsInExpr(column.generated.expr, foreignKey.columns).length > 0,
+      );
+      if (stored) {
+        return `外部キー ${name} の列を STORED の生成列 ${stored.name} が使っているので、外部キーに CASCADE と SET NULL は書けず、MySQL はエラーにします（ERROR 1215）。`;
+      }
+    }
+  }
+  return undefined;
 }
 
 /** 名前の長さの上限（11.2.1 Identifier Length Limits。文字の数で数える） */
@@ -1085,6 +1135,58 @@ function indexKindError(table: DdlCreateTable): string | undefined {
         return `空間索引に入れられるのは GEOMETRY などの位置の型の列だけなので、列 ${column.name} で MySQL はエラーにします（ERROR 1687）。`;
       } else if (column.nullable !== false) {
         return `空間索引の列は NOT NULL でなければならないので、列 ${column.name} で MySQL はエラーにします（ERROR 1252）。`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 文字セットの既定の照合順序（information_schema.CHARACTER_SETS の DEFAULT_COLLATE_NAME。MySQL 8.4） */
+const DEFAULT_COLLATIONS: Record<string, string> = {
+  utf8mb4: 'utf8mb4_0900_ai_ci', utf8mb3: 'utf8mb3_general_ci', latin1: 'latin1_swedish_ci', ascii: 'ascii_general_ci',
+  ucs2: 'ucs2_general_ci', utf16: 'utf16_general_ci', utf16le: 'utf16le_general_ci', utf32: 'utf32_general_ci',
+  cp932: 'cp932_japanese_ci', sjis: 'sjis_japanese_ci', ujis: 'ujis_japanese_ci', eucjpms: 'eucjpms_japanese_ci', binary: 'binary',
+};
+
+/**
+ * 文字列の列の照合順序。COLLATE を書いた列はそれ、文字セットだけを書いた列はその文字セットの既定、表から受け継いだ列は
+ * 表の照合順序（書かなければ表の文字セットの既定）。分からなければ undefined
+ */
+function columnCollation(table: DdlCreateTable, column: DdlColumn): string | undefined {
+  if (!column.type.textual) return undefined;
+  if (column.collate) return column.collate.toLowerCase();
+  const charset = columnCharset(column);
+  if (charset === undefined) return undefined;
+  if (!column.type.charset && column.inheritedCharset !== undefined) {
+    const tableCollate = table.options.find((o) => o.name === 'COLLATE')?.value;
+    if (tableCollate && collationCharset(tableCollate) === charset) return tableCollate.toLowerCase();
+  }
+  return DEFAULT_COLLATIONS[charset];
+}
+
+/**
+ * 全文索引の列は、文字セットと照合順序がそろっていなければならない（ERROR 1283。14.9 Full-Text Search Functions、
+ * MySQL 8.4.13 で確かめた）。分かる列どうしだけを比べる
+ */
+function fulltextCollationError(table: DdlCreateTable): string | undefined {
+  for (const index of table.indexes) {
+    if (index.kind !== 'FULLTEXT') continue;
+    const columns = index.parts.flatMap((part) => {
+      const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+      return column ? [column] : [];
+    });
+    const known = (pick: (column: DdlColumn) => string | undefined) =>
+      columns.flatMap((column) => {
+        const value = pick(column);
+        return value === undefined ? [] : [{ column, value }];
+      });
+    for (const [what, values] of [
+      ['文字セット', known(columnCharset)],
+      ['照合順序', known((column) => columnCollation(table, column))],
+    ] as const) {
+      const other = values.find((v) => v.value !== values[0]!.value);
+      if (other) {
+        return `全文索引 ${indexName(index)} の列 ${values[0]!.column.name} と ${other.column.name} の${what}が違う（${values[0]!.value} と ${other.value}）ので、MySQL はエラーにします（ERROR 1283）。`;
       }
     }
   }
@@ -1491,6 +1593,8 @@ function applyAlterAction(
       return;
     }
     case 'setDefault':
+      // AUTO_INCREMENT の列の SET DEFAULT は、MySQL がエラーにせず、既定値も付けない（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+      if (table.columns[columnIndex(table, action.column.name)]?.autoIncrement) return;
       updateColumn(state, action.column.name, span, (column) => ({ ...column, default: action.value }));
       return;
     case 'dropDefault':
