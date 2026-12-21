@@ -288,6 +288,19 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; DROP TABLE z', code: '1051' },
+  { sql: 'CREATE TABLE z (a INT); CREATE TABLE y (a INT); DROP TABLE z; DROP TABLE y, z', code: '1051' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; ALTER TABLE z ADD b INT', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; CREATE INDEX i ON z (a)', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; DROP INDEX i ON z', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; TRUNCATE TABLE z', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; RENAME TABLE z TO y', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); RENAME TABLE z TO y; ALTER TABLE z ADD b INT', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); ALTER TABLE z RENAME TO y; ALTER TABLE z ADD b INT', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z; CREATE TABLE y LIKE z', code: '1146' },
+  { sql: 'CREATE TABLE z (a INT); CREATE TABLE z LIKE z', code: '1066' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE z, z', code: '1066' },
+  { sql: 'CREATE TABLE z (a INT); DROP TABLE IF EXISTS z, z', code: '1066' },
   { sql: 'CREATE TABLE z (a VARCHAR(10) CHARACTER SET latin1, b VARCHAR(10) CHARACTER SET utf8mb4, FULLTEXT (a, b))', code: '1283' },
   { sql: 'CREATE TABLE z (a VARCHAR(10) COLLATE utf8mb4_bin, b VARCHAR(10) COLLATE utf8mb4_general_ci, FULLTEXT (a, b))', code: '1283' },
   { sql: 'CREATE TABLE z (a VARCHAR(10), b VARCHAR(10) COLLATE utf8mb4_bin, FULLTEXT (a, b)) CHARSET=utf8mb4', code: '1283' },
@@ -553,6 +566,13 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT); CREATE TABLE Z (a INT)',
+  'CREATE TABLE z (a INT); CREATE TABLE y (a INT); ALTER TABLE z RENAME TO Y',
+  'CREATE TABLE z (a INT); DROP TABLE z; CREATE TABLE z (b INT); ALTER TABLE z ADD c INT',
+  'CREATE TABLE z (a INT); RENAME TABLE z TO y; RENAME TABLE y TO z; ALTER TABLE z ADD c INT',
+  'CREATE TABLE z (a INT); DROP TABLE z; DROP TABLE IF EXISTS z',
+  'CREATE TEMPORARY TABLE z (a INT); DROP TEMPORARY TABLE z; DROP TEMPORARY TABLE IF EXISTS z',
+  'CREATE TABLE z (a INT); RENAME TABLE z TO y, y TO z',
   'CREATE TABLE z (a VARCHAR(10) CHARSET utf8mb4, b TEXT CHARSET utf8mb4, FULLTEXT (a, b))',
   'CREATE TABLE z (a VARCHAR(10), b VARCHAR(10) COLLATE utf8mb4_bin, FULLTEXT (a, b)) COLLATE=utf8mb4_bin',
   'CREATE TABLE z (a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(10) CHARSET utf8mb4, FULLTEXT (a, b))',

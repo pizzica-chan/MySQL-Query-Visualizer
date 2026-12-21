@@ -98,6 +98,25 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
     }
     return undefined;
   };
+  /**
+   * この SQL で作った普通の表のうち、あとの文で削除したか名前を変えたので、もう無いと分かる名前。
+   * 一時表は消しても同じ名前の普通の表が残っていることがあるので入れない
+   */
+  const gone: { name: DdlName; how: string }[] = [];
+  const unGone = (name: DdlName) => {
+    for (let i = gone.length - 1; i >= 0; i -= 1) if (exactTable(gone[i]!.name, name)) gone.splice(i, 1);
+  };
+  /** 無いと分かる表を使う文の誤り（ERROR 1146。DROP TABLE は 1051）。MySQL 8.4.13 で確かめた */
+  const goneError = (name: DdlName, code = '1146'): string | undefined => {
+    if (find(name)) return undefined;
+    const entry = gone.find((g) => exactTable(g.name, name));
+    return entry ? `表 ${tableName(name)} はこの SQL の前の文で${entry.how}ので無く、MySQL はエラーにします（ERROR ${code}）。` : undefined;
+  };
+  /** 文を当てずに、MySQL がエラーにすることを書く */
+  const rejected = (statement: DdlStatement, message: string) => {
+    problems.set(statement, [{ message, fails: true }]);
+    notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に当てていません。${message}`, sourceSpan: statement.sourceSpan });
+  };
   const notCreated = (name: DdlName, what: string, sourceSpan: SourceSpan) => {
     notes.push({
       message: `表 ${tableName(name)} はこの SQL で作っていないので、${what}を表の定義に入れていません。`,
@@ -108,8 +127,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   for (const statement of statements) {
     switch (statement.kind) {
       case 'createTable': {
-        // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない。書かなければエラーになる
-        if (find(statement.table, statement.temporary)) {
+        // LIKE に自分の名前を書くと、表があってもなくても ERROR 1066 になる（MySQL 8.4.13 で確かめた）
+        if (statement.like && exactTable(statement.like, statement.table)) {
+          rejected(statement, `LIKE に作る表と同じ名前 ${tableName(statement.table)} を書いたので、MySQL はエラーにします（ERROR 1066）。`);
+          break;
+        }
+        const likeGone = statement.like && goneError(statement.like);
+        if (likeGone) {
+          rejected(statement, likeGone);
+          break;
+        }
+        // IF NOT EXISTS で、同じ名前の表をこの SQL で作ってあるときは、MySQL は何もしない。書かなければエラーになる。
+        // 表の名前の大文字と小文字は、Unix では区別し、Windows と macOS では区別しない（11.2.3 Identifier Case Sensitivity）ので、
+        // 同じ書き方のときだけ同じ表と見なす
+        const sameNamed = find(statement.table, statement.temporary);
+        if (sameNamed && sameNamed.table.table.name === statement.table.name) {
           if (!statement.ifNotExists) {
             const message = `表 ${tableName(statement.table)} はこの SQL の前の文で作ってあるので、MySQL はエラーにします（ERROR 1050）。`;
             problems.set(statement, [{ message, fails: true }]);
@@ -162,6 +194,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           problems.set(statement, [{ message: error, fails: true }]);
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
         } else {
+          if (!table.temporary) unGone(table.table);
           const warnings = [
             ...dropIgnoredForeignKeys(state),
             ...engineWarnings(state.table),
@@ -177,9 +210,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'alterTable': {
         const state = find(statement.table);
         if (!state) {
-          if (statement.actions.some(changesDefinition)) notCreated(statement.table, 'ALTER TABLE の変更', statement.sourceSpan);
+          const missing = goneError(statement.table);
+          if (missing) rejected(statement, missing);
+          else if (statement.actions.some(changesDefinition)) notCreated(statement.table, 'ALTER TABLE の変更', statement.sourceSpan);
           break;
         }
+        const nameBefore = state.table.table;
         const snapshot = takeSnapshot(tables);
         const columnsBefore = [...state.table.columns];
         // 同じ文で消す外部キーの名前。MySQL は、同じ文で同じ名前の外部キーを足せず（ERROR 1826）、
@@ -227,6 +263,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           failed(statement, error, snapshot);
         } else {
           ensureForeignKeyIndexes(state);
+          if (!state.table.temporary && !exactTable(nameBefore, state.table.table)) {
+            gone.push({ name: nameBefore, how: '名前を変えた' });
+            unGone(state.table.table);
+          }
           const warnings = [
             ...dropIgnoredForeignKeys(state),
             ...statement.actions.flatMap((a) =>
@@ -259,7 +299,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'createIndex': {
         const state = find(statement.table);
         if (!state) {
-          notCreated(statement.table, 'CREATE INDEX の索引', statement.sourceSpan);
+          const missing = goneError(statement.table);
+          if (missing) rejected(statement, missing);
+          else notCreated(statement.table, 'CREATE INDEX の索引', statement.sourceSpan);
           break;
         }
         // 索引を足したあとの表で、ALTER TABLE ADD INDEX と同じ誤りを調べる（全文索引に入れられない列、索引の大きさなど）
@@ -278,7 +320,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'dropIndex': {
         const state = find(statement.table);
         if (!state) {
-          notCreated(statement.table, 'DROP INDEX の削除', statement.sourceSpan);
+          const missing = goneError(statement.table);
+          if (missing) rejected(statement, missing);
+          else notCreated(statement.table, 'DROP INDEX の削除', statement.sourceSpan);
           break;
         }
         const snapshot = takeSnapshot(tables);
@@ -296,17 +340,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'renameTable': {
         const snapshot = takeSnapshot(tables);
         let error: string | undefined;
+        const renamed: { from: DdlName; to: DdlName }[] = [];
         for (const { from, to } of statement.renames) {
           const state = find(from);
           const existing = find(to);
-          if (existing && existing !== state) {
+          if (existing && existing !== state && existing.table.table.name === to.name) {
             error = `表 ${tableName(to)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
             break;
           }
           if (!state) {
+            error = goneError(from);
+            if (error) break;
             notCreated(from, 'RENAME TABLE の名前の変更', statement.sourceSpan);
             continue;
           }
+          if (!state.table.temporary) renamed.push({ from: state.table.table, to });
           state.createdAs ??= state.table.table;
           renameReferencedTable(tables, state.table.table, to, statement.sourceSpan);
           renameGeneratedNames(state, to);
@@ -314,9 +362,27 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           state.altered = true;
         }
         if (error) failed(statement, error, snapshot);
+        else {
+          for (const { from, to } of renamed) {
+            unGone(to);
+            gone.push({ name: from, how: '名前を変えた' });
+          }
+        }
         break;
       }
       case 'dropTable': {
+        // 同じ表を 2 回書くと、IF EXISTS を書いても ERROR 1066 になる。無いと分かる表は IF EXISTS を書かなければ ERROR 1051 で、
+        // ほかの表も消さない（MySQL 8.4.13 で確かめた）
+        const twice = statement.tables.find((name, i) => statement.tables.findIndex((other) => exactTable(other, name)) !== i);
+        const dropError = twice
+          ? `表 ${tableName(twice)} を 2 回書いたので、MySQL はエラーにします（ERROR 1066）。`
+          : statement.ifExists || statement.temporary
+            ? undefined
+            : statement.tables.map((name) => goneError(name, '1051')).find((message) => message !== undefined);
+        if (dropError) {
+          rejected(statement, dropError);
+          break;
+        }
         const dropping = statement.tables.map((name) => find(name, statement.temporary ? true : undefined)).filter((state): state is DdlTableState => state !== undefined);
         // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら消せない（ERROR 3730）。
         // mysqldump の出力のように foreign_key_checks を 0 にしてから消すことが多いので、表の定義には当てる
@@ -331,13 +397,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             problems.set(statement, list);
           }
         }
-        for (const state of dropping) state.droppedBy = statement.sourceSpan;
+        for (const state of dropping) {
+          state.droppedBy = statement.sourceSpan;
+          if (!state.table.temporary) gone.push({ name: state.table.table, how: '削除した' });
+        }
         break;
       }
       case 'truncateTable': {
         // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら空にできない（ERROR 1701。自分自身への外部キーは除く。
         // MySQL 8.4.13 で確かめた）。DROP TABLE と同じく、foreign_key_checks を 0 にしてから実行することがあるので、注意として伝える
         const state = find(statement.table);
+        const missing = state ? undefined : goneError(statement.table);
+        if (missing) {
+          rejected(statement, missing);
+          break;
+        }
         const child = state && referencingForeignKeys(tables, state.table.table).find(({ state: other }) => other !== state);
         if (child) {
           problems.set(statement, [
@@ -582,7 +656,7 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
     });
   if (action.kind === 'renameTable') {
     const other = tables.find(
-      (s) => s !== state && !s.droppedBy && s.table.temporary === table.temporary && sameTable(s.table.table, action.newName),
+      (s) => s !== state && !s.droppedBy && s.table.temporary === table.temporary && exactTable(s.table.table, action.newName),
     );
     if (other) return `表 ${tableName(action.newName)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
   }
@@ -2720,6 +2794,14 @@ function sameName(a: string | undefined, b: string | undefined): boolean {
  * 表の名前が同じか。表の名前の大文字と小文字を区別するかは OS で変わるので、区別しない側で比べる。
  * データベース名を書いていない側は、同じデータベースの表とみなす
  */
+/**
+ * 同じ書き方の表の名前か。表の名前の大文字と小文字は、Unix では区別し、Windows と macOS では区別しない
+ * （11.2.3 Identifier Case Sensitivity）。どちらでもエラーになると分かるときだけ伝えるため、書き方が同じときだけ同じと見なす
+ */
+function exactTable(a: DdlName, b: DdlName): boolean {
+  return (!a.schema || !b.schema || a.schema === b.schema) && a.name === b.name;
+}
+
 function sameTable(a: DdlName, b: DdlName): boolean {
   const sameSchema = !a.schema || !b.schema || sameName(a.schema, b.schema);
   return sameSchema && sameName(a.name, b.name);
