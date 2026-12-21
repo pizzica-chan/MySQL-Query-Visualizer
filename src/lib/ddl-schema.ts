@@ -231,9 +231,17 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           sameNameAdded?.kind === 'addForeignKey'
             ? `外部キー ${sameNameAdded.foreignKey.constraintName} を消す文で、同じ名前の外部キーを足すと、MySQL はエラーにします（ERROR 1826）。消す文と足す文を分けます。`
             : undefined;
+        if (state.known) error ??= sameStatementTargetError(state.table, statement);
         const { actions, temporaryNames } = swapRenames(state, statement, tables);
         const original = (name: string) => temporaryNames.get(name) ?? name;
         for (const [i, action] of actions.entries()) {
+          // 同じ CHECK 制約を 2 回消してもエラーにならない（MySQL 8.4.13 で確かめた）ので、2 回目は飛ばす
+          if (
+            action.kind === 'dropCheck' &&
+            actions.slice(0, i).some((a) => a.kind === 'dropCheck' && sameName(a.name.name, action.name.name))
+          ) {
+            continue;
+          }
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
             const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
             const previous = state.table.columns[columnIndex(state.table, oldName)];
@@ -580,6 +588,75 @@ function partitionReferencedError(state: DdlTableState, statement: DdlAlterTable
   const child = referencingForeignKeys(tables, state.table.table).find(({ state: other }) => other !== state);
   if (!child) return undefined;
   return `表 ${tableName(state.table.table)} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、パーティションに分けられず、MySQL はエラーにします（ERROR 1506）。`;
+}
+
+/**
+ * 1 つの ALTER TABLE の中で、列・索引・CHECK 制約を指す変更の誤り。MySQL は文の前の表の定義で名前を探し、消す変更を先に当てる。
+ * - 列: DROP COLUMN は前からある列だけを消せる（2 回目や足した列は ERROR 1091）。MODIFY・CHANGE・RENAME COLUMN・ALTER COLUMN は、
+ *   前からある列のうち、消さない列を 1 つの変更で 1 回だけ指せる（ほかは 1054）
+ * - 索引: DROP INDEX は前からある索引だけ（1091）。RENAME INDEX・ALTER INDEX は前からある索引のうち消さない索引だけ（1176）
+ * - CHECK 制約: DROP CHECK は前からある CHECK 制約だけ（3821、DROP CONSTRAINT は 3940。同じ制約を 2 回消すのはよい）。
+ *   ALTER CHECK は消さない CHECK 制約だけ
+ * どれも MySQL 8.4.13 で確かめた
+ */
+function sameStatementTargetError(table: DdlCreateTable, statement: DdlAlterTable): string | undefined {
+  const where = `表 ${tableName(table.table)} の`;
+  const has = (list: readonly string[], name: string) => list.some((n) => sameName(n, name));
+  const columns = table.columns.map((c) => c.name);
+  const indexes = table.indexes.map(indexName);
+  const checks = table.checks.flatMap((c) => (c.name === undefined ? [] : [c.name]));
+  const droppedColumns: string[] = [];
+  const droppedIndexes: string[] = [];
+  const droppedChecks: string[] = [];
+  for (const action of statement.actions) {
+    if (action.kind === 'dropColumn') {
+      const name = action.column.name;
+      if (!has(columns, name) || has(droppedColumns, name)) {
+        return `列 ${name} は、この文の前の${where}列に無いか、この文で 2 回消しているので、MySQL はエラーにします（ERROR 1091）。`;
+      }
+      droppedColumns.push(name);
+    } else if (action.kind === 'dropIndex' || action.kind === 'dropPrimaryKey') {
+      const name = action.kind === 'dropIndex' ? action.index.name : 'PRIMARY';
+      if (!has(indexes, name) || has(droppedIndexes, name)) {
+        return `索引 ${name} は、この文の前の${where}索引に無いか、この文で 2 回消しているので、MySQL はエラーにします（ERROR 1091）。`;
+      }
+      droppedIndexes.push(name);
+    } else if (action.kind === 'dropCheck' && has(table.checks.flatMap((c) => (c.name === undefined ? [] : [c.name])), action.name.name)) {
+      droppedChecks.push(action.name.name);
+    }
+  }
+  const usedColumns: string[] = [];
+  for (const action of statement.actions) {
+    const target =
+      action.kind === 'modifyColumn'
+        ? action.column.name
+        : action.kind === 'changeColumn' || action.kind === 'renameColumn'
+          ? action.oldName.name
+          : action.kind === 'setDefault' || action.kind === 'dropDefault' || action.kind === 'setColumnVisibility'
+            ? action.column.name
+            : undefined;
+    if (target !== undefined) {
+      if (!has(columns, target) || has(droppedColumns, target) || has(usedColumns, target)) {
+        return `列 ${target} は、この文の前の${where}列に無いか、この文でほかにも消したり変えたりしているので、MySQL はエラーにします（ERROR 1054）。1 つの列は 1 つの文で 1 回だけ変えられます。`;
+      }
+      usedColumns.push(target);
+      // 名前を入れ替える変更は前もって当てるので、CHECK 制約が使う列の名前の変更（ERROR 3959）をここで調べる
+      const renamed = action.kind === 'renameColumn' || (action.kind === 'changeColumn' && !sameName(action.oldName.name, action.column.name));
+      const check = renamed ? table.checks.find((c) => has(checkColumns(c, columns), target)) : undefined;
+      if (check) return `列 ${target} は CHECK 制約 ${check.name} が使っているので、名前を変えると MySQL はエラーにします（ERROR 3959）。`;
+    }
+    const index = action.kind === 'renameIndex' ? action.oldName.name : action.kind === 'setIndexVisibility' ? action.index.name : undefined;
+    if (index !== undefined && (!has(indexes, index) || has(droppedIndexes, index))) {
+      return `索引 ${index} は、この文の前の${where}索引に無いか、この文で消しているので、MySQL はエラーにします（ERROR 1176）。`;
+    }
+    if (action.kind === 'dropCheck' && !has(checks, action.name.name) && !action.constraint) {
+      return `CHECK 制約 ${action.name.name} は、この文の前の${where}CHECK 制約に無いので、MySQL はエラーにします（ERROR 3821）。`;
+    }
+    if (action.kind === 'alterCheck' && has(droppedChecks, action.name.name)) {
+      return `CHECK 制約 ${action.name.name} は、この文で消しているので、MySQL はエラーにします（ERROR 3821）。`;
+    }
+  }
+  return undefined;
 }
 
 /** 注記で文を指す名前（CREATE TABLE t など） */

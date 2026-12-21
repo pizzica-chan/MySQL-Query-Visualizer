@@ -288,6 +288,21 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD COLUMN x INT, DROP COLUMN x', code: '1091' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z MODIFY b INT, DROP COLUMN b', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME COLUMN b TO y, MODIFY y INT', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z CHANGE b y INT, CHANGE y w INT', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z MODIFY b BIGINT, ALTER COLUMN b SET DEFAULT 1', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ALTER COLUMN b SET DEFAULT 1, ALTER COLUMN b DROP DEFAULT', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD COLUMN x INT, ALTER COLUMN x SET DEFAULT 1', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP COLUMN b, ADD COLUMN b INT, MODIFY b BIGINT', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME INDEX i TO j, DROP INDEX j', code: '1091' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD INDEX j (b), DROP INDEX j', code: '1091' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD INDEX j (b), ALTER INDEX j INVISIBLE', code: '1176' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME INDEX i TO j, RENAME INDEX j TO m', code: '1176' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD CONSTRAINT k2 CHECK (b > 0), DROP CHECK k2', code: '3821' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP CHECK k, ALTER CHECK k NOT ENFORCED', code: '3821' },
+  { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME COLUMN a TO b, RENAME COLUMN b TO a', code: '3959' },
   { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); ALTER TABLE z ALTER CHECK x NOT ENFORCED', code: '3821' },
   { sql: 'CREATE TABLE z (a INT, CONSTRAINT c CHECK (a > 0)); ALTER TABLE z ALTER CONSTRAINT x NOT ENFORCED', code: '3940' },
   { sql: 'CREATE TABLE z (a INT, UNIQUE KEY u (a)); ALTER TABLE z ALTER CONSTRAINT u NOT ENFORCED', code: '3941' },
@@ -603,6 +618,13 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP CHECK k, DROP CHECK k',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP COLUMN b, CHANGE c b INT',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z CHANGE c b INT, DROP COLUMN b',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP COLUMN b, ADD COLUMN b INT',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z DROP INDEX i, ADD INDEX i (b)',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME COLUMN b TO c, RENAME COLUMN c TO b',
+  'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD COLUMN d INT, ADD COLUMN e INT AFTER d',
   'CREATE TABLE z (a INT, CHECK (NOT a))',
   'CREATE TABLE z (a INT, CHECK (a IS NULL))',
   'CREATE TABLE z (a INT, CHECK (TRUE))',
