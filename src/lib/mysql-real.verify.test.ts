@@ -272,6 +272,19 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(actual.map(normalize)).toEqual(expected.map(normalize));
   });
 
+  it('文字セットを書かない列の索引の大きさは、データベースの既定の文字セットで決まる', () => {
+    ensureMySql();
+    // このツールは注意だけを出す（エラーとは決めない）。既定の utf8mb4 のデータベースではエラーになり、latin1 なら作れる
+    const sql = 'CREATE TABLE z (a VARCHAR(800), UNIQUE (a))';
+    const run = (charset: string) =>
+      docker(
+        ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw'],
+        `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check${charset}; USE ddl_check; ${sql}; DROP DATABASE ddl_check;`,
+      ).stderr;
+    expect(run('')).toContain('ERROR 1071');
+    expect(run(' CHARACTER SET latin1')).not.toContain('ERROR');
+  });
+
   it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
     for (const { sql } of DDL_VALID_SAMPLES) expect(() => parseDdl(sql)).not.toThrow();
     for (const { sql } of DDL_INVALID_SAMPLES) expect(() => parseDdl(sql)).toThrow();

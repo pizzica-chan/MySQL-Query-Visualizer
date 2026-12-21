@@ -231,6 +231,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           sameNameAdded?.kind === 'addForeignKey'
             ? `外部キー ${sameNameAdded.foreignKey.constraintName} を消す文で、同じ名前の外部キーを足すと、MySQL はエラーにします（ERROR 1826）。消す文と足す文を分けます。`
             : undefined;
+        // 外部キーのある表のエンジンを変える誤りは、ほかの誤りより先に調べられる（MySQL 8.4.13 で確かめた）
+        error ??= engineChangeError(state, statement, tables);
         if (state.known) error ??= sameStatementTargetError(state.table, statement);
         const { actions, temporaryNames } = swapRenames(state, statement, tables);
         const original = (name: string) => temporaryNames.get(name) ?? name;
@@ -260,6 +262,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         error ??= generatedDependencyError(state, columnsBefore);
         error ??= partitionReferencedError(state, statement, tables);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
+        if (state.known && statement.actions.some((a) => a.kind === 'convertCharset')) error ??= convertKeyLengthError(state.table);
         if (state.known) error ??= definitionError(state.table);
         error ??= constraintNameError(state, tables);
         error ??= foreignKeyParentError(state, tables, addedForeignKeys);
@@ -707,6 +710,24 @@ function restore(tables: DdlTableState[], snapshot: Snapshot): void {
   tables.length = snapshot.length;
 }
 
+/**
+ * 外部キーの子か親になっている InnoDB の表のエンジンを、InnoDB 以外に変える誤り（15.1.20.5 FOREIGN KEY Constraints）。
+ * 同じ文で外部キーを消しても、foreign_key_checks を 0 にしても、MySQL 8.4.13 はエラーにした
+ */
+function engineChangeError(state: DdlTableState, statement: DdlAlterTable, tables: readonly DdlTableState[]): string | undefined {
+  const engine = statement.actions
+    .flatMap((a) => (a.kind === 'tableOptions' ? a.options.filter((o) => o.name === 'ENGINE') : []))
+    .at(-1)?.value;
+  if (engine === undefined || otherEngine(state.table)) return undefined;
+  const upper = engine.toUpperCase();
+  if (!STORAGE_ENGINES.has(upper) || DISABLED_ENGINES.has(upper) || upper === 'INNODB' || upper === 'INNOBASE') return undefined;
+  const child = state.table.foreignKeys.length > 0;
+  const parent = referencingForeignKeys(tables, state.table.table).length > 0;
+  if (!child && !parent) return undefined;
+  const role = child && parent ? '外部キーの子と親' : child ? '外部キーの子' : '外部キーの親';
+  return `表 ${tableName(state.table.table)} は${role}になっているので、ストレージエンジンを ${engine} に変えられず、MySQL はエラーにします（ERROR 3776）。同じ文で外部キーを消しても、foreign_key_checks を 0 にしてもエラーになるので、外部キーは先に別の文で消します。`;
+}
+
 /** 表 target を参照する外部キー（削除した表のものを除く） */
 function referencingForeignKeys(
   tables: readonly DdlTableState[],
@@ -938,6 +959,7 @@ function definitionError(table: DdlCreateTable): string | undefined {
     primaryKeyIndexError(table) ??
     typeError(table) ??
     defaultError(table) ??
+    engineError(table) ??
     // パーティションに分けた表の全文索引は、列の型より先に調べられる（MySQL 8.4.13 で確かめた）
     (table.partition && !table.temporary && table.indexes.some((index) => index.kind === 'FULLTEXT')
       ? 'パーティションに分ける表には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。'
@@ -1053,7 +1075,7 @@ const FIXED_KEY_BYTES: Record<string, number> = { TINYINT: 1, SMALLINT: 2, MEDIU
  * 索引に入れる列の大きさ（バイト）の、少なく見積もった値。文字セットが分からない文字列は 1 文字 1 バイトで数えるので、
  * これが上限を超えれば、MySQL も必ずエラーにする
  */
-function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number]): number {
+function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number], unknownCharsetBytes = 1): number {
   const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
   if (!column) return 0;
   const { type } = column;
@@ -1064,7 +1086,7 @@ function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number]): n
   if (!Number.isFinite(length)) return 0;
   if (!column.type.textual) return length;
   const charset = columnCharset(column);
-  return length * (charset === undefined ? 1 : (CHARSET_BYTES[charset] ?? 1));
+  return length * (charset === undefined ? unknownCharsetBytes : (CHARSET_BYTES[charset] ?? 1));
 }
 
 /**
@@ -1073,27 +1095,47 @@ function keyPartBytes(table: DdlCreateTable, part: DdlIndex['parts'][number]): n
  * どの sql_mode でもエラーになる。列が 1 つの一意でない索引は、厳格モードでなければ長さを切り詰めて作るので、注意として伝える。
  * どれも MySQL 8.4.13 で確かめた（ERROR 1071）
  */
-function keyLengthProblems(table: DdlCreateTable): { message: string; fails: boolean }[] {
+function keyLengthProblems(table: DdlCreateTable): { message: string; fails: boolean; index: DdlIndex; bytes: number; limit: number }[] {
   const option = (name: string) => table.options.find((o) => o.name === name)?.value.toUpperCase();
   const engine = option('ENGINE');
   if (engine !== undefined && engine !== 'INNODB') return [];
   const rowFormat = option('ROW_FORMAT');
   const limit = rowFormat === 'COMPACT' || rowFormat === 'REDUNDANT' ? 767 : 3072;
-  const problems: { message: string; fails: boolean }[] = [];
+  const problems: { message: string; fails: boolean; index: DdlIndex; bytes: number; limit: number }[] = [];
   for (const index of table.indexes) {
     if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') continue;
-    const bytes = index.parts.reduce((sum, part) => sum + keyPartBytes(table, part), 0);
-    if (bytes <= limit) continue;
     const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
-    const fails = index.kind !== 'INDEX' || index.parts.length > 1;
-    problems.push({
-      message: `${label}の大きさが ${bytes} バイト以上になり、上限の ${limit} バイトを超えるので、${
-        fails ? 'MySQL はエラーにします' : '既定の sql_mode では MySQL がエラーにします'
-      }（ERROR 1071）。${fails ? '' : '厳格モードでなければ、索引に入れる長さを切り詰めて作ります。'}`,
-      fails,
-    });
+    const strict = index.kind !== 'INDEX' || index.parts.length > 1;
+    const result = strict ? 'MySQL はエラーにします（ERROR 1071）。' : '既定の sql_mode では MySQL がエラーにします（ERROR 1071）。厳格モードでなければ、索引に入れる長さを切り詰めて作ります。';
+    const bytes = index.parts.reduce((sum, part) => sum + keyPartBytes(table, part), 0);
+    if (bytes > limit) {
+      problems.push({ message: `${label}の大きさが ${bytes} バイト以上になり、上限の ${limit} バイトを超えるので、${result}`, fails: strict, index, bytes, limit });
+      continue;
+    }
+    // 文字セットを書いていない列は、データベースの既定の文字セットで決まるので、MySQL 8.4 の既定の utf8mb4（4 バイト）で数えて注意する
+    const assumed = index.parts.reduce((sum, part) => sum + keyPartBytes(table, part, 4), 0);
+    if (assumed > limit) {
+      problems.push({
+        message: `文字セットを書いていない列があるので、${label}の大きさはデータベースの既定の文字セットで決まります。MySQL 8.4 の既定の utf8mb4 なら ${assumed} バイト以上になり、上限の ${limit} バイトを超えるので、${result}`,
+        fails: false,
+        index,
+        bytes: assumed,
+        limit,
+      });
+    }
   }
   return problems;
+}
+
+/**
+ * CONVERT TO CHARACTER SET で文字列の列が長くなり、主キーと一意索引が上限を超える誤り。
+ * MySQL 8.4.13 は ERROR 1071 ではなく ERROR 3886 にした（列が 2 つ以上の一意でない索引は ERROR 1071 のまま）
+ */
+function convertKeyLengthError(table: DdlCreateTable): string | undefined {
+  const problem = keyLengthProblems(table).find((p) => p.fails && (p.index.kind === 'PRIMARY' || p.index.kind === 'UNIQUE'));
+  if (!problem) return undefined;
+  const label = problem.index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(problem.index)} `;
+  return `CONVERT TO CHARACTER SET で列の文字セットが変わると、${label}の大きさが ${problem.bytes} バイト以上になり、上限の ${problem.limit} バイトを超えるので、MySQL はエラーにします（ERROR 3886）。`;
 }
 
 /** 列と索引の並びの誤り（同じ名前の列・索引、2 つ目の主キー、無い列を使う索引など） */
@@ -2652,12 +2694,120 @@ const STORAGE_ENGINES = new Set([
   'FEDERATED', 'NDB', 'NDBCLUSTER', 'NDBINFO', 'PERFORMANCE_SCHEMA', 'EXAMPLE', 'TEMPTABLE', 'RAPID', 'MYSQL_RAPID',
 ]);
 
+/**
+ * MySQL の既定の設定では表を作れないストレージエンジン。MySQL 8.4.13 の SHOW ENGINES で使えず、
+ * 既定の sql_mode ではエラー（ERROR 1286）、そうでなければ既定のエンジンで作った
+ */
+const DISABLED_ENGINES = new Set(['FEDERATED', 'NDB', 'NDBCLUSTER', 'NDBINFO', 'EXAMPLE', 'TEMPTABLE', 'RAPID', 'MYSQL_RAPID']);
+
 function engineWarnings(table: DdlCreateTable): string[] {
   const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
-  if (engine === undefined || STORAGE_ENGINES.has(engine.toUpperCase())) return [];
+  if (engine === undefined) return [];
+  if (DISABLED_ENGINES.has(engine.toUpperCase())) {
+    return [
+      `ストレージエンジン ${engine} は、MySQL の既定の設定では使えないので、既定の sql_mode では MySQL がエラーにします（ERROR 1286）。sql_mode に NO_ENGINE_SUBSTITUTION が無ければ、既定のエンジンで作ります。`,
+    ];
+  }
+  if (STORAGE_ENGINES.has(engine.toUpperCase())) return [];
   return [
     `ストレージエンジン ${engine} は MySQL に無いので、既定の sql_mode では MySQL がエラーにします（ERROR 1286）。sql_mode に NO_ENGINE_SUBSTITUTION が無ければ、既定のエンジンで作ります。`,
   ];
+}
+
+/**
+ * InnoDB 以外のストレージエンジンでは作れない列と索引（16 Alternative Storage Engines）。
+ * どれも sql_mode を空にしても MySQL 8.4.13 がエラーにした。調べる順番も MySQL 8.4.13 に合わせた
+ */
+function engineError(table: DdlCreateTable): string | undefined {
+  const engine = otherEngine(table);
+  if (engine === undefined) return undefined;
+  const upper = engine.toUpperCase();
+  if (upper === 'PERFORMANCE_SCHEMA') {
+    return 'ストレージエンジン PERFORMANCE_SCHEMA は MySQL が自分で使うもので、表を作れないので、MySQL はエラーにします（ERROR 1683）。';
+  }
+  const where = `ストレージエンジン ${engine} の表`;
+  const merge = upper === 'MERGE' || upper === 'MRG_MYISAM' || upper === 'MRG_MERGE';
+  if (table.partition && !table.temporary) {
+    return upper === 'CSV' || merge
+      ? `${where}はパーティションに分けられないので、MySQL はエラーにします（ERROR 1572）。`
+      : `${where}はパーティションに分けられないので、MySQL はエラーにします（ERROR 1178）。パーティションに分けられるのは InnoDB の表だけです。`;
+  }
+  const spatial = table.columns.find((column) => SPATIAL_TYPES.has(column.type.name));
+  const spatialError = () =>
+    spatial && `${where}には位置の情報の型（GEOMETRY・POINT など）の列を作れないので、列 ${spatial.name} があると、MySQL はエラーにします（ERROR 1178）。`;
+  const generated = table.columns.find((column) => column.generated);
+  const generatedError = () => generated && `${where}には生成列を作れないので、列 ${generated.name} があると、MySQL はエラーにします（ERROR 3106）。`;
+  // 関数のキー部分（(式)）は、MySQL が隠れた VIRTUAL の生成列にして索引を作る
+  const virtualIndexed = (index: DdlIndex) =>
+    index.parts.some((part) => part.expr !== undefined || table.columns[columnIndex(table, part.column ?? '')]?.generated?.stored === false);
+  /** 索引を前から見て、最初に作れないもの */
+  const indexError = (kinds: { fulltext?: boolean; spatial?: boolean; virtual?: boolean }) => {
+    for (const index of table.indexes) {
+      if (kinds.fulltext && index.kind === 'FULLTEXT') return `${where}には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。`;
+      if (kinds.spatial && index.kind === 'SPATIAL') return `${where}には空間索引を作れないので、MySQL はエラーにします（ERROR 1464）。`;
+      if (kinds.virtual && index.kind !== 'FULLTEXT' && index.kind !== 'SPATIAL' && virtualIndexed(index)) {
+        const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+        return `${where}では、VIRTUAL の生成列と関数のキー部分（(式)）を索引に入れられないので、${label}を作れず、MySQL はエラーにします（ERROR 1478）。`;
+      }
+    }
+    return undefined;
+  };
+  const autoIncrement = (column: DdlColumn) => column.autoIncrement || column.type.name === 'SERIAL' || column.serialDefaultValue;
+  const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+  const notNull = (column: DdlColumn) =>
+    column.nullable === false || autoIncrement(column) || primary?.parts.some((part) => part.column !== undefined && sameName(part.column, column.name));
+  switch (upper) {
+    case 'MEMORY':
+    case 'HEAP': {
+      const lob = table.columns.find((column) => BLOB_TEXT_TYPES.has(column.type.name) || column.type.name === 'JSON');
+      return (
+        spatialError() ??
+        (lob && `${where}には TEXT・BLOB・JSON の列を作れないので、列 ${lob.name} があると、MySQL はエラーにします（ERROR 1163）。`) ??
+        indexError({ fulltext: true, virtual: true }) ??
+        generatedError()
+      );
+    }
+    case 'CSV': {
+      const auto = table.columns.find(autoIncrement);
+      const nullable = table.columns.find((column) => !notNull(column));
+      return (
+        spatialError() ??
+        (auto && `${where}には AUTO_INCREMENT の列を作れないので、列 ${auto.name} があると、MySQL はエラーにします（ERROR 1164）。`) ??
+        (table.indexes.length > 0 ? `${where}には索引を作れないので、MySQL はエラーにします（ERROR 1069）。主キーと UNIQUE も索引です。` : undefined) ??
+        generatedError() ??
+        (nullable && `${where}には NULL を許す列を作れないので、列 ${nullable.name} に NOT NULL を書かないと、MySQL はエラーにします（ERROR 1178）。`)
+      );
+    }
+    case 'ARCHIVE': {
+      if (table.indexes.length > 1) return `${where}に作れる索引は 1 つだけなので、MySQL はエラーにします（ERROR 1069）。主キーと UNIQUE も索引です。`;
+      const kindError = indexError({ fulltext: true, spatial: true, virtual: true });
+      if (kindError) return kindError;
+      const index = table.indexes[0];
+      const nullable = index?.parts.flatMap((part) => {
+        const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+        return column && !notNull(column) ? [column] : [];
+      })[0];
+      if (index && nullable) {
+        return `${where}の索引には NULL を許す列を入れられないので、列 ${nullable.name} に NOT NULL を書かないと、MySQL はエラーにします（ERROR 1121）。`;
+      }
+      const generatedProblem = generatedError();
+      if (generatedProblem) return generatedProblem;
+      const onlyAutoIncrement =
+        index?.parts.length === 1 && index.parts[0]!.column !== undefined && table.columns.some((column) => autoIncrement(column) && sameName(column.name, index.parts[0]!.column!));
+      // AUTO_INCREMENT の列が索引の先頭に無いときは、ERROR 1075 が先になる
+      if (index && !onlyAutoIncrement && !autoIncrementError(table)) {
+        const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+        return `${where}に作れる索引は、AUTO_INCREMENT の列 1 つだけの索引なので、${label}を作れず、MySQL はエラーにします（ERROR 1030）。`;
+      }
+      return undefined;
+    }
+    case 'BLACKHOLE':
+      return indexError({ spatial: true, virtual: true }) ?? generatedError();
+    case 'MYISAM':
+      return indexError({ virtual: true });
+    default:
+      return merge ? generatedError() : undefined;
+  }
 }
 
 /**
@@ -2668,7 +2818,7 @@ function otherEngine(table: DdlCreateTable): string | undefined {
   const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
   if (engine === undefined) return undefined;
   const upper = engine.toUpperCase();
-  return STORAGE_ENGINES.has(upper) && upper !== 'INNODB' && upper !== 'INNOBASE' ? engine : undefined;
+  return STORAGE_ENGINES.has(upper) && !DISABLED_ENGINES.has(upper) && upper !== 'INNODB' && upper !== 'INNOBASE' ? engine : undefined;
 }
 
 /**

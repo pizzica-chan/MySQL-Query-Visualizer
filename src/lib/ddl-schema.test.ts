@@ -362,6 +362,16 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problems.map((p) => [p.fails, p.message.includes(`ERROR ${code}`)])).toEqual([[false, true]]);
     });
 
+    it('文字セットを書かない列の索引は、MySQL 8.4 の既定の utf8mb4 で数えて、上限を超えるなら注意する', () => {
+      // データベースの既定の文字セットで決まるので、エラーとは決めない（mysql-real.verify.test.ts が両方の文字セットで確かめる）
+      const problemsOf = (sql: string) => [...schemaOf(sql).schema.problems.values()].flat();
+      expect(problemsOf('CREATE TABLE z (a VARCHAR(800), UNIQUE (a))').map((p) => [p.fails, p.message.includes('utf8mb4'), p.message.includes('ERROR 1071')])).toEqual([
+        [false, true, true],
+      ]);
+      expect(problemsOf('CREATE TABLE z (a VARCHAR(800), UNIQUE (a)) CHARSET latin1')).toEqual([]);
+      expect(problemsOf('CREATE TABLE z (a VARCHAR(700), UNIQUE (a))')).toEqual([]);
+    });
+
     it('外部キーに MySQL が付ける名前の番号は、同じ文で消した外部キーの番号の次から付ける', () => {
       // MySQL 8.4.13 の SHOW CREATE TABLE と同じ: 同じ文で消すと c_ibfk_3、別の文で消すと c_ibfk_1 を使い直す
       const base = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT, b INT, FOREIGN KEY (pid) REFERENCES p (id), FOREIGN KEY (b) REFERENCES p (id));';
