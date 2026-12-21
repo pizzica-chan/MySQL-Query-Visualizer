@@ -2154,6 +2154,13 @@ function indexKindError(table: DdlCreateTable): string | undefined {
     if (index.kind === 'SPATIAL' && index.parts.length > 1) {
       return '空間索引に入れられる列は 1 つだけなので、MySQL はエラーにします（ERROR 1070）。';
     }
+    // 全文索引には VIRTUAL の生成列を入れられない。列の型より先に調べられる（どのストレージエンジンでも。MySQL 8.4.13 で確かめた）
+    const virtual = index.parts
+      .map((part) => (part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)]))
+      .find((column) => column?.generated && !column.generated.stored);
+    if (index.kind === 'FULLTEXT' && virtual) {
+      return `全文索引には VIRTUAL の生成列 ${virtual.name} を入れられないので、MySQL はエラーにします（ERROR 3106）。`;
+    }
     for (const part of index.parts) {
       const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
       if (!column) continue;
