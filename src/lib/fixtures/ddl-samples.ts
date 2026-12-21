@@ -288,6 +288,22 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: `CREATE TABLE ${'a'.repeat(65)} (a INT)`, code: '1059' },
+  { sql: `CREATE TABLE z (${'あ'.repeat(65)} INT)`, code: '1059' },
+  { sql: `CREATE TABLE z (a INT, KEY ${'a'.repeat(65)} (a))`, code: '1059' },
+  { sql: `CREATE TABLE z (a INT, CONSTRAINT ${'a'.repeat(65)} CHECK (a > 0))`, code: '1059' },
+  { sql: `CREATE TABLE ${'c'.repeat(60)} (a INT, CHECK (a > 0))`, code: '1059' },
+  { sql: `CREATE TABLE ${'c'.repeat(60)} (a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES ${'c'.repeat(60)} (a))`, code: '1059' },
+  { sql: `CREATE TABLE z (a INT); ALTER TABLE z ADD COLUMN ${'a'.repeat(65)} INT`, code: '1059' },
+  { sql: 'CREATE TABLE z (a INT); ALTER TABLE z ALTER INDEX x INVISIBLE', code: '1176' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); ALTER TABLE z ALTER INDEX `PRIMARY` INVISIBLE', code: '3522' },
+  { sql: 'CREATE TABLE z (a INT NOT NULL, UNIQUE KEY u (a)); ALTER TABLE z ALTER INDEX u INVISIBLE', code: '3522' },
+  { sql: 'CREATE TABLE z (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY v (b) INVISIBLE, UNIQUE KEY u (a))', code: '3522' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ORDER BY c', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a) VIRTUAL, PRIMARY KEY (b))', code: '3106' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a) VIRTUAL); ALTER TABLE z ADD PRIMARY KEY (b)', code: '3106' },
+  { sql: 'DROP DATABASE ddl_check; CREATE DATABASE ddl_check; CREATE DATABASE ddl_check', code: '1007' },
+  { sql: 'DROP DATABASE ddl_check; DROP DATABASE ddl_check', code: '1008' },
   { sql: 'CREATE TABLE z (a INT); ALTER TABLE z ADD PARTITION (PARTITION p1 VALUES LESS THAN (5))', code: '1505' },
   { sql: 'CREATE TABLE z (a INT); ALTER TABLE z REMOVE PARTITIONING', code: '1505' },
   { sql: 'CREATE TABLE z (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p1 VALUES LESS THAN (9)); ALTER TABLE z DROP PARTITION p9', code: '1507' },
@@ -522,6 +538,21 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  `CREATE TABLE z (${'あ'.repeat(64)} INT)`,
+  `CREATE TABLE ${'c'.repeat(58)} (a INT, CHECK (a > 0))`,
+  'CREATE TABLE z (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY u (a), UNIQUE KEY v (b)); ALTER TABLE z ALTER INDEX v INVISIBLE',
+  'CREATE TABLE z (a INT NULL, UNIQUE KEY u (a)); ALTER TABLE z ALTER INDEX u INVISIBLE',
+  'CREATE TABLE z (a INT, KEY x (a)); ALTER TABLE z ALTER INDEX X INVISIBLE',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ORDER BY B',
+  'CREATE TABLE z (a INT, b INT AS (a) STORED, PRIMARY KEY (b))',
+  'CREATE TABLE z (a INT, b INT AS (a) VIRTUAL, UNIQUE (b))',
+  'CREATE TABLE z (x INT, FOREIGN KEY (x) REFERENCES nosuch (a)) ENGINE = MyISAM',
+  'CREATE TABLE y (a INT PRIMARY KEY); CREATE TABLE z (x VARCHAR(3), FOREIGN KEY (x) REFERENCES y (zz)) ENGINE = MyISAM',
+  'CREATE TABLE y (a INT PRIMARY KEY); CREATE TABLE z (x INT) ENGINE = MyISAM; ALTER TABLE z ADD FOREIGN KEY (x) REFERENCES y (zz)',
+  'CREATE TABLE y (a INT PRIMARY KEY); CREATE TABLE z (x INT, FOREIGN KEY (x) REFERENCES y (a)) ENGINE = MyISAM; DROP TABLE y',
+  `CREATE TABLE z (a INT COMMENT '${'あ'.repeat(1024)}')`,
+  'DROP DATABASE ddl_check; CREATE DATABASE ddl_check; CREATE DATABASE IF NOT EXISTS ddl_check',
+  'DROP DATABASE ddl_check; DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check',
   'CREATE TABLE z (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p1 VALUES LESS THAN (9)); ALTER TABLE z DROP PARTITION P0',
   'CREATE TABLE z (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p1 VALUES LESS THAN (9)); ALTER TABLE z ADD PARTITION (PARTITION p2 VALUES LESS THAN (10))',
   'CREATE TABLE z (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (5), PARTITION p1 VALUES LESS THAN (9)); ALTER TABLE z ANALYZE PARTITION p9',
@@ -629,6 +660,12 @@ export const DDL_NON_STANDARD_KEY_SAMPLES: readonly string[] = [
  * このツールはエラーとは決めずに注意を出す。mysql-real.verify.test.ts が両方の sql_mode で確かめる
  */
 export const DDL_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: `CREATE TABLE z (a INT COMMENT '${'x'.repeat(1025)}')`, code: '1629' },
+  { sql: `CREATE TABLE z (a INT) COMMENT '${'x'.repeat(2049)}'`, code: '1628' },
+  { sql: `CREATE TABLE z (a INT, KEY (a) COMMENT '${'x'.repeat(1025)}')`, code: '1688' },
+  { sql: `CREATE TABLE z (a INT); ALTER TABLE z COMMENT '${'x'.repeat(2049)}'`, code: '1628' },
+  { sql: `CREATE TABLE z (a INT); ALTER TABLE z ADD INDEX i (a) COMMENT '${'x'.repeat(1025)}'`, code: '1688' },
+  { sql: `CREATE TABLE z (a INT); ALTER TABLE z MODIFY a INT COMMENT '${'x'.repeat(1025)}'`, code: '1629' },
   { sql: 'CREATE TABLE z (a VARCHAR(16384) CHARSET utf8mb4)', code: '1074' },
   { sql: 'CREATE TABLE z (a VARCHAR(16384)) CHARSET=utf8mb4', code: '1074' },
   { sql: 'CREATE TABLE z (a VARCHAR(65536) CHARSET latin1)', code: '1074' },

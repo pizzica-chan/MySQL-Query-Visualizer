@@ -73,6 +73,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   const notes: DdlSchema['notes'] = [];
   const previousColumns: DdlSchema['previousColumns'] = new Map();
   const problems: DdlSchema['problems'] = new Map();
+  /**
+   * この SQL で作ったデータベース（true）と削除したデータベース（false）。名前の大文字と小文字は、Unix では区別し、
+   * Windows と macOS では区別しない（11.2.3 Identifier Case Sensitivity）ので、同じ書き方のときだけ同じと見なす
+   */
+  const databases = new Map<string, boolean>();
   /** MySQL がエラーにする文。表の定義を文の前に戻し、当てなかったことを書く */
   const failed = (statement: DdlStatement, message: string, snapshot: Snapshot) => {
     restore(tables, snapshot);
@@ -158,8 +163,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           notes.push({ message: `${statementLabel(statement)} は MySQL がエラーにするので、表の定義に入れていません。${error}`, sourceSpan: statement.sourceSpan });
         } else {
           const warnings = [
+            ...dropIgnoredForeignKeys(state),
             ...engineWarnings(state.table),
             ...strictModeWarnings(state.table.columns),
+            ...commentWarnings(state.table, true, state.table.indexes),
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
           ];
@@ -219,6 +226,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         } else {
           ensureForeignKeyIndexes(state);
           const warnings = [
+            ...dropIgnoredForeignKeys(state),
             ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE')) ? engineWarnings(state.table) : []),
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
@@ -227,6 +235,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
                   ? state.table.columns.filter((c) => sameName(c.name, a.column.name))
                   : [],
               ),
+            ),
+            ...commentWarnings(
+              state.table,
+              statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'COMMENT')),
+              state.table.indexes.filter((index) => !indexesBefore.includes(index)),
             ),
             ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
             // 前からある索引の注意は、CREATE TABLE で伝えたので繰り返さない
@@ -330,8 +343,21 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         break;
       }
       case 'createDatabase': {
-        const error = databaseCharsetError(statement.options, statement.name.name);
+        const name = statement.name.name;
+        const error =
+          databaseCharsetError(statement.options, name) ??
+          (databases.get(name) === true && !statement.ifNotExists
+            ? `データベース ${name} はこの SQL の前の文で作ったので、MySQL はエラーにします（ERROR 1007）。`
+            : undefined);
         if (error) problems.set(statement, [{ message: error, fails: true }]);
+        else databases.set(name, true);
+        break;
+      }
+      case 'dropDatabase': {
+        const name = statement.name.name;
+        if (databases.get(name) === false && !statement.ifExists) {
+          problems.set(statement, [{ message: `データベース ${name} はこの SQL の前の文で削除したので、MySQL はエラーにします（ERROR 1008）。`, fails: true }]);
+        } else databases.set(name, false);
         break;
       }
       default:
@@ -658,6 +684,12 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
       return noColumn(action.column.name) ?? afterError(action.position);
     case 'renameIndex':
       return findIndex(table, action.oldName.name) ? undefined : `索引 ${action.oldName.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
+    case 'setIndexVisibility':
+      return findIndex(table, action.index.name) ? undefined : `索引 ${action.index.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
+    case 'orderBy': {
+      const unknown = action.columns.find((name) => columnIndex(table, name) < 0);
+      return unknown === undefined ? undefined : noColumn(unknown);
+    }
     default:
       return undefined;
   }
@@ -703,7 +735,9 @@ const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VA
  */
 function definitionError(table: DdlCreateTable): string | undefined {
   return (
+    nameLengthError(table) ??
     structureError(table) ??
+    primaryKeyIndexError(table) ??
     typeError(table) ??
     defaultError(table) ??
     // パーティションに分けた表の全文索引は、列の型より先に調べられる（MySQL 8.4.13 で確かめた）
@@ -718,6 +752,50 @@ function definitionError(table: DdlCreateTable): string | undefined {
     autoIncrementError(table) ??
     keyLengthProblems(table).find((p) => p.fails)?.message
   );
+}
+
+/** 名前の長さの上限（11.2.1 Identifier Length Limits。文字の数で数える） */
+const MAX_IDENTIFIER_LENGTH = 64;
+
+/**
+ * 64 文字を超える名前（ERROR 1059）。表・列・索引の名前と、外部キーと CHECK 制約の名前を調べる。
+ * 名前を書かなかった外部キーと CHECK 制約も、MySQL が付ける名前（表の名前_ibfk_1 など）で数える（MySQL 8.4.13 で確かめた）
+ */
+function nameLengthError(table: DdlCreateTable): string | undefined {
+  const names = [
+    table.table.name,
+    ...table.columns.map((column) => column.name),
+    ...table.indexes.flatMap((index) => (index.name === undefined ? [] : [index.name])),
+    ...table.foreignKeys.flatMap((foreignKey) => (foreignKey.constraintName === undefined ? [] : [foreignKey.constraintName])),
+    ...table.checks.flatMap((check) => (check.name === undefined ? [] : [check.name])),
+  ];
+  const long = names.find((name) => [...name].length > MAX_IDENTIFIER_LENGTH);
+  return long === undefined ? undefined : `名前 ${long} が ${MAX_IDENTIFIER_LENGTH} 文字を超えるので、MySQL はエラーにします（ERROR 1059）。`;
+}
+
+/**
+ * 主キーにした索引の誤り。主キーは見えなくできない（ERROR 3522）。主キーが無い表では、列がすべて NOT NULL の最初の一意索引が
+ * 主キーの代わりになり、これも見えなくできない。VIRTUAL の生成列は主キーに入れられない（ERROR 3106）。どれも MySQL 8.4.13 で確かめた
+ */
+function primaryKeyIndexError(table: DdlCreateTable): string | undefined {
+  const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+  const implicit =
+    primary ??
+    table.indexes.find(
+      (index) =>
+        index.kind === 'UNIQUE' &&
+        index.parts.every((part) => part.column === undefined || table.columns[columnIndex(table, part.column)]?.nullable === false),
+    );
+  if (implicit && implicit.visible === false) {
+    const which = implicit === primary ? '主キー' : `主キーの代わりになる一意索引 ${indexName(implicit)} `;
+    return `${which}は見えなくできないので、MySQL はエラーにします（ERROR 3522）。`;
+  }
+  const virtual = primary?.parts.find((part) => {
+    const column = part.column === undefined ? undefined : table.columns[columnIndex(table, part.column)];
+    return column?.generated !== undefined && !column.generated.stored;
+  });
+  if (virtual) return `VIRTUAL の生成列 ${virtual.column} は主キーに入れられないので、MySQL はエラーにします（ERROR 3106）。`;
+  return undefined;
 }
 
 /** 1 文字のバイト数の最大（10.9 Unicode Support）。分からない文字セットは undefined */
@@ -917,6 +995,30 @@ function defaultError(table: DdlCreateTable): string | undefined {
  * 既定の sql_mode（厳格モード・NO_ZERO_DATE・NO_ZERO_IN_DATE を含む）ではエラーになるが、sql_mode を変えると作れる列の定義。
  * エラーとは決めず、注意として伝える。どれも MySQL 8.4.13 で確かめた
  */
+/** コメントの長さの上限（15.1.20 CREATE TABLE Statement。文字の数で数える） */
+const MAX_COLUMN_COMMENT = 1024;
+const MAX_INDEX_COMMENT = 1024;
+const MAX_TABLE_COMMENT = 2048;
+
+/**
+ * 表のコメントと索引のコメントが長すぎる注意。厳格モードではエラー（ERROR 1628・1688）、そうでなければ切り詰める
+ * （MySQL 8.4.13 で確かめた）。indexes は調べる索引（ALTER TABLE では足した索引だけ）
+ */
+function commentWarnings(table: DdlCreateTable, checkTable: boolean, indexes: readonly DdlIndex[]): string[] {
+  const inDefaultMode = '既定の sql_mode では MySQL がエラーにします';
+  const warnings: string[] = [];
+  const comment = table.options.find((o) => o.name === 'COMMENT')?.value;
+  if (checkTable && comment !== undefined && [...comment].length > MAX_TABLE_COMMENT) {
+    warnings.push(`表 ${tableName(table.table)} のコメントが ${MAX_TABLE_COMMENT} 文字を超えるので、${inDefaultMode}（ERROR 1628）。厳格モードでなければ、切り詰めて作ります。`);
+  }
+  for (const index of indexes) {
+    if (index.comment !== undefined && [...index.comment].length > MAX_INDEX_COMMENT) {
+      warnings.push(`索引 ${indexName(index)} のコメントが ${MAX_INDEX_COMMENT} 文字を超えるので、${inDefaultMode}（ERROR 1688）。厳格モードでなければ、切り詰めて作ります。`);
+    }
+  }
+  return warnings;
+}
+
 function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
   const warnings: string[] = [];
   const inDefaultMode = '既定の sql_mode では MySQL がエラーにします';
@@ -939,6 +1041,9 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
           `列 ${column.name} の長さ ${length} は ${type.name} の上限 ${limit} を超えるので、${inDefaultMode}（ERROR 1074）。厳格モードでなければ、TEXT などの型に変えて作ります。`,
         );
       }
+    }
+    if (column.comment !== undefined && [...column.comment].length > MAX_COLUMN_COMMENT) {
+      warnings.push(`列 ${column.name} のコメントが ${MAX_COLUMN_COMMENT} 文字を超えるので、${inDefaultMode}（ERROR 1629）。厳格モードでなければ、切り詰めて作ります。`);
     }
     if ((type.name === 'ENUM' || type.name === 'SET') && type.values) {
       const values = type.values;
@@ -1205,9 +1310,10 @@ function foreignKeyParentError(
   tables: readonly DdlTableState[],
   foreignKeys: readonly DdlForeignKey[],
 ): string | undefined {
+  if (otherEngine(state.table)) return undefined;
   for (const foreignKey of foreignKeys) {
     const parent = parentOf(state, tables, foreignKey);
-    if (!parent?.known) continue;
+    if (!parent?.known || otherEngine(parent.table)) continue;
     if (parent !== state && parent.table.partition) {
       return `外部キー ${foreignKey.constraintName} が参照する表 ${tableName(parent.table.table)} はパーティションに分けてあるので、MySQL はエラーにします（ERROR 1506）。`;
     }
@@ -1234,9 +1340,17 @@ function foreignKeyUniqueKeyWarnings(
   foreignKeys: readonly DdlForeignKey[],
 ): string[] {
   const warnings: string[] = [];
+  if (otherEngine(state.table)) return warnings;
   for (const foreignKey of foreignKeys) {
     const parent = parentOf(state, tables, foreignKey);
     const columns = foreignKey.reference.columns;
+    const parentEngine = parent && otherEngine(parent.table);
+    if (parentEngine) {
+      warnings.push(
+        `外部キー ${foreignKey.constraintName} が参照する表 ${tableName(parent.table.table)} はストレージエンジンが ${parentEngine} なので、foreign_key_checks が 1 なら MySQL はエラーにします（ERROR 1824）。`,
+      );
+      continue;
+    }
     if (!parent?.known || columns.length === 0) continue;
     const unique = parent.table.indexes.some(
       (index) => (index.kind === 'PRIMARY' || index.kind === 'UNIQUE') && indexStartsWith(index, columns, true),
@@ -1265,7 +1379,7 @@ function foreignKeyTypeError(
   ];
   for (const { owner, foreignKey } of pairs) {
     const parent = tables.find((t) => !t.droppedBy && sameTable(t.table.table, foreignKey.reference.table));
-    if (!parent) continue;
+    if (!parent || otherEngine(owner.table) || otherEngine(parent.table)) continue;
     for (let i = 0; i < foreignKey.columns.length; i += 1) {
       const child = owner.table.columns[columnIndex(owner.table, foreignKey.columns[i]!)];
       const parentName = foreignKey.reference.columns[i];
@@ -2188,6 +2302,36 @@ function engineWarnings(table: DdlCreateTable): string[] {
   return [
     `ストレージエンジン ${engine} は MySQL に無いので、既定の sql_mode では MySQL がエラーにします（ERROR 1286）。sql_mode に NO_ENGINE_SUBSTITUTION が無ければ、既定のエンジンで作ります。`,
   ];
+}
+
+/**
+ * InnoDB 以外と分かるストレージエンジンの表なら、そのエンジンの名前。ENGINE を書かなかった表と、MySQL に無いエンジン
+ * （既定のエンジンに置き換わることがある）は undefined
+ */
+function otherEngine(table: DdlCreateTable): string | undefined {
+  const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
+  if (engine === undefined) return undefined;
+  const upper = engine.toUpperCase();
+  return STORAGE_ENGINES.has(upper) && upper !== 'INNODB' && upper !== 'INNOBASE' ? engine : undefined;
+}
+
+/**
+ * InnoDB 以外のエンジンの表は外部キーを読むだけで作らない（エラーにもしない。外部キーの列の索引は作る）。
+ * その外部キーを表から除き、注意の文を返す（15.1.20.5 FOREIGN KEY Constraints。MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+ */
+function dropIgnoredForeignKeys(state: DdlTableState): string[] {
+  const engine = otherEngine(state.table);
+  const ignored = state.table.foreignKeys;
+  if (engine === undefined || ignored.length === 0) return [];
+  state.table.foreignKeys = [];
+  state.table.indexes = state.table.indexes.map((index) => {
+    if (index.fromForeignKey === undefined) return index;
+    const copy = { ...index };
+    delete copy.fromForeignKey;
+    return copy;
+  });
+  const names = ignored.map((foreignKey) => foreignKey.constraintName).join('、');
+  return [`ストレージエンジン ${engine} の表には外部キーを作れないので、MySQL は外部キー ${names} を作りません（エラーにはしません）。外部キーの列の索引は作ります。`];
 }
 
 /** 表と列の文字セットと照合順序の名前の誤り */

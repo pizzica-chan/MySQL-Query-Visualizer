@@ -416,6 +416,22 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problemsOf('CREATE TABLE p (id INT PRIMARY KEY, x INT, FOREIGN KEY (x) REFERENCES p (id)); TRUNCATE TABLE p')).toEqual([]);
     });
 
+    it('InnoDB 以外のエンジンの表の外部キーは作らず、列の索引は残す。InnoDB 以外の表を参照する外部キーは注意する', () => {
+      // MySQL 8.4.13: MyISAM の表の外部キーは読むだけで、SHOW CREATE TABLE に KEY x (x) だけが残る。
+      // MyISAM の表を参照すると ERROR 1824 になり、foreign_key_checks を 0 にすると作れる
+      const lastProblems = (sql: string) => {
+        const { script, schema } = schemaOf(sql);
+        return (schema.problems.get(script.statements[script.statements.length - 1]!) ?? []).map((p) => [p.fails, p.message.match(/ERROR \d+/)?.[0]]);
+      };
+      const { schema } = schemaOf('CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id)) ENGINE = MyISAM');
+      const child = schema.tables.find((state) => state.table.table.name === 'c')!;
+      expect(child.table.foreignKeys).toEqual([]);
+      expect(child.table.indexes.map((index) => [index.name, index.fromForeignKey])).toEqual([['x', undefined]]);
+      expect(lastProblems('CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id)) ENGINE = MyISAM')).toEqual([[false, undefined]]);
+      expect(lastProblems('CREATE TABLE p (id INT PRIMARY KEY) ENGINE = MyISAM; CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (id))')).toEqual([[false, 'ERROR 1824']]);
+      expect(lastProblems('CREATE TABLE p (id INT) ENGINE = MEMORY; CREATE TABLE c (x INT, FOREIGN KEY (x) REFERENCES p (zz))')).toEqual([[false, 'ERROR 1824']]);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);
