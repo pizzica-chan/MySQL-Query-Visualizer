@@ -250,6 +250,8 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
       'CHAR VARYING(6)', 'NCHAR VARYING(3)', 'NCHAR VARCHAR(3)', 'NATIONAL VARCHAR(5)', 'NATIONAL CHAR VARYING(5)', 'NATIONAL CHARACTER VARYING(5)',
       'LONG', 'LONG VARCHAR', 'LONG VARBINARY', 'VARCHAR(10) CHARACTER SET binary', 'CHAR(3) CHARSET binary', 'CHAR CHARSET binary',
       'TINYTEXT CHARSET binary', 'TEXT CHARSET binary', 'MEDIUMTEXT CHARSET binary', 'LONGTEXT CHARSET binary', 'BINARY', 'VARCHAR(5)', 'TEXT',
+      'BLOB(100)', 'BLOB(256)', 'BLOB(65536)', 'BLOB(16777216)', 'TEXT(63) CHARSET utf8mb4', 'TEXT(64) CHARSET utf8mb4', 'TEXT(255) CHARSET latin1',
+      'TEXT(256) CHARSET latin1', 'TEXT(86) CHARSET utf8mb3', 'TEXT(10) CHARSET binary',
     ];
     const sql = `CREATE TABLE z (${columns.map((type, i) => `c${i} ${type}`).join(', ')})`;
     const parsed = parseDdl(sql).statements[0]!;

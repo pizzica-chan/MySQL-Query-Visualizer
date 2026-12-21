@@ -322,9 +322,27 @@ const BINARY_CHARSET_TYPES: Record<string, string> = {
   CHAR: 'BINARY', VARCHAR: 'VARBINARY', TINYTEXT: 'TINYBLOB', TEXT: 'BLOB', MEDIUMTEXT: 'MEDIUMBLOB', LONGTEXT: 'LONGBLOB',
 };
 
+/** 1 文字の最大のバイト数（文字セットを書いた TEXT(n) の型を決めるのに使う） */
+const LOB_CHARSET_BYTES: Record<string, number> = { utf8mb4: 4, utf8mb3: 3, utf8: 3, latin1: 1, ascii: 1, binary: 1, ucs2: 2, utf16: 4, utf32: 4 };
+
+/**
+ * 長さを書いた TEXT(n)・BLOB(n) は、n バイト（TEXT は n 文字分のバイト）が入る最も小さい型になる（13.3.4 The BLOB and TEXT Types。
+ * MySQL 8.4.13 で確かめた）。文字セットが分からない TEXT(n) は決められないので undefined
+ */
+function sizedLobType(base: 'TEXT' | 'BLOB' | string, length: number, charset: string | undefined): string | undefined {
+  if (!Number.isFinite(length)) return undefined;
+  const lower = charset?.toLowerCase();
+  const blob = base === 'BLOB' || lower === 'binary';
+  const perChar = blob ? 1 : lower === undefined ? undefined : LOB_CHARSET_BYTES[lower];
+  if (perChar === undefined) return undefined;
+  const bytes = length * perChar;
+  const size = bytes <= 255 ? 'TINY' : bytes <= 65535 ? '' : bytes <= 16777215 ? 'MEDIUM' : 'LONG';
+  return `${size}${blob ? 'BLOB' : 'TEXT'}`;
+}
+
 /**
  * 書いた型と違う型で MySQL が列を作るとき、その型（BOOL なら TINYINT(1)、VARCHAR(10) CHARACTER SET binary なら VARBINARY(10) など）。
- * 同じなら undefined。REAL（sql_mode で DOUBLE か FLOAT になる）と、長さを書いた TEXT・BLOB（長さで型が決まる）は扱わない
+ * 同じなら undefined。REAL（sql_mode で DOUBLE か FLOAT になる）と、文字セットを書かなかった TEXT(n) は扱わない
  */
 export function storedTypeLabel(type: DdlDataType): string | undefined {
   const { name, params } = type;
@@ -332,7 +350,7 @@ export function storedTypeLabel(type: DdlDataType): string | undefined {
   if (name === 'SERIAL') return 'BIGINT UNSIGNED';
   if (name === 'FLOAT4') return params.length === 0 ? 'FLOAT' : undefined;
   let base = TYPE_ALIASES[name] ?? name;
-  if ((base === 'TEXT' || base === 'BLOB') && params.length > 0) return undefined;
+  if ((base === 'TEXT' || base === 'BLOB') && params.length > 0) return sizedLobType(base, Number(params[0]), type.charset);
   if (type.charset?.toLowerCase() === 'binary') base = BINARY_CHARSET_TYPES[base] ?? base;
   let args = params;
   if (base === 'DECIMAL') args = [params[0] ?? '10', params[1] ?? '0'];

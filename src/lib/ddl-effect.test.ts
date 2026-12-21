@@ -187,6 +187,10 @@ describe('型の別名と MySQL が作る型', () => {
     ['LONG VARCHAR', 'MEDIUMTEXT'],
     ['VARCHAR(10) CHARACTER SET binary', 'VARBINARY(10)'],
     ['TEXT CHARSET binary', 'BLOB'],
+    ['BLOB(70000)', 'MEDIUMBLOB'],
+    ['BLOB(300)', 'BLOB'],
+    ['TEXT(64) CHARSET utf8mb4', 'TEXT'],
+    ['TEXT(63) CHARSET utf8mb4', 'TINYTEXT'],
   ])('%s は %s で作る', (type, stored) => {
     expect(storedOf(type)).toBe(stored);
   });
