@@ -40,7 +40,7 @@ SQL の送信や外部 API 通信は行わず、**完全オフライン**で動�
 
 | タブ | 内容 |
 |------|------|
-| **表の定義** | CREATE TABLE で作った表ごとに、列（型・NULL・既定値・主キーなどの印）、索引、外部キー、CHECK 制約、表のオプション、その表を参照する外部キーを表示。同じ SQL のあとの ALTER TABLE・CREATE INDEX・DROP INDEX・RENAME TABLE を当てた最後の定義を出し、あとの文で足したものと変えたものに印を付け、削除したものを一覧にする。外部キーの列に索引が無いときに MySQL が作る索引と、名前を書かなかった索引・外部キー・CHECK 制約に MySQL が付ける名前（a_2、表_ibfk_1、表_chk_1 など）も出す。クリックで左の SQL と連動（CREATE TABLE があるときだけ表示） |
+| **表の定義** | CREATE TABLE で作った表ごとに、列（型・NULL・既定値・主キーなどの印）、索引、外部キー、CHECK 制約、表のオプション、その表を参照する外部キーを表示。同じ SQL のあとの ALTER TABLE・CREATE INDEX・DROP INDEX・RENAME TABLE を当てた最後の定義を出し、あとの文で足したものと変えたものに印を付け、削除したものを一覧にする。外部キーの列に索引が無いときに MySQL が作る索引と、名前を書かなかった索引・外部キー・CHECK 制約に MySQL が付ける名前（a_2、表_ibfk_1、表_chk_1 など）も出す。型の別名（BOOL・INTEGER・VARCHAR(10) CHARACTER SET binary など）を書いた列には、MySQL が作る型（TINYINT(1)・INT・VARBINARY(10) など）を添える。クリックで左の SQL と連動（CREATE TABLE があるときだけ表示） |
 | **作用説明** | 文ごとに、何を作る・変える・消すかを日本語で説明。行や表を消す文と、今ある行によっては失敗する変更に印を付ける。外部キーの ON DELETE / ON UPDATE の動作、MODIFY で書かなかった属性が消えること、列に書いた REFERENCES が外部キーにならないことなども説明。同じ SQL で作った表への変更は、なくなる属性を具体的に示し、外部キーや CHECK 制約が使う列・索引を消す文や、同じ名前の列、型の桁数の誤り、型に合わない既定値など、MySQL がエラーにすると分かる文はそのことを伝える（sql_mode で変わる誤りは伝えない） |
 
 読める文は CREATE TABLE・ALTER TABLE・CREATE INDEX・DROP INDEX・DROP TABLE・RENAME TABLE・TRUNCATE TABLE・CREATE DATABASE・DROP DATABASE です。`;` で区切った複数の文を読み、mysqldump の出力のように SET や INSERT が混ざっていても、DDL の文だけを解析します（解析しなかった文は一覧に出します）。mysql クライアントの DELIMITER の行で区切りの文字を変えたところは、その文字で文に分けます（トリガーやストアドプロシージャの本体の中の文を、別の文として読みません）。
