@@ -184,8 +184,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         for (const foreignKey of foreignKeys) table.foreignKeys.push(nameForeignKey(state, foreignKey));
         ensureForeignKeyIndexes(state);
         tables.push(state);
+        const optionProblems = tableOptionProblems(state.table, false);
         const error =
           (state.known ? definitionError(state.table) : undefined) ??
+          optionProblems.find((p) => p.fails)?.message ??
           constraintNameError(state, tables) ??
           foreignKeyParentError(state, tables, state.table.foreignKeys) ??
           foreignKeyTypeError(state, tables, { foreignKeys: state.table.foreignKeys, columns: [] });
@@ -198,6 +200,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           const warnings = [
             ...dropIgnoredForeignKeys(state),
             ...engineWarnings(state.table),
+            ...optionProblems.map((p) => p.message),
             ...strictModeWarnings(state.table.columns),
             ...commentWarnings(state.table, true, state.table.indexes),
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
@@ -264,6 +267,9 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
         if (state.known && statement.actions.some((a) => a.kind === 'convertCharset')) error ??= convertKeyLengthError(state.table);
         if (state.known) error ??= definitionError(state.table);
+        // 表のオプションの誤りは、オプションを変えた文でだけ調べる
+        const optionProblems = statement.actions.some((a) => a.kind === 'tableOptions') ? tableOptionProblems(state.table, true) : [];
+        error ??= optionProblems.find((p) => p.fails)?.message;
         error ??= constraintNameError(state, tables);
         error ??= foreignKeyParentError(state, tables, addedForeignKeys);
         const typeWarnings: string[] = [];
@@ -299,9 +305,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
                 ? [`列 ${a.column.name} は AUTO_INCREMENT なので、MySQL は SET DEFAULT をエラーにはしませんが、既定値を付けません。`]
                 : [],
             ),
-            ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE' || o.name === 'ROW_FORMAT'))
-              ? engineWarnings(state.table)
-              : []),
+            ...(statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'ENGINE')) ? engineWarnings(state.table) : []),
+            ...optionProblems.map((p) => p.message),
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
               statement.actions.flatMap((a) =>
@@ -2715,13 +2720,6 @@ const DISABLED_ENGINES = new Set(['FEDERATED', 'NDB', 'NDBCLUSTER', 'NDBINFO', '
 
 function engineWarnings(table: DdlCreateTable): string[] {
   const engine = table.options.find((o) => o.name === 'ENGINE')?.value;
-  // InnoDB の表は ROW_FORMAT=FIXED にできない（innodb_strict_mode が OFF なら DYNAMIC で作った。MySQL 8.4.13 で確かめた）
-  const rowFormat = table.options.find((o) => o.name === 'ROW_FORMAT')?.value;
-  if (rowFormat?.toUpperCase() === 'FIXED' && (engine === undefined || ['INNODB', 'INNOBASE'].includes(engine.toUpperCase()))) {
-    return [
-      'InnoDB の表には ROW_FORMAT=FIXED を使えないので、既定の設定（innodb_strict_mode が ON）では MySQL がエラーにします（ERROR 1031）。innodb_strict_mode が OFF なら、注意を出して ROW_FORMAT=DYNAMIC で作ります。',
-    ];
-  }
   if (engine === undefined) return [];
   if (DISABLED_ENGINES.has(engine.toUpperCase())) {
     return [
@@ -2732,6 +2730,71 @@ function engineWarnings(table: DdlCreateTable): string[] {
   return [
     `ストレージエンジン ${engine} は MySQL に無いので、既定の sql_mode では MySQL がエラーにします（ERROR 1286）。sql_mode に NO_ENGINE_SUBSTITUTION が無ければ、既定のエンジンで作ります。`,
   ];
+}
+
+/**
+ * 表のオプション（ENCRYPTION・COMPRESSION・KEY_BLOCK_SIZE・ROW_FORMAT・TABLESPACE）の誤り。どれも MySQL 8.4.13 で確かめた。
+ * innodb_strict_mode を OFF にすると注意だけで作るものは fails を false にする。CREATE TABLE と ALTER TABLE でエラーの番号が違うものがある
+ */
+function tableOptionProblems(table: DdlCreateTable, alter: boolean): { message: string; fails: boolean }[] {
+  const option = (name: string) => table.options.find((o) => o.name === name)?.value;
+  const engine = otherEngine(table);
+  const temporary = table.temporary;
+  const encryption = option('ENCRYPTION');
+  const compression = option('COMPRESSION');
+  const keyBlockSize = option('KEY_BLOCK_SIZE');
+  const compressedKeys = keyBlockSize !== undefined && Number(keyBlockSize) !== 0;
+  const rowFormat = option('ROW_FORMAT')?.toUpperCase();
+  const tablespace = option('TABLESPACE')?.toLowerCase();
+  const problems: { message: string; fails: boolean }[] = [];
+  const strictOnly = (text: string, code: string) =>
+    problems.push({
+      message: `${text}既定の設定（innodb_strict_mode が ON）では MySQL がエラーにします（ERROR ${code}）。innodb_strict_mode が OFF なら、注意を出して作ります。`,
+      fails: false,
+    });
+  const optionCode = alter ? '1478' : '1031';
+  if (encryption !== undefined) {
+    if (temporary) {
+      problems.push({ message: '一時表には ENCRYPTION を書けないので、MySQL はエラーにします（ERROR 3833）。', fails: true });
+    } else if (engine) {
+      // ENCRYPTION='N' なら作れる（MySQL 8.4.13 で確かめた）
+      if (encryption.toUpperCase() !== 'N') {
+        problems.push({ message: `ストレージエンジン ${engine} の表は暗号化できないので、ENCRYPTION='${encryption}' は MySQL がエラーにします（ERROR 1178）。`, fails: true });
+      }
+    } else if (!['Y', 'N'].includes(encryption.toUpperCase())) {
+      problems.push({ message: `ENCRYPTION に書けるのは 'Y' か 'N' なので、'${encryption}' は MySQL がエラーにします（ERROR 3184）。`, fails: true });
+    }
+  }
+  if (engine) return problems;
+  if (tablespace === 'innodb_system' && temporary) {
+    problems.push({ message: '一時表は表領域 innodb_system に置けないので、MySQL はエラーにします（ERROR 1478）。', fails: true });
+  } else if (tablespace === 'innodb_temporary' && !temporary) {
+    problems.push({ message: '表領域 innodb_temporary に置けるのは一時表だけなので、MySQL はエラーにします（ERROR 1478）。', fails: true });
+  } else if (tablespace === 'innodb_system') {
+    if (encryption?.toUpperCase() === 'Y') {
+      problems.push({ message: "表領域 innodb_system は暗号化しないので、ENCRYPTION='Y' の表を置けず、MySQL はエラーにします（ERROR 3825）。", fails: true });
+    } else if (rowFormat === 'COMPRESSED' || compressedKeys) {
+      problems.push({ message: '表領域 innodb_system には圧縮した表（ROW_FORMAT=COMPRESSED・KEY_BLOCK_SIZE）を置けないので、MySQL はエラーにします（ERROR 1478）。', fails: true });
+    } else if (compression !== undefined && compression.toUpperCase() !== 'NONE') {
+      problems.push({ message: `表領域 innodb_system の表には COMPRESSION='${compression}' を書けないので、MySQL はエラーにします（ERROR 1031）。`, fails: true });
+    }
+  }
+  if (compression !== undefined && !['ZLIB', 'LZ4', 'NONE'].includes(compression.toUpperCase())) {
+    const text = `COMPRESSION に書けるのは 'zlib'・'lz4'・'none' なので、'${compression}' は`;
+    // CREATE TABLE は innodb_strict_mode を OFF にしてもエラー、ALTER TABLE は OFF なら注意だけで変えた
+    if (alter) strictOnly(`${text}、`, '1478');
+    else problems.push({ message: `${text} MySQL がエラーにします（ERROR 1031）。`, fails: true });
+  }
+  if (temporary && (rowFormat === 'COMPRESSED' || compressedKeys)) {
+    strictOnly('一時表は圧縮（ROW_FORMAT=COMPRESSED・KEY_BLOCK_SIZE）できないので、', '3500');
+  } else if (keyBlockSize !== undefined && ![0, 1, 2, 4, 8, 16].includes(Number(keyBlockSize))) {
+    strictOnly(`InnoDB の KEY_BLOCK_SIZE に書けるのは 1・2・4・8・16 なので、${keyBlockSize} は`, optionCode);
+  } else if (compressedKeys && rowFormat !== undefined && rowFormat !== 'COMPRESSED' && rowFormat !== 'DEFAULT') {
+    strictOnly(`KEY_BLOCK_SIZE は ROW_FORMAT=COMPRESSED の表にだけ書けるので、ROW_FORMAT=${rowFormat} では、`, optionCode);
+  } else if (rowFormat === 'FIXED') {
+    strictOnly('InnoDB の表には ROW_FORMAT=FIXED を使えないので、', optionCode);
+  }
+  return problems;
 }
 
 /**

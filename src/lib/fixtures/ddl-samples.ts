@@ -649,6 +649,17 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT NOT NULL) ENGINE=MERGE PARTITION BY HASH (a)', code: '1572' },
   { sql: 'CREATE TABLE z (a INT, b INT AS (1) STORED) ENGINE=MERGE', code: '3106' },
   { sql: 'CREATE TABLE z (a INT) ENGINE=PERFORMANCE_SCHEMA', code: '1683' },
+  // 表のオプション（innodb_strict_mode を OFF にしてもエラーになるもの）
+  { sql: "CREATE TABLE z (a INT) COMPRESSION='foo'", code: '1031' },
+  { sql: "CREATE TABLE z (a INT) ENCRYPTION='X'", code: '3184' },
+  { sql: "CREATE TABLE z (a INT); ALTER TABLE z ENCRYPTION='X'", code: '3184' },
+  { sql: "CREATE TEMPORARY TABLE z (a INT) ENCRYPTION='N'", code: '3833' },
+  { sql: "CREATE TABLE z (a INT) ENGINE=MyISAM ENCRYPTION='Y'", code: '1178' },
+  { sql: 'CREATE TEMPORARY TABLE z (a INT) TABLESPACE innodb_system', code: '1478' },
+  { sql: 'CREATE TABLE z (a INT) TABLESPACE innodb_temporary', code: '1478' },
+  { sql: "CREATE TABLE z (a INT) ENCRYPTION='Y' TABLESPACE innodb_system", code: '3825' },
+  { sql: 'CREATE TABLE z (a INT) KEY_BLOCK_SIZE=8 TABLESPACE innodb_system', code: '1478' },
+  { sql: "CREATE TABLE z (a INT) COMPRESSION='zlib' TABLESPACE innodb_system", code: '1031' },
   { sql: 'CREATE TABLE z (a INT, KEY (a DESC)) ENGINE=MyISAM', code: '1178' },
   { sql: 'CREATE TABLE z (a INT, KEY (a DESC)) ENGINE=MEMORY', code: '1178' },
   { sql: 'CREATE TABLE z (a INT, KEY (a DESC)) ENGINE=BLACKHOLE', code: '1178' },
@@ -685,6 +696,15 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  "CREATE TABLE z (a INT) ENGINE=MyISAM ENCRYPTION='N'",
+  "CREATE TABLE z (a INT) ENGINE=MyISAM KEY_BLOCK_SIZE=3 COMPRESSION='foo'",
+  "CREATE TABLE z (a INT) ENCRYPTION='n' COMPRESSION='LZ4'",
+  "CREATE TABLE z (a INT) ENCRYPTION='N'; ALTER TABLE z ENGINE=MyISAM",
+  'CREATE TABLE z (a INT) KEY_BLOCK_SIZE=0',
+  'CREATE TABLE z (a INT) ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=16',
+  'CREATE TABLE z (a INT) ROW_FORMAT=DEFAULT KEY_BLOCK_SIZE=8',
+  'CREATE TEMPORARY TABLE z (a INT) TABLESPACE innodb_temporary',
+  'CREATE TABLE z (a INT) TABLESPACE innodb_system',
   'CREATE TABLE z (a INT NOT NULL AUTO_INCREMENT, b INT NOT NULL, KEY (b, a)) ENGINE=MyISAM',
   'CREATE TABLE z (a INT NOT NULL AUTO_INCREMENT, b INT NOT NULL, PRIMARY KEY (b, a)) ENGINE=MyISAM',
   'CREATE TABLE z (a INT NOT NULL AUTO_INCREMENT, b INT NOT NULL, KEY (b, a)) ENGINE=BLACKHOLE',
@@ -903,4 +923,21 @@ export const DDL_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
   { sql: 'CREATE TABLE z (a INT) ENGINE=TEMPTABLE', code: '1286' },
   { sql: 'CREATE TABLE z (a VARCHAR(1001), KEY (a)) ENGINE=MyISAM CHARSET latin1', code: '1071' },
   { sql: 'CREATE TABLE z (a VARCHAR(3073), KEY (a)) ENGINE=MEMORY CHARSET latin1', code: '1071' },
+];
+
+/**
+ * innodb_strict_mode が ON（既定）ならエラー、OFF なら注意を出して作る DDL。sql_mode では変わらない。
+ * このツールはエラーとは決めずに注意を出す。mysql-real.verify.test.ts が innodb_strict_mode の ON と OFF で確かめる
+ */
+export const INNODB_STRICT_MODE_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a INT) ROW_FORMAT=FIXED', code: '1031' },
+  { sql: 'CREATE TABLE z (a INT); ALTER TABLE z ROW_FORMAT=FIXED', code: '1478' },
+  { sql: 'CREATE TABLE z (a INT) KEY_BLOCK_SIZE=3', code: '1031' },
+  { sql: 'CREATE TABLE z (a INT); ALTER TABLE z KEY_BLOCK_SIZE=3', code: '1478' },
+  { sql: 'CREATE TABLE z (a INT) ROW_FORMAT=DYNAMIC KEY_BLOCK_SIZE=8', code: '1031' },
+  { sql: 'CREATE TABLE z (a INT) KEY_BLOCK_SIZE=8; ALTER TABLE z ROW_FORMAT=DYNAMIC', code: '1478' },
+  { sql: "CREATE TABLE z (a INT); ALTER TABLE z COMPRESSION='foo'", code: '1478' },
+  { sql: 'CREATE TEMPORARY TABLE z (a INT) ROW_FORMAT=COMPRESSED', code: '3500' },
+  { sql: 'CREATE TEMPORARY TABLE z (a INT) KEY_BLOCK_SIZE=8', code: '3500' },
+  { sql: 'CREATE TEMPORARY TABLE z (a INT); ALTER TABLE z KEY_BLOCK_SIZE=8', code: '3500' },
 ];

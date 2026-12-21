@@ -7,6 +7,7 @@ import {
   DDL_NON_STANDARD_KEY_SAMPLES,
   DDL_STRICT_MODE_SAMPLES,
   DDL_VALID_SAMPLES,
+  INNODB_STRICT_MODE_SAMPLES,
 } from './fixtures/ddl-samples';
 
 function schemaOf(sql: string) {
@@ -372,13 +373,14 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problemsOf('CREATE TABLE z (a VARCHAR(700), UNIQUE (a))')).toEqual([]);
     });
 
-    it('InnoDB の ROW_FORMAT=FIXED は、innodb_strict_mode で変わるので注意する', () => {
-      const problemsOf = (sql: string) => [...schemaOf(sql).schema.problems.values()].flat();
-      const expected = [[false, true]];
-      const check = (sql: string) => problemsOf(sql).map((p) => [p.fails, p.message.includes('ERROR 1031')]);
-      expect(check('CREATE TABLE z (a INT) ROW_FORMAT=FIXED')).toEqual(expected);
-      expect(check('CREATE TABLE z (a INT); ALTER TABLE z ROW_FORMAT=FIXED')).toEqual(expected);
-      expect(check('CREATE TABLE z (a INT) ENGINE=MyISAM ROW_FORMAT=FIXED')).toEqual([]);
+    // mysql-real.verify.test.ts が、innodb_strict_mode が ON ならそのエラー、OFF なら作れることを確かめる
+    it.each(INNODB_STRICT_MODE_SAMPLES.map(({ sql, code }) => [sql, code]))('%s は、innodb_strict_mode で変わるので ERROR %s と注意する', (sql, code) => {
+      const problems = [...schemaOf(sql).schema.problems.values()].flat();
+      expect(problems.map((p) => [p.fails, p.message.includes(`ERROR ${code}`)])).toEqual([[false, true]]);
+    });
+
+    it('InnoDB 以外の表の ROW_FORMAT=FIXED と KEY_BLOCK_SIZE には注意しない', () => {
+      expect([...schemaOf('CREATE TABLE z (a INT) ENGINE=MyISAM ROW_FORMAT=FIXED KEY_BLOCK_SIZE=3').schema.problems.values()].flat()).toEqual([]);
     });
 
     it('外部キーに MySQL が付ける名前の番号は、同じ文で消した外部キーの番号の次から付ける', () => {

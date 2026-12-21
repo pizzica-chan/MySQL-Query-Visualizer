@@ -7,6 +7,7 @@ import {
   DDL_NON_STANDARD_KEY_SAMPLES,
   DDL_STRICT_MODE_SAMPLES,
   DDL_VALID_SAMPLES,
+  INNODB_STRICT_MODE_SAMPLES,
 } from './fixtures/ddl-samples';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
@@ -285,17 +286,20 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(run(' CHARACTER SET latin1')).not.toContain('ERROR');
   });
 
-  it('InnoDB の ROW_FORMAT=FIXED は、innodb_strict_mode が ON ならエラー、OFF なら作れる', () => {
+  it('innodb_strict_mode で変わる表のオプションは、ON ならそのエラーになり、OFF なら実行できる', () => {
     ensureMySql();
-    // sql_mode では変わらないが、innodb_strict_mode で変わるので、このツールは注意だけを出す
-    const run = (setting: string) =>
+    // sql_mode では変わらないので、このツールは注意だけを出す。一時表は接続の終わりまで残るので、接続ごとに実行する
+    const run = (setting: string, sql: string) =>
       docker(
         ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw'],
-        `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; ${setting}CREATE TABLE z (a INT) ROW_FORMAT=FIXED; DROP DATABASE ddl_check;`,
-      ).stderr;
-    expect(run('')).toContain('ERROR 1031');
-    expect(run("SET sql_mode = ''; ")).toContain('ERROR 1031');
-    expect(run('SET innodb_strict_mode = OFF; ')).not.toContain('ERROR');
+        `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check; USE ddl_check; ${setting}${sql}; DROP DATABASE ddl_check;`,
+      ).stderr.replace(/.*Using a password.*\n/, '');
+    const mismatched = INNODB_STRICT_MODE_SAMPLES.flatMap(({ sql, code }) => {
+      const strict = run("SET sql_mode = ''; ", sql);
+      const relaxed = run('SET innodb_strict_mode = OFF; ', sql);
+      return strict.includes(`ERROR ${code}`) && !relaxed.includes('ERROR') ? [] : [`${sql}\n    ON: ${strict}\n    OFF: ${relaxed}`];
+    });
+    expect(mismatched).toEqual([]);
   });
 
   it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
