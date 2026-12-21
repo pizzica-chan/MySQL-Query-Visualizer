@@ -774,9 +774,15 @@ class StatementParser {
     // YEAR の UNSIGNED・SIGNED・ZEROFILL は、MySQL 8.4 が読むだけで使わない（13.2.4 The YEAR Type。MySQL 8.4.13 で確かめた）
     if (name === 'YEAR') while (this.acceptWord('UNSIGNED') || this.acceptWord('SIGNED') || this.acceptWord('ZEROFILL'));
     if (spec!.text) {
-      // [BINARY] [CHARACTER SET x | CHARSET x | ASCII | UNICODE | BYTE] [BINARY]（MySQL 8.4.13 で確かめた順）
+      // [BINARY] [CHARACTER SET x | CHARSET x | ASCII | UNICODE | BYTE] [BINARY]（MySQL 8.4.13 で確かめた順）。
+      // NCHAR・NVARCHAR・NATIONAL の型は文字セットが utf8mb3 と決まっているので、文字セットを書けない（MySQL 8.4.13 で確かめた）
       let binary = !!this.acceptWord('BINARY');
-      if (this.acceptWords('CHARACTER', 'SET') || this.acceptWord('CHARSET')) type.charset = this.charsetName();
+      if (/^(NATIONAL|NCHAR|NVARCHAR)/.test(name)) {
+        if (['CHARACTER', 'CHARSET', 'ASCII', 'UNICODE', 'BYTE'].some((word) => this.isWord(word))) {
+          this.fail(this.peek(), `${name} の文字セットは utf8mb3 と決まっているので、文字セットを書けません`);
+        }
+        if (!binary && this.acceptWord('BINARY')) binary = true;
+      } else if (this.acceptWords('CHARACTER', 'SET') || this.acceptWord('CHARSET')) type.charset = this.charsetName();
       else if (this.acceptWord('ASCII')) type.charset = 'latin1';
       else if (this.acceptWord('UNICODE')) type.charset = 'ucs2';
       else if (this.acceptWord('BYTE')) type.charset = 'binary';

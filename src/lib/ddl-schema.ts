@@ -302,6 +302,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         if (state.known) error ??= definitionError(state.table);
         // 表のオプションの誤りは、オプションを変えた文でだけ調べる
         const optionProblems = statement.actions.some((a) => a.kind === 'tableOptions') ? tableOptionProblems(state.table, true) : [];
+        error ??= optionsCharsetError(
+          statement.actions.flatMap((a) => (a.kind === 'tableOptions' ? a.options : [])),
+          `表 ${tableName(state.table.table)} `,
+        );
         error ??= optionProblems.find((p) => p.fails)?.message;
         error ??= constraintNameError(state, tables);
         error ??= foreignKeyParentError(state, tables, addedForeignKeys);
@@ -1898,6 +1902,33 @@ function defaultError(table: DdlCreateTable): string | undefined {
         return `${invalid} ${value.text} は ${integer}${column.type.unsigned ? ' UNSIGNED' : ''} の範囲を超えるので、MySQL はエラーにします（ERROR 1067）。`;
       }
     }
+    const enumValues = column.type.name === 'ENUM' || column.type.name === 'SET' ? column.type.values : undefined;
+    if (enumValues && quotedText(value.text) === undefined) {
+      // 引用符で囲まない値は文字列として値の一覧と比べる（DEFAULT 1 は '1' と比べ、1 番目の値とは見なさない）。
+      // TRUE と FALSE は 1 と 0、0x61 は 'a'。符号を付けた数はエラーになる（MySQL 8.4.13 で確かめた）
+      const raw = value.text.trim().replace(/^\+\s*/, '');
+      const hex = /^0x([0-9a-f]+)$/i.exec(raw) ?? /^x'([0-9a-f]*)'$/i.exec(raw);
+      const asText = /^\d+(\.\d+)?$/.test(raw)
+        ? raw
+        : /^true$/i.test(raw)
+          ? '1'
+          : /^false$/i.test(raw)
+            ? '0'
+            : hex && hex[1]!.length % 2 === 0
+              ? hex[1]!.replace(/../g, (byte) => String.fromCharCode(parseInt(byte, 16)))
+              : undefined;
+      const known = (v: string) => enumValues.some((x) => x.replace(/ +$/, '').toLowerCase() === v.replace(/ +$/, '').toLowerCase());
+      const signed = raw.startsWith('-');
+      const unknown = signed
+        ? raw
+        : asText === undefined
+          ? undefined
+          : (column.type.name === 'SET' ? (asText === '' ? [] : asText.split(',')) : [asText]).find((item) => !known(item));
+      if (unknown !== undefined) {
+        return `${invalid} ${value.text} は ${column.type.name} の値の一覧に無いので、MySQL はエラーにします（ERROR 1067）。引用符で囲まない数も、値の番号ではなく文字列として比べます。`;
+      }
+      continue;
+    }
     const text = quotedText(value.text);
     if (text === undefined) continue;
     // 月が 12、日が 31 を超える日付は、ALLOW_INVALID_DATES を入れてもエラーになる（MySQL 8.4.13 で確かめた）
@@ -1914,8 +1945,8 @@ function defaultError(table: DdlCreateTable): string | undefined {
     }
     const values = column.type.values;
     if (values && (column.type.name === 'ENUM' || column.type.name === 'SET')) {
-      // 大文字と小文字は区別しないで比べる（区別する照合順序では、ほかにもエラーになる値がある）
-      const known = (v: string) => values.some((x) => x.toLowerCase() === v.toLowerCase());
+      // 大文字と小文字と後ろの空白は区別しないで比べる（区別する照合順序では、ほかにもエラーになる値がある）
+      const known = (v: string) => values.some((x) => x.replace(/ +$/, '').toLowerCase() === v.replace(/ +$/, '').toLowerCase());
       const items = column.type.name === 'SET' ? (text === '' ? [] : text.split(',')) : [text];
       const unknown = items.find((item) => !known(item));
       if (unknown !== undefined) {
@@ -1993,14 +2024,23 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
       warnings.push(`列 ${column.name} のコメントが ${MAX_COLUMN_COMMENT} 文字を超えるので、${inDefaultMode}（ERROR 1629）。厳格モードでなければ、切り詰めて作ります。`);
     }
     if ((type.name === 'ENUM' || type.name === 'SET') && type.values) {
-      // 後ろの空白は除いて比べる。照合順序が _ci と分かるときは大文字と小文字も区別しない（MySQL 8.4.13 で確かめた）
-      const collation = column.collate?.toLowerCase() ?? (columnCharset(column) ? DEFAULT_COLLATIONS[columnCharset(column)!] : undefined);
-      const key = (value: string) => {
-        const trimmed = value.replace(/ +$/, '');
-        return collation?.endsWith('_ci') ? trimmed.toLowerCase() : trimmed;
+      // 後ろの空白は除いて比べる。照合順序が _ci なら大文字と小文字も区別しない。文字セットが分からないときは、
+      // データベースの既定の照合順序で決まる。binary 以外の文字セットの既定の照合順序は _ci なので、区別しないで比べる
+      // （MySQL 8.4.13 で確かめた）
+      const charset = columnCharset(column);
+      const collation = column.collate?.toLowerCase() ?? (charset ? DEFAULT_COLLATIONS[charset] : undefined);
+      const caseInsensitive = collation === undefined ? charset === undefined : collation.endsWith('_ci');
+      // アクセントも区別しない照合順序（utf8mb4_0900_ai_ci・utf8mb4_general_ci・latin1_swedish_ci など）では、
+      // e と é、ss と ß、全角と半角の文字も同じ値と見なす
+      const accentInsensitive =
+        caseInsensitive && (collation === undefined || /_ai_|^utf8mb[34]_(?:general|unicode|unicode_520)_ci$|^latin1_swedish_ci$/.test(collation));
+      const same = (a: string, b: string) => {
+        const [x, y] = [a.replace(/ +$/, ''), b.replace(/ +$/, '')];
+        if (accentInsensitive) return x.localeCompare(y, 'en', { sensitivity: 'base' }) === 0;
+        return caseInsensitive ? x.toLowerCase() === y.toLowerCase() : x === y;
       };
       const values = type.values;
-      const twice = values.find((value, i) => values.findIndex((other) => key(other) === key(value)) !== i);
+      const twice = values.find((value, i) => values.findIndex((other) => same(other, value)) !== i);
       if (twice !== undefined) {
         warnings.push(`列 ${column.name} の ${type.name} に値 '${twice}' が 2 つあるので、${inDefaultMode}（ERROR 1291）。`);
       }
@@ -3595,12 +3635,36 @@ function dropIgnoredForeignKeys(state: DdlTableState): string[] {
 
 /** 表と列の文字セットと照合順序の名前の誤り */
 function charsetError(table: DdlCreateTable): string | undefined {
-  const option = (name: string) => table.options.find((o) => o.name === name)?.value;
-  const tableError = charsetPairError(option('CHARACTER SET'), option('COLLATE'), `表 ${tableName(table.table)} `);
+  const tableError = optionsCharsetError(table.options, `表 ${tableName(table.table)} `);
   if (tableError) return tableError;
   for (const column of table.columns) {
-    const error = charsetPairError(column.type.charset, column.collate, `列 ${column.name} `);
+    // NCHAR などの文字セットは utf8mb3 と決まっている
+    const national = /^(?:NATIONAL|NCHAR|NVARCHAR)/.test(column.type.name) ? 'utf8mb3' : undefined;
+    const error = charsetPairError(column.type.charset ?? national, column.collate, `列 ${column.name} `);
     if (error) return error;
+  }
+  return undefined;
+}
+
+/**
+ * 1 つの文に書いた表の文字セットと照合順序の誤り。文字セットは書いた順に、CHARACTER SET と COLLATE の文字セットで決まる。
+ * 違う文字セットの CHARACTER SET を 2 つ書くとエラー（ERROR 1302）、決まったあとに違う文字セットの COLLATE を書くとエラー
+ * （ERROR 1253）になる（MySQL 8.4.13 で確かめた）
+ */
+function optionsCharsetError(options: readonly { name: string; value: string }[], where: string): string | undefined {
+  let decided: string | undefined;
+  for (const o of options) {
+    if ((o.name !== 'CHARACTER SET' && o.name !== 'COLLATE') || o.value.toUpperCase() === 'DEFAULT') continue;
+    const isCharset = o.name === 'CHARACTER SET';
+    const unknown = charsetPairError(isCharset ? o.value : undefined, isCharset ? undefined : o.value, where);
+    if (unknown) return unknown;
+    const charset = isCharset ? charsetName(o.value) : collationCharset(o.value);
+    if (decided !== undefined && charset !== decided) {
+      return isCharset
+        ? `${where}に、文字セット ${decided} と ${charset} の両方を書いたので、MySQL はエラーにします（ERROR 1302）。`
+        : `${where}の照合順序 ${o.value} は文字セット ${decided} のものではないので、MySQL はエラーにします（ERROR 1253）。`;
+    }
+    decided ??= charset;
   }
   return undefined;
 }
@@ -3916,6 +3980,26 @@ function carryMark(state: DdlTableState, from: object, to: object, span: SourceS
 
 function setOption(state: DdlTableState, option: DdlTableOption, span: SourceSpan): void {
   const options = state.table.options;
+  // 表の文字セットを変えると、違う文字セットの照合順序は消え、照合順序を変えると、文字セットもその照合順序のものになる
+  // （MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+  if ((option.name === 'CHARACTER SET' || option.name === 'COLLATE') && option.value.toUpperCase() !== 'DEFAULT') {
+    const charset = option.name === 'CHARACTER SET' ? charsetName(option.value) : collationCharset(option.value);
+    const other = options.findIndex((o) => o.name === (option.name === 'CHARACTER SET' ? 'COLLATE' : 'CHARACTER SET'));
+    const otherCharset =
+      other < 0 || options[other]!.value.toUpperCase() === 'DEFAULT'
+        ? undefined
+        : options[other]!.name === 'CHARACTER SET'
+          ? charsetName(options[other]!.value)
+          : collationCharset(options[other]!.value);
+    if (otherCharset !== undefined && otherCharset !== charset && CHARSETS.has(charset)) {
+      if (option.name === 'CHARACTER SET') options.splice(other, 1);
+      else {
+        const replaced = { ...options[other]!, value: charset };
+        options[other] = replaced;
+        mark(state, replaced, 'changed', span);
+      }
+    }
+  }
   const copy = { ...option };
   const at = options.findIndex((o) => o.name === option.name);
   if (at >= 0) options[at] = copy;

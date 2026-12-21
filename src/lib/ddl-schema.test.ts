@@ -172,6 +172,16 @@ ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
     expect(state.table.checks.map((c) => c.name)).toEqual(['n1_chk_1', 'n1_chk_9', 'n1_chk_2']);
   });
 
+  it('表の照合順序を変えると文字セットも変わり、文字セットを変えると違う文字セットの照合順序は消える', () => {
+    // 期待する定義は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
+    const options = (sql: string) => onlyTable(sql).table.options.map((o) => [o.name, o.value]);
+    expect(options('CREATE TABLE k1 (a INT) CHARSET=latin1; ALTER TABLE k1 COLLATE=utf8mb4_bin')).toEqual([
+      ['CHARACTER SET', 'utf8mb4'],
+      ['COLLATE', 'utf8mb4_bin'],
+    ]);
+    expect(options('CREATE TABLE k2 (a INT) CHARSET=latin1 COLLATE=latin1_bin; ALTER TABLE k2 CHARSET=utf8mb4')).toEqual([['CHARACTER SET', 'utf8mb4']]);
+  });
+
   it('列を消すと、その列だけを使う CHECK 制約も消える（表に書いた CHECK 制約も）', () => {
     const state = onlyTable(`CREATE TABLE d1 (a INT CHECK (a > 0), b INT, c INT, CHECK (b > 0), CHECK (c > a));
 ALTER TABLE d1 DROP COLUMN b;`);
