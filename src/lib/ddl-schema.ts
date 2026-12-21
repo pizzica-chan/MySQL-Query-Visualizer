@@ -452,6 +452,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           // RENAME TABLE は一時表の名前を変えない（一時表は ALTER TABLE … RENAME TO で変える。MySQL 8.4.13 で確かめた）
           const state = find(from, false);
           const existing = find(to, false);
+          if (badName(to.name)) {
+            error = badNameMessage('表', to.name, '1103');
+            break;
+          }
           if (state && exactTable(state.table.table, to)) {
             error = `表 ${tableName(to)} を同じ名前に変えようとしているので、MySQL はエラーにします（ERROR 1050）。`;
             break;
@@ -550,6 +554,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       case 'createDatabase': {
         const name = statement.name.name;
         const error =
+          (badName(name) ? badNameMessage('データベース', name, '1102') : undefined) ??
           databaseCharsetError(statement.options, name) ??
           (databases.get(name) === true && !statement.ifNotExists
             ? `データベース ${name} はこの SQL の前の文で作ったので、MySQL はエラーにします（ERROR 1007）。`
@@ -1290,6 +1295,7 @@ function definitionError(table: DdlCreateTable): string | undefined {
     typeError(table) ??
     defaultError(table) ??
     engineError(table) ??
+    engineAttributeError(table) ??
     // パーティションに分けた表の全文索引は、列の型より先に調べられる（MySQL 8.4.13 で確かめた）
     (table.partition && !table.temporary && table.indexes.some((index) => index.kind === 'FULLTEXT')
       ? 'パーティションに分ける表には全文索引を作れないので、MySQL はエラーにします（ERROR 1214）。'
@@ -1491,7 +1497,55 @@ function nameLengthError(table: DdlCreateTable): string | undefined {
     ...table.checks.flatMap((check) => (check.name === undefined ? [] : [check.name])),
   ];
   const long = names.find((name) => [...name].length > MAX_IDENTIFIER_LENGTH);
-  return long === undefined ? undefined : `名前 ${long} が ${MAX_IDENTIFIER_LENGTH} 文字を超えるので、MySQL はエラーにします（ERROR 1059）。`;
+  if (long !== undefined) return `名前 ${long} が ${MAX_IDENTIFIER_LENGTH} 文字を超えるので、MySQL はエラーにします（ERROR 1059）。`;
+  if (badName(table.table.name)) return badNameMessage('表', table.table.name, '1103');
+  const column = table.columns.find((c) => badName(c.name));
+  if (column) return badNameMessage('列', column.name, '1166');
+  const index = table.indexes.find((i) => i.name !== undefined && badName(i.name));
+  if (index) return badNameMessage('索引', index.name!, '1280');
+  return undefined;
+}
+
+/**
+ * 空の名前と、最後が空白の名前は、表・列・索引・データベースの名前にできない（11.2 Schema Object Names。
+ * MySQL 8.4.13 で確かめた。CHECK 制約の名前にはできる）
+ */
+function badName(name: string): boolean {
+  return name === '' || name.endsWith(' ');
+}
+
+function badNameMessage(what: string, name: string, code: string): string {
+  return `${what}の名前「${name}」は空か、最後が空白なので、MySQL はエラーにします（ERROR ${code}）。`;
+}
+
+/**
+ * ENGINE_ATTRIBUTE と SECONDARY_ENGINE_ATTRIBUTE の誤り。値が JSON でなければエラー（ERROR 3980）。MySQL がはじめから持つ
+ * ストレージエンジンは ENGINE_ATTRIBUTE を使えないので、表・列・索引のどれに書いてもエラーになる（ERROR 3981。MySQL 8.4.13 で確かめた）
+ */
+function engineAttributeError(table: DdlCreateTable): string | undefined {
+  const attributes = [
+    ...table.options.filter((o) => o.name === 'ENGINE_ATTRIBUTE' || o.name === 'SECONDARY_ENGINE_ATTRIBUTE').map((o) => [o.name, o.value]),
+    ...[...table.columns, ...table.indexes].flatMap((element) =>
+      element.otherOptions.flatMap((option) => {
+        const m = /^((?:SECONDARY_)?ENGINE_ATTRIBUTE) (.*)$/s.exec(option);
+        return m ? [[m[1]!, m[2]!]] : [];
+      }),
+    ),
+  ];
+  for (const [name, value] of attributes) {
+    const text = quotedText(value!) ?? value!;
+    if (text !== '') {
+      try {
+        JSON.parse(text);
+      } catch {
+        return `${name} の値 ${value} は JSON ではないので、MySQL はエラーにします（ERROR 3980）。`;
+      }
+    }
+  }
+  if (attributes.some(([name]) => name === 'ENGINE_ATTRIBUTE')) {
+    return `ストレージエンジン ${otherEngine(table) ?? 'InnoDB'} は ENGINE_ATTRIBUTE を使えないので、MySQL はエラーにします（ERROR 3981）。`;
+  }
+  return undefined;
 }
 
 /**
@@ -1625,6 +1679,7 @@ function structureError(table: DdlCreateTable): string | undefined {
     const columns = index.parts.flatMap((part) => (part.column === undefined ? [] : [part.column]));
     const missing = columns.find((column) => columnIndex(table, column) < 0);
     if (missing) return `列 ${missing} は表 ${tableName(table.table)} に無いので、索引を作れず、MySQL はエラーにします（ERROR 1072）。`;
+    if (index.kind === 'SPATIAL' && index.parts.length > 1) return '空間索引に入れられる列は 1 つだけなので、MySQL はエラーにします（ERROR 1070）。';
     const twice = columns.find((column, i) => columns.findIndex((c) => sameName(c, column)) !== i);
     if (twice) return `${label}に列 ${twice} を 2 回書いたので、MySQL はエラーにします（ERROR 1060）。`;
     if (index.parts.length > 16) return `索引に入れられる列は 16 個までなので、${label}は作れず、MySQL はエラーにします（ERROR 1070）。`;
