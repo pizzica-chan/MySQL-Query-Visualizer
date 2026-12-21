@@ -443,6 +443,13 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problems).toEqual([]);
     });
 
+    it('外部キーが参照する表と同じ名前の一時表を消したり空にしたりしても、注意を出さない', () => {
+      const base = 'CREATE TABLE z (id INT PRIMARY KEY); CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES z (id)); CREATE TEMPORARY TABLE z (x INT); ';
+      for (const sql of ['DROP TABLE z', 'TRUNCATE TABLE z']) {
+        expect([...schemaOf(base + sql).schema.problems.values()].flat()).toEqual([]);
+      }
+    });
+
     it('USING RTREE を書いた KEY は、空間索引として表の定義に入れる', () => {
       const { schema } = schemaOf('CREATE TABLE z (a POINT NOT NULL SRID 0, KEY (a) USING RTREE)');
       expect(schema.tables[0]!.table.indexes.map((index) => index.kind)).toEqual(['SPATIAL']);

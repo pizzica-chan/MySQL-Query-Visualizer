@@ -511,7 +511,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         // ほかの表の外部キーが参照している表は、foreign_key_checks が 1 なら消せない（ERROR 3730）。
         // mysqldump の出力のように foreign_key_checks を 0 にしてから消すことが多いので、表の定義には当てる
         for (const state of dropping) {
-          const child = referencingForeignKeys(tables, state.table.table).find(({ state: other }) => !dropping.includes(other));
+          const child = referencingForeignKeys(tables, state.table).find(({ state: other }) => !dropping.includes(other));
           if (child) {
             const list = problems.get(statement) ?? [];
             list.push({
@@ -536,7 +536,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           rejected(statement, missing);
           break;
         }
-        const child = state && referencingForeignKeys(tables, state.table.table).find(({ state: other }) => other !== state);
+        const child = state && referencingForeignKeys(tables, state.table).find(({ state: other }) => other !== state);
         if (child) {
           problems.set(statement, [
             {
@@ -687,7 +687,7 @@ function generatedDependencyError(state: DdlTableState, columnsBefore: readonly 
  */
 function partitionReferencedError(state: DdlTableState, statement: DdlAlterTable, tables: readonly DdlTableState[]): string | undefined {
   if (!statement.actions.some((action) => action.kind === 'partition' && action.operation === 'PARTITION BY')) return undefined;
-  const child = referencingForeignKeys(tables, state.table.table).find(({ state: other }) => other !== state);
+  const child = referencingForeignKeys(tables, state.table).find(({ state: other }) => other !== state);
   if (!child) return undefined;
   return `表 ${tableName(state.table.table)} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、パーティションに分けられず、MySQL はエラーにします（ERROR 1506）。`;
 }
@@ -824,7 +824,7 @@ function engineChangeError(state: DdlTableState, statement: DdlAlterTable, table
   const upper = engine.toUpperCase();
   if (!STORAGE_ENGINES.has(upper) || DISABLED_ENGINES.has(upper) || upper === 'INNODB' || upper === 'INNOBASE') return undefined;
   const child = state.table.foreignKeys.length > 0;
-  const parent = referencingForeignKeys(tables, state.table.table).length > 0;
+  const parent = referencingForeignKeys(tables, state.table).length > 0;
   if (!child && !parent) return undefined;
   const role = child && parent ? '外部キーの子と親' : child ? '外部キーの子' : '外部キーの親';
   return `表 ${tableName(state.table.table)} は${role}になっているので、ストレージエンジンを ${engine} に変えられず、MySQL はエラーにします（ERROR 3776）。同じ文で外部キーを消しても、foreign_key_checks を 0 にしてもエラーになるので、外部キーは先に別の文で消します。`;
@@ -1006,12 +1006,15 @@ const ONLINE_ACTION_NAMES: Record<string, string> = {
   setColumnVisibility: '列を見せるかどうかの変更',
 };
 
-/** 表 target を参照する外部キー（削除した表のものを除く） */
+/** 表 targetTable を参照する外部キー（削除した表のものを除く） */
 function referencingForeignKeys(
   tables: readonly DdlTableState[],
-  target: DdlName,
+  targetTable: DdlCreateTable,
 ): { state: DdlTableState; foreignKey: DdlForeignKey }[] {
   const result: { state: DdlTableState; foreignKey: DdlForeignKey }[] = [];
+  // 外部キーは一時表を参照できない。同じ名前の一時表があっても、外部キーが参照するのはふつうの表（MySQL 8.4.13 で確かめた）
+  if (targetTable.temporary) return result;
+  const target = targetTable.table;
   for (const state of tables) {
     if (state.droppedBy) continue;
     for (const foreignKey of state.table.foreignKeys) {
@@ -1064,7 +1067,7 @@ function actionError(
     if (table.columns.length === 1) return undefined;
     const own = table.foreignKeys.find((f) => f.columns.some((c) => sameName(c, name)) && !dropped(f.constraintName));
     if (own) return `列 ${name} は外部キー ${own.constraintName} が使っているので、MySQL はエラーにします（ERROR 1828）。`;
-    const child = referencingForeignKeys(tables, table.table).find(({ foreignKey }) =>
+    const child = referencingForeignKeys(tables, table).find(({ foreignKey }) =>
       foreignKey.reference.columns.some((c) => sameName(c, name)),
     );
     if (child) {
@@ -1219,7 +1222,7 @@ function referencedKeyDropWarnings(state: DdlTableState, indexesBefore: readonly
   const standard = (index: DdlIndex, columns: readonly string[]) =>
     (index.kind === 'PRIMARY' || index.kind === 'UNIQUE') && indexStartsWith(index, columns, true);
   const warnings: string[] = [];
-  for (const { state: child, foreignKey } of referencingForeignKeys(tables, state.table.table)) {
+  for (const { state: child, foreignKey } of referencingForeignKeys(tables, state.table)) {
     const columns = foreignKey.reference.columns;
     const index = dropped.find((d) => standard(d, columns));
     if (!index || state.table.indexes.some((i) => standard(i, columns))) continue;
@@ -1241,7 +1244,7 @@ function foreignKeyIndexError(state: DdlTableState, indexesBefore: readonly DdlI
     columns.length <= index.parts.length && columns.every((column, i) => sameName(index.parts[i]!.column, column));
   const needs = [
     ...state.table.foreignKeys.map((foreignKey) => foreignKey.columns),
-    ...referencingForeignKeys(tables, state.table.table).map(({ foreignKey }) => foreignKey.reference.columns),
+    ...referencingForeignKeys(tables, state.table).map(({ foreignKey }) => foreignKey.reference.columns),
   ];
   for (const columns of needs) {
     if (columns.length === 0 || state.table.indexes.some((index) => covers(index, columns))) continue;
@@ -2477,7 +2480,7 @@ function foreignKeyTypeError(
     ...state.table.foreignKeys
       .filter((f) => touched.foreignKeys.includes(f) || f.columns.some((c) => touched.columns.some((t) => sameName(c, t))))
       .map((foreignKey) => ({ owner: state, foreignKey })),
-    ...referencingForeignKeys(tables, state.table.table)
+    ...referencingForeignKeys(tables, state.table)
       .filter(({ foreignKey }) => foreignKey.reference.columns.some((c) => touched.columns.some((t) => sameName(c, t))))
       .map(({ state: owner, foreignKey }) => ({ owner, foreignKey })),
   ];
