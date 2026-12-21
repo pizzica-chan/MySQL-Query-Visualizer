@@ -692,6 +692,20 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
   { sql: "CREATE TABLE z (a SET('a', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'))", code: '3505' },
   { sql: 'CREATE TABLE z (a INT SRID 0)', code: '1221' },
   { sql: 'CREATE TABLE z (a VARCHAR(10) SRID 4326)', code: '1221' },
+  // 索引の書き方と見えない列
+  { sql: 'CREATE TABLE z (a INT, KEY (a) USING RTREE)', code: '1687' },
+  { sql: 'CREATE TABLE z (a INT); CREATE INDEX i USING RTREE ON z (a)', code: '1687' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL SRID 0, UNIQUE (a) USING RTREE)', code: '3728' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL SRID 0, PRIMARY KEY (a) USING RTREE)', code: '3728' },
+  { sql: 'CREATE TABLE z (a POINT NOT NULL SRID 0, b INT, KEY (a, b) USING RTREE)', code: '1070' },
+  { sql: 'CREATE TABLE z (a POINT SRID 0, KEY (a) USING RTREE)', code: '1252' },
+  { sql: 'CREATE TABLE z (a INT, KEY (a(0)))', code: '1391' },
+  { sql: 'CREATE TABLE z (a TEXT, KEY (a(0)))', code: '1391' },
+  { sql: "CREATE TABLE z (a JSON, KEY ((CAST(a->'$.x' AS CHAR(10) ARRAY)), (CAST(a->'$.y' AS UNSIGNED ARRAY))))", code: '1235' },
+  { sql: 'CREATE TABLE z (a INT INVISIBLE)', code: '4028' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY INVISIBLE)', code: '4028' },
+  { sql: 'CREATE TABLE z (a INT INVISIBLE, b INT); ALTER TABLE z ALTER b SET INVISIBLE', code: '4028' },
+  { sql: 'CREATE TABLE z (a INT INVISIBLE, b INT); ALTER TABLE z DROP b', code: '4028' },
   // 1 行の大きさの上限
   { sql: 'CREATE TABLE z (a VARBINARY(65533))', code: '1118' },
   { sql: 'CREATE TABLE z (a VARBINARY(65532) NOT NULL, b TINYINT)', code: '1118' },
@@ -789,6 +803,12 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a POINT NOT NULL SRID 0, b POINT NOT NULL SRID 0, KEY (a) USING RTREE, KEY (b) TYPE RTREE)',
+  'CREATE TABLE z (a POINT NOT NULL SRID 0) ENGINE=MyISAM; CREATE INDEX i USING RTREE ON z (a)',
+  'CREATE TABLE z (a POINT NOT NULL SRID 0); ALTER TABLE z ADD KEY (a) USING RTREE',
+  'CREATE TABLE z (a INT INVISIBLE, b INT AS (a) INVISIBLE, c INT)',
+  "CREATE TABLE z (a JSON, b INT, KEY ((CAST(a->'$.x' AS UNSIGNED ARRAY)), b))",
+  'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a) WITH PARSER ngram)',
   'CREATE TABLE z (a YEAR UNSIGNED, b YEAR ZEROFILL, c YEAR SIGNED)',
   'CREATE TABLE z (a INT(255))',
   "CREATE TABLE z (a SET('v0', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', 'v19', 'v20', 'v21', 'v22', 'v23', 'v24', 'v25', 'v26', 'v27', 'v28', 'v29', 'v30', 'v31', 'v32', 'v33', 'v34', 'v35', 'v36', 'v37', 'v38', 'v39', 'v40', 'v41', 'v42', 'v43', 'v44', 'v45', 'v46', 'v47', 'v48', 'v49', 'v50', 'v51', 'v52', 'v53', 'v54', 'v55', 'v56', 'v57', 'v58', 'v59', 'v60', 'v61', 'v62', 'v63'))",

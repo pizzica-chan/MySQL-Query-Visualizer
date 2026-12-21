@@ -204,6 +204,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             ...optionProblems.map((p) => p.message),
             ...strictModeWarnings(state.table.columns),
             ...commentWarnings(state.table, true, state.table.indexes),
+            ...fulltextParserWarnings(state.table.indexes),
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
             ...(state.known && rowSizeProblem(state.table) ? [rowSizeProblem(state.table)!.message] : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
@@ -335,6 +336,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
               statement.actions.some((a) => a.kind === 'tableOptions' && a.options.some((o) => o.name === 'COMMENT')),
               state.table.indexes.filter((index) => !indexesBefore.includes(index)),
             ),
+            ...fulltextParserWarnings(state.table.indexes.filter((index) => !indexesBefore.includes(index))),
             ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
             // 前からある索引の注意は、CREATE TABLE で伝えたので繰り返さない
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message).filter((m) => !keyLengthBefore.includes(m)) : []),
@@ -371,6 +373,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         addIndex(state, { ...statement.index, sourceSpan: statement.sourceSpan }, statement.sourceSpan);
         ensureForeignKeyIndexes(state);
+        const parserWarnings = fulltextParserWarnings([statement.index]);
+        if (parserWarnings.length > 0) problems.set(statement, parserWarnings.map((message) => ({ message, fails: false })));
         break;
       }
       case 'dropIndex': {
@@ -1504,6 +1508,10 @@ function structureError(table: DdlCreateTable): string | undefined {
   }
   const duplicate = table.columns.find((column, i) => table.columns.findIndex((c) => sameName(c.name, column.name)) !== i);
   if (duplicate) return `列 ${duplicate.name} が 2 つあるので、MySQL はエラーにします（ERROR 1060）。`;
+  // 見えない列（INVISIBLE）だけの表は作れない（15.1.20.10 Invisible Columns。MySQL 8.4.13 で確かめた）
+  if (table.columns.every((column) => column.visible === false)) {
+    return '表には見える列が 1 つは要るので、列をすべて INVISIBLE にすると、MySQL はエラーにします（ERROR 4028）。';
+  }
   if (table.indexes.filter((index) => index.kind === 'PRIMARY').length > 1) {
     return '主キーが 2 つあるので、MySQL はエラーにします（ERROR 1068）。';
   }
@@ -1821,6 +1829,18 @@ function defaultError(table: DdlCreateTable): string | undefined {
   return undefined;
 }
 
+/**
+ * 全文索引の WITH PARSER に、MySQL がはじめから持つ ngram 以外のパーサーを書いた注意。MeCab などのパーサーは
+ * プラグインを入れていなければエラーになる（ERROR 1128。MySQL 8.4.13 で確かめた）
+ */
+function fulltextParserWarnings(indexes: readonly DdlIndex[]): string[] {
+  return indexes.flatMap((index) => {
+    const parser = index.otherOptions.find((option) => /^WITH PARSER /i.test(option))?.replace(/^WITH PARSER /i, '');
+    if (parser === undefined || parser.toLowerCase() === 'ngram') return [];
+    return [`全文索引 ${indexName(index)} のパーサー ${parser} は、MySQL がはじめから持つ ngram ではないので、そのパーサーのプラグインを入れていなければ、MySQL はエラーにします（ERROR 1128）。`];
+  });
+}
+
 /** コメントの長さの上限（15.1.20 CREATE TABLE Statement。文字の数で数える） */
 const MAX_COLUMN_COMMENT = 1024;
 const MAX_INDEX_COMMENT = 1024;
@@ -1910,6 +1930,10 @@ function strictModeWarnings(columns: readonly DdlColumn[]): string[] {
  */
 function indexKindError(table: DdlCreateTable): string | undefined {
   for (const index of table.indexes) {
+    // USING RTREE は空間索引の作り方なので、主キーと一意索引には使えない（MySQL 8.4.13 で確かめた）
+    if ((index.kind === 'PRIMARY' || index.kind === 'UNIQUE') && index.using === 'RTREE') {
+      return `${index.kind === 'PRIMARY' ? '主キー' : '一意索引'}は空間索引（USING RTREE）にできないので、MySQL はエラーにします（ERROR 3728）。`;
+    }
     if (index.kind !== 'FULLTEXT' && index.kind !== 'SPATIAL') continue;
     // 全文索引と空間索引には、ASC・DESC も（ERROR 1221）、2 つ目の列も（空間索引は ERROR 1070）書けない（MySQL 8.4.13 で確かめた）
     const kindName = index.kind === 'FULLTEXT' ? '全文索引' : '空間索引';
@@ -2126,6 +2150,9 @@ function autoIncrementError(table: DdlCreateTable): string | undefined {
       }
       if (part.length === undefined && BLOB_TEXT_TYPES.has(column.type.name)) {
         return `${column.type.name} の列 ${column.name} は、長さを付けずに索引に入れられないので、MySQL はエラーにします（ERROR 1170）。`;
+      }
+      if (part.length !== undefined && Number(part.length) === 0) {
+        return `列 ${column.name} の索引に書いた長さが 0 なので、MySQL はエラーにします（ERROR 1391）。`;
       }
       if (part.length !== undefined) {
         const textual = column.type.textual || SIZED_STRING_TYPES.has(column.type.name) || BLOB_TEXT_TYPES.has(column.type.name);
@@ -2705,6 +2732,10 @@ function functionalIndexError(table: DdlCreateTable): string | undefined {
   const autoColumns = table.columns.filter((column) => column.autoIncrement || column.type.name === 'SERIAL' || column.serialDefaultValue);
   for (const index of table.indexes) {
     const label = index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `;
+    // 複数値索引（CAST(… AS … ARRAY)）の式は、1 つの索引に 1 つだけ（15.1.15 CREATE INDEX の Multi-Valued Indexes。MySQL 8.4.13 で確かめた）
+    if (index.parts.filter((part) => part.expr !== undefined && /\bARRAY\s*\)\s*$/i.test(part.expr)).length > 1) {
+      return `${label}に複数値索引の式（CAST(… AS … ARRAY)）を 2 つ書いたので、MySQL はエラーにします（ERROR 1235）。1 つの索引に書けるのは 1 つだけです。`;
+    }
     for (const part of index.parts) {
       if (part.expr === undefined) continue;
       if (index.kind === 'PRIMARY') return '主キーには式を書けないので、MySQL はエラーにします（ERROR 3756）。';

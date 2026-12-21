@@ -393,6 +393,22 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problems.map((p) => [p.fails, p.message.includes('ERROR 1067'), p.message.includes('ALLOW_INVALID_DATES')])).toEqual([[false, true, true]]);
     });
 
+    it('全文索引のパーサーが ngram でなければ、プラグインが要るので注意する', () => {
+      for (const sql of [
+        'CREATE TABLE z (a VARCHAR(10), FULLTEXT (a) WITH PARSER mecab)',
+        'CREATE TABLE z (a VARCHAR(10)); CREATE FULLTEXT INDEX i ON z (a) WITH PARSER mecab',
+        'CREATE TABLE z (a VARCHAR(10)); ALTER TABLE z ADD FULLTEXT (a) WITH PARSER mecab',
+      ]) {
+        const problems = [...schemaOf(sql).schema.problems.values()].flat();
+        expect(problems.map((p) => [p.fails, p.message.includes('ERROR 1128')])).toEqual([[false, true]]);
+      }
+    });
+
+    it('USING RTREE を書いた KEY は、空間索引として表の定義に入れる', () => {
+      const { schema } = schemaOf('CREATE TABLE z (a POINT NOT NULL SRID 0, KEY (a) USING RTREE)');
+      expect(schema.tables[0]!.table.indexes.map((index) => index.kind)).toEqual(['SPATIAL']);
+    });
+
     it('InnoDB 以外の表の ROW_FORMAT=FIXED と KEY_BLOCK_SIZE には注意しない', () => {
       expect([...schemaOf('CREATE TABLE z (a INT) ENGINE=MyISAM ROW_FORMAT=FIXED KEY_BLOCK_SIZE=3').schema.problems.values()].flat()).toEqual([]);
     });

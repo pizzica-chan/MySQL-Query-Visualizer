@@ -869,13 +869,15 @@ class StatementParser {
   }
 
   /**
-   * USING BTREE / HASH と、古い書き方の TYPE BTREE / HASH。
-   * FULLTEXT と SPATIAL の索引には書けない（MySQL 8.4 の文法で、全文索引と空間索引のオプションに索引の型が無い）
+   * USING BTREE / HASH / RTREE と、古い書き方の TYPE BTREE / HASH / RTREE。
+   * FULLTEXT と SPATIAL の索引には書けない（MySQL 8.4 の文法で、全文索引と空間索引のオプションに索引の型が無い）。
+   * USING RTREE を書いた KEY は、MySQL が SPATIAL KEY として作る（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
    */
   private indexType(index: DdlIndex): void {
     if (index.kind === 'FULLTEXT' || index.kind === 'SPATIAL') return;
-    if (this.acceptWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH') && this.next())) {
-      index.using = this.expectWord('BTREE', 'HASH').upper;
+    if (this.acceptWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH', 'RTREE') && this.next())) {
+      index.using = this.expectWord('BTREE', 'HASH', 'RTREE').upper;
+      if (index.using === 'RTREE' && index.kind === 'INDEX') index.kind = 'SPATIAL';
     }
   }
 
@@ -913,7 +915,7 @@ class StatementParser {
       if (this.acceptWord('KEY_BLOCK_SIZE')) {
         this.acceptPunct('=');
         index.otherOptions.push(`KEY_BLOCK_SIZE=${this.expectKind('number').text}`);
-      } else if (!fullTextOrSpatial && (this.isWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH')))) {
+      } else if (!fullTextOrSpatial && (this.isWord('USING') || (this.isWord('TYPE') && this.isWordAt(1, 'BTREE', 'HASH', 'RTREE')))) {
         this.indexType(index);
       } else if (index.kind === 'FULLTEXT' && this.acceptWords('WITH', 'PARSER')) {
         index.otherOptions.push(`WITH PARSER ${this.identifier().name}`);
