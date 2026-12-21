@@ -439,6 +439,19 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect((schema.problems.get(script.statements[1]!) ?? []).map((p) => [p.fails, p.message.includes('AUTO_INCREMENT')])).toEqual([[false, true]]);
     });
 
+    it('前からある外部キーの列の文字セットか照合順序だけを変えるときは、foreign_key_checks が 1 ならエラーになると注意する', () => {
+      // MySQL 8.4.13: foreign_key_checks を 0 にすると ERROR 3780 にならずに変えられる。外部キーを足すときと、型を変えるときはエラー
+      const lastProblems = (sql: string) => {
+        const { script, schema } = schemaOf(sql);
+        return (schema.problems.get(script.statements[script.statements.length - 1]!) ?? []).map((p) => [p.fails, p.message.includes('ERROR 3780')]);
+      };
+      const tables =
+        'CREATE TABLE p (a VARCHAR(10) PRIMARY KEY) CHARSET=utf8mb4; CREATE TABLE c (x VARCHAR(10), FOREIGN KEY (x) REFERENCES p (a)) CHARSET=utf8mb4;';
+      expect(lastProblems(`${tables} ALTER TABLE p CONVERT TO CHARACTER SET latin1`)).toEqual([[false, true]]);
+      expect(lastProblems(`${tables} ALTER TABLE c MODIFY x VARCHAR(10) CHARSET latin1`)).toEqual([[false, true]]);
+      expect(lastProblems(`${tables} ALTER TABLE c MODIFY x INT`)).toEqual([[true, true]]);
+    });
+
     it('一時表は、同じ名前の普通の表を隠す。DROP TABLE は一時表を消し、普通の表が残る', () => {
       const { schema } = schemaOf('CREATE TABLE z (a INT); CREATE TEMPORARY TABLE z (b INT); DROP TABLE z; ALTER TABLE z ADD c INT');
       const live = schema.tables.filter((s) => !s.droppedBy);

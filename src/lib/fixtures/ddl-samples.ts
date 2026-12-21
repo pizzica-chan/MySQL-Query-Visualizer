@@ -288,6 +288,14 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) STORED); ALTER TABLE z MODIFY b INT AS (a + 2) VIRTUAL', code: '3106' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) VIRTUAL); ALTER TABLE z MODIFY b INT AS (a + 2) STORED', code: '3106' },
+  { sql: 'CREATE TABLE z (a INT, b INT AS (a + 1) VIRTUAL); ALTER TABLE z MODIFY b INT', code: '3106' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z CHANGE b c INT AS (a + 1) VIRTUAL', code: '3106' },
+  { sql: 'CREATE TABLE y (a VARCHAR(10) PRIMARY KEY); CREATE TABLE z (x VARCHAR(10), FOREIGN KEY (x) REFERENCES y (a)); ALTER TABLE y MODIFY a INT', code: '3780' },
+  { sql: 'CREATE TABLE y (a INT PRIMARY KEY); CREATE TABLE z (x VARCHAR(10), FOREIGN KEY (x) REFERENCES y (a))', code: '3780' },
+  { sql: 'CREATE TABLE y (a VARCHAR(10) PRIMARY KEY) CHARSET=utf8mb4; CREATE TABLE z (x VARCHAR(10) CHARSET latin1); ALTER TABLE z ADD FOREIGN KEY (x) REFERENCES y (a)', code: '3780' },
+  { sql: 'CREATE TABLE z (a INT, b TEXT, KEY (b(8))); ALTER TABLE z MODIFY b VARCHAR(5); ALTER TABLE z MODIFY b TEXT', code: '1170' },
   { sql: 'CREATE TABLE z (a INT); DROP TABLE z; DROP TABLE z', code: '1051' },
   { sql: 'CREATE TABLE z (a INT); CREATE TABLE y (a INT); DROP TABLE z; DROP TABLE y, z', code: '1051' },
   { sql: 'CREATE TABLE z (a INT); DROP TABLE z; ALTER TABLE z ADD b INT', code: '1146' },
@@ -566,6 +574,12 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  'CREATE TABLE z (a INT, b VARCHAR(10), KEY (b(8))); ALTER TABLE z MODIFY b VARCHAR(5)',
+  'CREATE TABLE z (a INT, b VARCHAR(10), UNIQUE (b(8))); ALTER TABLE z MODIFY b INT',
+  'CREATE TABLE z (a INT, b VARCHAR(10), KEY (b(8))); ALTER TABLE z MODIFY b VARCHAR(9); ALTER TABLE z ADD INDEX (b(9))',
+  'CREATE TABLE z (a INT, b INT AS (a + 1) STORED); ALTER TABLE z MODIFY b INT',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z MODIFY b INT AS (a + 1) STORED',
+  'CREATE TABLE z (a INT, b INT AS (a + 1) VIRTUAL); ALTER TABLE z CHANGE b c INT AS (a + 3) VIRTUAL',
   'CREATE TABLE z (a INT); CREATE TABLE Z (a INT)',
   'CREATE TABLE z (a INT); CREATE TABLE y (a INT); ALTER TABLE z RENAME TO Y',
   'CREATE TABLE z (a INT); DROP TABLE z; CREATE TABLE z (b INT); ALTER TABLE z ADD c INT',

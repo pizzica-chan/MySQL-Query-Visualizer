@@ -255,10 +255,23 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         if (state.known) error ??= definitionError(state.table);
         error ??= constraintNameError(state, tables);
         error ??= foreignKeyParentError(state, tables, addedForeignKeys);
-        error ??= foreignKeyTypeError(state, tables, {
-          foreignKeys: addedForeignKeys,
-          columns: statement.actions.flatMap((a) => (a.kind === 'changeColumn' || a.kind === 'modifyColumn' ? [a.column.name] : [])),
-        });
+        const typeWarnings: string[] = [];
+        error ??= foreignKeyTypeError(
+          state,
+          tables,
+          {
+            foreignKeys: addedForeignKeys,
+            // CONVERT TO CHARACTER SET は、文字列の列をすべて変える
+            columns: statement.actions.flatMap((a) =>
+              a.kind === 'changeColumn' || a.kind === 'modifyColumn'
+                ? [a.column.name]
+                : a.kind === 'convertCharset'
+                  ? state.table.columns.filter((c) => c.type.textual).map((c) => c.name)
+                  : [],
+            ),
+          },
+          typeWarnings,
+        );
         if (error) {
           failed(statement, error, snapshot);
         } else {
@@ -269,6 +282,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           }
           const warnings = [
             ...dropIgnoredForeignKeys(state),
+            ...typeWarnings,
             ...statement.actions.flatMap((a) =>
               a.kind === 'setDefault' && state.table.columns[columnIndex(state.table, a.column.name)]?.autoIncrement
                 ? [`列 ${a.column.name} は AUTO_INCREMENT なので、MySQL は SET DEFAULT をエラーにはしませんが、既定値を付けません。`]
@@ -762,9 +776,9 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
     case 'setColumnVisibility':
       return noColumn(action.kind === 'renameColumn' ? action.oldName.name : action.column.name);
     case 'changeColumn':
-      return noColumn(action.oldName.name) ?? afterError(action.position);
+      return noColumn(action.oldName.name) ?? afterError(action.position) ?? storedStatusError(table, action.oldName.name, action.column);
     case 'modifyColumn':
-      return noColumn(action.column.name) ?? afterError(action.position);
+      return noColumn(action.column.name) ?? afterError(action.position) ?? storedStatusError(table, action.column.name, action.column);
     case 'renameIndex':
       return findIndex(table, action.oldName.name) ? undefined : `索引 ${action.oldName.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
     case 'setIndexVisibility':
@@ -776,6 +790,18 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
     default:
       return undefined;
   }
+}
+
+/**
+ * CHANGE・MODIFY で、VIRTUAL の生成列とほかの列（STORED の生成列と普通の列）を入れ替える誤り（ERROR 3106）。
+ * STORED の生成列と普通の列の入れ替えはできる（MySQL 8.4.13 で確かめた）
+ */
+function storedStatusError(table: DdlCreateTable, oldName: string, column: DdlColumn): string | undefined {
+  const previous = table.columns[columnIndex(table, oldName)];
+  if (!previous) return undefined;
+  const virtual = (c: DdlColumn) => c.generated !== undefined && !c.generated.stored;
+  if (virtual(previous) === virtual(column)) return undefined;
+  return `列 ${oldName} を VIRTUAL の生成列から、または VIRTUAL の生成列に変えることはできないので、MySQL はエラーにします（ERROR 3106）。列を消して足し直します。`;
 }
 
 /**
@@ -1418,30 +1444,30 @@ function charsetName(name: string): string {
  * 整数は型と符号の有無が同じでなければならず、文字列は文字セットが同じでなければならない。
  * 長さ・DECIMAL の桁数・秒の小数部の桁数は違ってもよい。どれも MySQL 8.4.13 で確かめた（15.1.20.5 FOREIGN KEY Constraints）
  */
-function typeMismatch(child: DdlColumn, parent: DdlColumn): string | undefined {
+function typeMismatch(child: DdlColumn, parent: DdlColumn): { reason: string; charset: boolean } | undefined {
   const childInteger = INTEGER_TYPES[child.type.name];
   const parentInteger = INTEGER_TYPES[parent.type.name];
   if (childInteger || parentInteger) {
-    if (childInteger && parentInteger && childInteger !== parentInteger) return `${childInteger} と ${parentInteger}`;
+    if (childInteger && parentInteger && childInteger !== parentInteger) return { reason: `${childInteger} と ${parentInteger}`, charset: false };
     const unsigned = (column: DdlColumn) => column.type.unsigned || column.type.name === 'SERIAL';
-    if (childInteger && parentInteger && unsigned(child) !== unsigned(parent)) return '符号の有無が違う';
+    if (childInteger && parentInteger && unsigned(child) !== unsigned(parent)) return { reason: '符号の有無が違う', charset: false };
+    // 整数と、整数でない型（文字列など）は合わない（MySQL 8.4.13 で確かめた）
+    if (!childInteger || !parentInteger) return { reason: `${child.type.name} と ${parent.type.name}`, charset: false };
     return undefined;
   }
   const childCharset = columnCharset(child);
   const parentCharset = columnCharset(parent);
-  if (childCharset && parentCharset && childCharset !== parentCharset) return `文字セット ${childCharset} と ${parentCharset}`;
+  if (childCharset && parentCharset && childCharset !== parentCharset) return { reason: `文字セット ${childCharset} と ${parentCharset}`, charset: true };
   // 照合順序も同じでなければならない。両方の列に書いてあるときだけ比べる（大文字と小文字は区別しない。MySQL 8.4.13 で確かめた）
   const collation = (column: DdlColumn) => column.collate?.toLowerCase().replace(/^utf8_/, 'utf8mb3_');
   const childCollation = collation(child);
   const parentCollation = collation(parent);
-  if (childCollation && parentCollation && childCollation !== parentCollation) return `照合順序 ${child.collate} と ${parent.collate}`;
+  if (childCollation && parentCollation && childCollation !== parentCollation) {
+    return { reason: `照合順序 ${child.collate} と ${parent.collate}`, charset: true };
+  }
   return undefined;
 }
 
-/**
- * 外部キーの列と参照先の列の型が合わないとき、MySQL はエラーにする（ERROR 3780。foreign_key_checks を 0 にしてもエラーになる）。
- * 調べるのは、この文で足した外部キーと、この文で書き直した列を使う外部キーだけ
- */
 /**
  * 外部キーと CHECK 制約の名前はデータベースの中でほかの表と重なってはいけない（MySQL が付けた名前も含む。
  * 大文字と小文字は区別しない）。一時表の制約の名前は重なってよい。どれも MySQL 8.4.13 で確かめた
@@ -1540,10 +1566,17 @@ function foreignKeyUniqueKeyWarnings(
   return warnings;
 }
 
+/**
+ * 外部キーの列と参照先の列の型が合わないとき、MySQL はエラーにする（ERROR 3780）。
+ * 調べるのは、この文で足した外部キーと、この文で書き直した列を使う外部キーだけ。
+ * 前からある外部キーの列の文字セットか照合順序だけを変えるときは、foreign_key_checks を 0 にすると変えられるので、
+ * エラーとは決めず、warnings に注意を足す（ほかの食い違いは foreign_key_checks を 0 にしてもエラー。MySQL 8.4.13 で確かめた）
+ */
 function foreignKeyTypeError(
   state: DdlTableState,
   tables: readonly DdlTableState[],
   touched: { foreignKeys: readonly DdlForeignKey[]; columns: readonly string[] },
+  warnings: string[] = [],
 ): string | undefined {
   const pairs: { owner: DdlTableState; foreignKey: DdlForeignKey }[] = [
     ...state.table.foreignKeys
@@ -1561,10 +1594,14 @@ function foreignKeyTypeError(
       const parentName = foreignKey.reference.columns[i];
       const referenced = parentName === undefined ? undefined : parent.table.columns[columnIndex(parent.table, parentName)];
       if (!child || !referenced) continue;
-      const reason = typeMismatch(child, referenced);
-      if (reason) {
-        return `外部キー ${foreignKey.constraintName} の列 ${child.name} と、参照先の表 ${tableName(parent.table.table)} の列 ${referenced.name} の型が合わない（${reason}）ので、MySQL はエラーにします（ERROR 3780）。`;
+      const mismatch = typeMismatch(child, referenced);
+      if (!mismatch) continue;
+      const what = `外部キー ${foreignKey.constraintName} の列 ${child.name} と、参照先の表 ${tableName(parent.table.table)} の列 ${referenced.name} の型が合わない（${mismatch.reason}）`;
+      if (mismatch.charset && !touched.foreignKeys.includes(foreignKey)) {
+        warnings.push(`${what}ので、foreign_key_checks が 1 なら MySQL はエラーにします（ERROR 3780）。`);
+        continue;
       }
+      return `${what}ので、MySQL はエラーにします（ERROR 3780）。`;
     }
   }
   return undefined;
@@ -1703,6 +1740,7 @@ function applyAlterAction(
         renameColumnReferences(state, oldName, column.name, span);
         renameReferencedColumn(tables, table.table, oldName, column.name, span);
       }
+      dropOversizedPrefixes(state, column);
       // CHANGE・MODIFY に書いた PRIMARY KEY・UNIQUE・CHECK は、索引と制約を足す
       for (const index of indexesFromColumn(action.column)) addIndex(state, index, span);
       for (const check of column.checks) addCheck(state, check, span);
@@ -2606,6 +2644,34 @@ function columnsInExpr(expr: string, columnNames: readonly string[]): string[] {
     if (name && !used.some((u) => sameName(u, name))) used.push(name);
   }
   return used;
+}
+
+/**
+ * CHANGE・MODIFY で列を短くしたか、文字列でない型にしたとき、索引の長さ（b(8) の 8）が列の長さ以上になる索引は、
+ * MySQL が長さを外して列全体の索引にする（MySQL 8.4.13 の SHOW CREATE TABLE で確かめた）
+ */
+function dropOversizedPrefixes(state: DdlTableState, column: DdlColumn): void {
+  const { table } = state;
+  const { type } = column;
+  const prefixable = BLOB_TEXT_TYPES.has(type.name) || SIZED_STRING_TYPES.has(type.name);
+  const columnLength = SIZED_STRING_TYPES.has(type.name) ? Number(type.params[0] ?? 1) : Infinity;
+  table.indexes = table.indexes.map((index) => {
+    const oversized = (part: DdlIndex['parts'][number]) =>
+      part.length !== undefined && sameName(part.column, column.name) && (!prefixable || Number(part.length) >= columnLength);
+    if (!index.parts.some(oversized)) return index;
+    const adjusted = {
+      ...index,
+      parts: index.parts.map((part) => {
+        if (!oversized(part)) return part;
+        const whole = { ...part };
+        delete whole.length;
+        return whole;
+      }),
+    };
+    const change = state.changes.get(index);
+    if (change) state.changes.set(adjusted, change);
+    return adjusted;
+  });
 }
 
 /** 名前で索引を消す。消したら removed に書く */
