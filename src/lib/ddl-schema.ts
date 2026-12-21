@@ -255,7 +255,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         // 外部キーのある表のエンジンを変える誤りは、ほかの誤りより先に調べられる（MySQL 8.4.13 で確かめた）
         error ??= engineChangeError(state, statement, tables);
         if (state.known) error ??= sameStatementTargetError(state.table, statement);
+        const checksBefore = state.table.checks.flatMap((check) => (check.name === undefined ? [] : [check.name]));
         const { actions, temporaryNames } = swapRenames(state, statement, tables);
+        // 同じ文で消す CHECK 制約と外部キーの名前。列を消したり名前を変えたりする誤りでは数えない（MySQL 8.4.13 で確かめた）
+        const droppedConstraints = statement.actions.flatMap((a) =>
+          a.kind === 'dropCheck' || a.kind === 'dropForeignKey' ? [a.name.name] : [],
+        );
         const original = (name: string) => temporaryNames.get(name) ?? name;
         for (const [i, action] of actions.entries()) {
           // 同じ CHECK 制約を 2 回消してもエラーにならない（MySQL 8.4.13 で確かめた）ので、2 回目は飛ばす
@@ -265,12 +270,20 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           ) {
             continue;
           }
+          // 同じ文で前に消した列と一緒に消えた CHECK 制約は、消す文を書いてもエラーにならない（MySQL 8.4.13 で確かめた）
+          if (
+            action.kind === 'dropCheck' &&
+            checksBefore.some((name) => sameName(name, action.name.name)) &&
+            !state.table.checks.some((check) => sameName(check.name, action.name.name))
+          ) {
+            continue;
+          }
           if (action.kind === 'changeColumn' || action.kind === 'modifyColumn') {
             const oldName = action.kind === 'changeColumn' ? action.oldName.name : action.column.name;
             const previous = state.table.columns[columnIndex(state.table, oldName)];
             if (previous) previousColumns.set(statement.actions[i]!, withIndexFlags(state.table, { ...previous, name: original(previous.name) }));
           }
-          const actionProblem = actionError(state, action, tables);
+          const actionProblem = actionError(state, action, tables, droppedConstraints);
           error ??= actionProblem && [...temporaryNames].reduce((text, [temporary, name]) => text.split(temporary).join(name), actionProblem);
           applyAlterAction(state, action, tables, droppedForeignKeys);
         }
@@ -720,7 +733,10 @@ function sameStatementTargetError(table: DdlCreateTable, statement: DdlAlterTabl
       usedColumns.push(target);
       // 名前を入れ替える変更は前もって当てるので、CHECK 制約が使う列の名前の変更（ERROR 3959）をここで調べる
       const renamed = action.kind === 'renameColumn' || (action.kind === 'changeColumn' && !sameName(action.oldName.name, action.column.name));
-      const check = renamed ? table.checks.find((c) => has(checkColumns(c, columns), target)) : undefined;
+      // 同じ文で消す CHECK 制約は数えない（MySQL 8.4.13 で確かめた）
+      const check = renamed
+        ? table.checks.find((c) => has(checkColumns(c, columns), target) && !(c.name !== undefined && has(droppedChecks, c.name)))
+        : undefined;
       if (check) return `列 ${target} は CHECK 制約 ${check.name} が使っているので、名前を変えると MySQL はエラーにします（ERROR 3959）。`;
     }
     const index = action.kind === 'renameIndex' ? action.oldName.name : action.kind === 'setIndexVisibility' ? action.index.name : undefined;
@@ -1003,8 +1019,14 @@ function checkColumns(check: DdlCheck, columnNames: readonly string[]): string[]
  * ALTER TABLE の変更のうち、今の表の定義から MySQL がエラーにすると分かるもの。
  * どれも MySQL 8.4.13 で確かめた（foreign_key_checks を 0 にしてもエラーになる）
  */
-function actionError(state: DdlTableState, action: DdlAlterAction, tables: readonly DdlTableState[]): string | undefined {
+function actionError(
+  state: DdlTableState,
+  action: DdlAlterAction,
+  tables: readonly DdlTableState[],
+  droppedConstraints: readonly string[] = [],
+): string | undefined {
   const { table } = state;
+  const dropped = (name: string | undefined) => droppedConstraints.some((n) => sameName(n, name));
   if (state.known) {
     const missing = missingError(state, action);
     if (missing) return missing;
@@ -1013,6 +1035,7 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
   const columnNames = table.columns.map((c) => c.name);
   const usedByCheck = (name: string, onlyWithOthers: boolean) =>
     table.checks.find((check) => {
+      if (dropped(check.name)) return false;
       const used = checkColumns(check, columnNames);
       if (!used.some((c) => sameName(c, name))) return false;
       return !onlyWithOthers || used.some((c) => !sameName(c, name));
@@ -1028,7 +1051,7 @@ function actionError(state: DdlTableState, action: DdlAlterAction, tables: reado
     if (columnIndex(table, name) < 0) return undefined;
     // 最後の列を消すときは、外部キーより先に、列をすべて消す誤り（ERROR 1090）になる（MySQL 8.4.13 で確かめた）
     if (table.columns.length === 1) return undefined;
-    const own = table.foreignKeys.find((f) => f.columns.some((c) => sameName(c, name)));
+    const own = table.foreignKeys.find((f) => f.columns.some((c) => sameName(c, name)) && !dropped(f.constraintName));
     if (own) return `列 ${name} は外部キー ${own.constraintName} が使っているので、MySQL はエラーにします（ERROR 1828）。`;
     const child = referencingForeignKeys(tables, table.table).find(({ foreignKey }) =>
       foreignKey.reference.columns.some((c) => sameName(c, name)),
