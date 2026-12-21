@@ -164,6 +164,14 @@ ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
     expect(state.table.foreignKeys.map((f) => f.constraintName)).toEqual(['f6_ibfk_2']);
   });
 
+  it('CREATE TABLE では、名前を書かなかった外部キーと CHECK 制約に、書いた名前と関係なく 1 から順に番号を付ける', () => {
+    // 期待する名前は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
+    const state = onlyTable(`CREATE TABLE n1 (a INT, CONSTRAINT n1_ibfk_3 FOREIGN KEY (a) REFERENCES pz (id), FOREIGN KEY (a) REFERENCES pz (id),
+  FOREIGN KEY (a) REFERENCES pz (id), CHECK (a > 0), CONSTRAINT n1_chk_9 CHECK (a > 1), CHECK (a > 2))`);
+    expect(state.table.foreignKeys.map((f) => f.constraintName)).toEqual(['n1_ibfk_3', 'n1_ibfk_1', 'n1_ibfk_2']);
+    expect(state.table.checks.map((c) => c.name)).toEqual(['n1_chk_1', 'n1_chk_9', 'n1_chk_2']);
+  });
+
   it('列を消すと、その列だけを使う CHECK 制約も消える（表に書いた CHECK 制約も）', () => {
     const state = onlyTable(`CREATE TABLE d1 (a INT CHECK (a > 0), b INT, c INT, CHECK (b > 0), CHECK (c > a));
 ALTER TABLE d1 DROP COLUMN b;`);
