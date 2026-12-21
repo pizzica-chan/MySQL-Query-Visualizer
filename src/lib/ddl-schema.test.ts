@@ -450,6 +450,17 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       }
     });
 
+    it('TIMESTAMP の範囲の境目の日の既定値は、time_zone で決まるので注意を出す', () => {
+      // time_zone が UTC の MySQL 8.4.13 ではエラーになり、+09:00 や -09:00 では作れた
+      for (const value of ['1970-01-01 00:00:00', '1969-12-31 23:59:59', '2038-01-19 03:14:08', '2038-01-20']) {
+        const problems = [...schemaOf(`CREATE TABLE z (a TIMESTAMP DEFAULT '${value}')`).schema.problems.values()].flat();
+        expect(problems.map((p) => [p.fails, p.message.includes('time_zone')])).toEqual([[false, true]]);
+      }
+      for (const value of ['1970-01-01 00:00:01', '2038-01-19 03:14:07']) {
+        expect([...schemaOf(`CREATE TABLE z (a TIMESTAMP DEFAULT '${value}')`).schema.problems.values()].flat()).toEqual([]);
+      }
+    });
+
     it('USING RTREE を書いた KEY は、空間索引として表の定義に入れる', () => {
       const { schema } = schemaOf('CREATE TABLE z (a POINT NOT NULL SRID 0, KEY (a) USING RTREE)');
       expect(schema.tables[0]!.table.indexes.map((index) => index.kind)).toEqual(['SPATIAL']);

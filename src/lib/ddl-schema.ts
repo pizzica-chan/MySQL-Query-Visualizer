@@ -1901,6 +1901,14 @@ function defaultValueProblem(column: DdlColumn): { message: string; fails: boole
     if (type.name === 'TIMESTAMP') {
       const date = year * 10000 + month * 100 + day;
       if (date < 19691231 || date > 20380120) return fail('は TIMESTAMP の範囲（1970 年から 2038 年 1 月 19 日まで）を超える');
+      // 境目の日は、セッションの時間帯で決まる。UTC で範囲を外れるなら注意を出す（time_zone が UTC の MySQL 8.4.13 で確かめた）
+      const time = ((date * 100 + hour) * 100 + minute) * 100 + second;
+      if (time < 19700101000001 || time > 20380119031407) {
+        return {
+          message: `${invalid} は、time_zone が UTC なら TIMESTAMP の範囲（UTC の 1970-01-01 00:00:01 から 2038-01-19 03:14:07 まで）を外れるので、MySQL はエラーにします（ERROR 1067）。範囲に入るかは、セッションの time_zone で決まります。`,
+          fails: false,
+        };
+      }
     }
     return undefined;
   }
