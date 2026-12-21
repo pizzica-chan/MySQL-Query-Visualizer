@@ -193,7 +193,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         tables.push(state);
         const optionProblems = tableOptionProblems(state.table, false);
         const error =
-          (state.known ? definitionError(state.table) : undefined) ??
+          (state.known ? definitionError(state.table) : statement.asQuery ? queryTableDefinitionError(state.table) : undefined) ??
           optionProblems.find((p) => p.fails)?.message ??
           constraintNameError(state, tables) ??
           foreignKeyParentError(state, tables, state.table.foreignKeys) ??
@@ -214,6 +214,13 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
             ...(state.known && rowSizeProblem(state.table) ? [rowSizeProblem(state.table)!.message] : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
+            // binlog_format が ROW（既定）のとき、CREATE TABLE … SELECT では外部キーを作れない（MySQL 8.4.13 で確かめた。
+            // binlog_format を STATEMENT にすると作れた）
+            ...(statement.asQuery && state.table.foreignKeys.length > 0
+              ? [
+                  'CREATE TABLE … SELECT では、binlog_format が ROW（既定）のとき外部キーを作れないので、MySQL はエラーにします（ERROR 3978）。表を作ってから ALTER TABLE で外部キーを足します。',
+                ]
+              : []),
           ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
@@ -1196,6 +1203,16 @@ const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VA
  * 表の定義そのものの誤りのうち、MySQL がエラーにすると分かるもの。CREATE TABLE と、ALTER TABLE を当てたあとに調べる。
  * どれも MySQL 8.4.13 で確かめたエラー
  */
+/**
+ * CREATE TABLE … SELECT で、書いた列だけで分かる誤り。SELECT の列は分からないので、索引の列が表にあるかなどは調べない
+ * （MySQL 8.4.13 で確かめた）
+ */
+function queryTableDefinitionError(table: DdlCreateTable): string | undefined {
+  const duplicate = table.columns.find((column, i) => table.columns.findIndex((c) => sameName(c.name, column.name)) !== i);
+  if (duplicate) return `列 ${duplicate.name} が 2 つあるので、MySQL はエラーにします（ERROR 1060）。`;
+  return nameLengthError(table) ?? typeError(table) ?? defaultError(table) ?? autoIncrementError(table);
+}
+
 function definitionError(table: DdlCreateTable): string | undefined {
   return (
     nameLengthError(table) ??
@@ -2077,9 +2094,10 @@ function expressionError(table: DdlCreateTable): string | undefined {
       const at = columnIndex(table, used);
       const target = table.columns[at]!;
       if (autoColumns.includes(target)) return `${where}が AUTO_INCREMENT の列 ${target.name} を使っているので、MySQL はエラーにします（ERROR 3768）。`;
-      // あとに書いた、式の既定値を持つ列と、自分自身は使えない（あとに書いたほかの列は使える）
-      if (at === i || (at > i && target.default?.kind === 'expr')) {
-        return `${where}が、${at === i ? '自分自身' : `あとに書いた列 ${target.name}`}を使っているので、MySQL はエラーにします（ERROR 3767）。`;
+      // あとに書いた生成列と式の既定値を持つ列、自分自身は使えない（あとに書いたほかの列は使える）
+      if (at === i || (at > i && (target.default?.kind === 'expr' || target.generated))) {
+        const which = at === i ? '自分自身' : `あとに書いた${target.generated ? '生成列' : '列'} ${target.name}`;
+        return `${where}が、${which}を使っているので、MySQL はエラーにします（ERROR 3767）。`;
       }
     }
   }

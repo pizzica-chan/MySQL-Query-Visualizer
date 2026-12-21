@@ -412,6 +412,12 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       }
     });
 
+    it('CREATE TABLE … SELECT の外部キーは、binlog_format が ROW のときのエラーとして注意を出す', () => {
+      const sql = 'CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (FOREIGN KEY (a) REFERENCES z (a)) SELECT a FROM z';
+      const problems = [...schemaOf(sql).schema.problems.values()].flat();
+      expect(problems.map((p) => [p.fails, p.message.includes('ERROR 3978')])).toEqual([[false, true]]);
+    });
+
     it('USING RTREE を書いた KEY は、空間索引として表の定義に入れる', () => {
       const { schema } = schemaOf('CREATE TABLE z (a POINT NOT NULL SRID 0, KEY (a) USING RTREE)');
       expect(schema.tables[0]!.table.indexes.map((index) => index.kind)).toEqual(['SPATIAL']);

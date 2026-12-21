@@ -836,6 +836,13 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
     sql: 'CREATE TABLE z (x INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES z (x), CONSTRAINT z_ibfk_1 FOREIGN KEY (a) REFERENCES z (x))',
     code: '1826',
   },
+  { sql: 'CREATE TABLE z (a INT DEFAULT (g + 1), g INT AS (1))', code: '3767' },
+  { sql: 'CREATE TABLE z (a INT DEFAULT (s + 1), s INT AS (1) STORED)', code: '3767' },
+  { sql: 'CREATE TABLE z (a INT, g INT AS (a + 1)); ALTER TABLE z ALTER COLUMN a SET DEFAULT (g + 1)', code: '3767' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (a INT AUTO_INCREMENT) SELECT a FROM z', code: '1075' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (c INT, c INT) SELECT a FROM z', code: '1060' },
+  { sql: "CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (c INT DEFAULT 'x') SELECT a FROM z", code: '1067' },
+  { sql: 'CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (c TEXT, KEY (c)) SELECT a FROM z', code: '1170' },
 ];
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
@@ -1099,6 +1106,9 @@ export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
   'CREATE TABLE z (a INT, CONSTRAINT z_chk_5 CHECK (a < 9), CHECK (a > 0))',
   'CREATE TABLE z (a INT, CONSTRAINT c UNIQUE (a), CONSTRAINT c CHECK (a > 0))',
   'CREATE TABLE z (x INT PRIMARY KEY, a INT, CONSTRAINT z_ibfk_3 FOREIGN KEY (a) REFERENCES z (x), FOREIGN KEY (a) REFERENCES z (x))',
+  'CREATE TABLE z (g INT AS (1), s INT AS (1) STORED, a INT DEFAULT (g + s))',
+  'CREATE TABLE z (a INT PRIMARY KEY, b INT); CREATE TABLE y (a INT AUTO_INCREMENT, KEY (b, a)) ENGINE=MyISAM SELECT a, b FROM z',
+  'CREATE TABLE z (a INT PRIMARY KEY, b INT); CREATE TABLE y (a INT, KEY (a, b)) SELECT a, b FROM z',
 ];
 
 /**
