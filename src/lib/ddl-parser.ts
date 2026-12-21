@@ -771,6 +771,8 @@ class StatementParser {
         } else break;
       }
     }
+    // YEAR の UNSIGNED・SIGNED・ZEROFILL は、MySQL 8.4 が読むだけで使わない（13.2.4 The YEAR Type。MySQL 8.4.13 で確かめた）
+    if (name === 'YEAR') while (this.acceptWord('UNSIGNED') || this.acceptWord('SIGNED') || this.acceptWord('ZEROFILL'));
     if (spec!.text) {
       // [BINARY] [CHARACTER SET x | CHARSET x | ASCII | UNICODE | BYTE] [BINARY]（MySQL 8.4.13 で確かめた順）
       let binary = !!this.acceptWord('BINARY');

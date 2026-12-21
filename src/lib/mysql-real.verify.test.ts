@@ -274,17 +274,19 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(actual.map(normalize)).toEqual(expected.map(normalize));
   });
 
-  it('文字セットを書かない列の索引の大きさは、データベースの既定の文字セットで決まる', () => {
+  it('文字セットを書かない列の索引と 1 行の大きさは、データベースの既定の文字セットで決まる', () => {
     ensureMySql();
     // このツールは注意だけを出す（エラーとは決めない）。既定の utf8mb4 のデータベースではエラーになり、latin1 なら作れる
-    const sql = 'CREATE TABLE z (a VARCHAR(800), UNIQUE (a))';
-    const run = (charset: string) =>
+    const run = (charset: string, sql: string) =>
       docker(
         ['exec', '-i', CONTAINER, 'mysql', '-uroot', '-ppw'],
         `DROP DATABASE IF EXISTS ddl_check; CREATE DATABASE ddl_check${charset}; USE ddl_check; ${sql}; DROP DATABASE ddl_check;`,
       ).stderr;
-    expect(run('')).toContain('ERROR 1071');
-    expect(run(' CHARACTER SET latin1')).not.toContain('ERROR');
+    expect(run('', 'CREATE TABLE z (a VARCHAR(800), UNIQUE (a))')).toContain('ERROR 1071');
+    expect(run(' CHARACTER SET latin1', 'CREATE TABLE z (a VARCHAR(800), UNIQUE (a))')).not.toContain('ERROR');
+    // 1 行の大きさも同じ（ERROR 1118）
+    expect(run('', 'CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400))')).toContain('ERROR 1118');
+    expect(run(' CHARACTER SET latin1', 'CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400))')).not.toContain('ERROR');
   });
 
   it('innodb_strict_mode で変わる表のオプションは、ON ならそのエラーになり、OFF なら実行できる', () => {

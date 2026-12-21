@@ -348,6 +348,8 @@ export function storedTypeLabel(type: DdlDataType): string | undefined {
   const { name, params } = type;
   if (name === 'BOOL' || name === 'BOOLEAN') return 'TINYINT(1)';
   if (name === 'SERIAL') return 'BIGINT UNSIGNED';
+  // YEAR(4) の幅と、YEAR の UNSIGNED・ZEROFILL は残らない（MySQL 8.4.13 の information_schema で確かめた）
+  if (name === 'YEAR') return type.text.toUpperCase() === 'YEAR' ? undefined : 'YEAR';
   if (name === 'FLOAT4') return params.length === 0 ? 'FLOAT' : undefined;
   let base = TYPE_ALIASES[name] ?? name;
   if ((base === 'TEXT' || base === 'BLOB') && params.length > 0) return sizedLobType(base, Number(params[0]), type.charset);

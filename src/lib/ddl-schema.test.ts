@@ -374,6 +374,14 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problemsOf('CREATE TABLE z (a VARCHAR(700), UNIQUE (a))')).toEqual([]);
     });
 
+    it('文字セットを書かない列があるときは、MySQL 8.4 の既定の utf8mb4 で 1 行の大きさを数えて、上限を超えるなら注意する', () => {
+      const problemsOf = (sql: string) => [...schemaOf(sql).schema.problems.values()].flat();
+      expect(problemsOf('CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400))').map((p) => [p.fails, p.message.includes('utf8mb4'), p.message.includes('ERROR 1118')])).toEqual([
+        [false, true, true],
+      ]);
+      expect(problemsOf('CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400)) CHARSET latin1')).toEqual([]);
+    });
+
     // mysql-real.verify.test.ts が、innodb_strict_mode が ON ならそのエラー、OFF なら作れることを確かめる
     it.each(INNODB_STRICT_MODE_SAMPLES.map(({ sql, code }) => [sql, code]))('%s は、innodb_strict_mode で変わるので ERROR %s と注意する', (sql, code) => {
       const problems = [...schemaOf(sql).schema.problems.values()].flat();

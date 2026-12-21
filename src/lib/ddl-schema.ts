@@ -205,6 +205,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             ...strictModeWarnings(state.table.columns),
             ...commentWarnings(state.table, true, state.table.indexes),
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message) : []),
+            ...(state.known && rowSizeProblem(state.table) ? [rowSizeProblem(state.table)!.message] : []),
             ...foreignKeyUniqueKeyWarnings(state, tables, state.table.foreignKeys),
           ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
@@ -230,6 +231,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           (a) => a.kind === 'addForeignKey' && droppedForeignKeys.some((name) => sameName(name, a.foreignKey.constraintName)),
         );
         const keyLengthBefore = state.known ? keyLengthProblems(state.table).map((p) => p.message) : [];
+        const rowSizeBefore = state.known ? rowSizeProblem(state.table)?.message : undefined;
         const indexesBefore = [...state.table.indexes];
         const foreignKeysBefore = [...state.table.foreignKeys];
         let error: string | undefined =
@@ -336,6 +338,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
             // 前からある索引の注意は、CREATE TABLE で伝えたので繰り返さない
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message).filter((m) => !keyLengthBefore.includes(m)) : []),
+            ...(state.known && rowSizeProblem(state.table) && rowSizeProblem(state.table)!.message !== rowSizeBefore ? [rowSizeProblem(state.table)!.message] : []),
           ];
           if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
@@ -1203,8 +1206,131 @@ function definitionError(table: DdlCreateTable): string | undefined {
     foreignKeyColumnError(table) ??
     charsetError(table) ??
     autoIncrementError(table) ??
-    keyLengthProblems(table).find((p) => p.fails)?.message
+    keyLengthProblems(table).find((p) => p.fails)?.message ??
+    (rowSizeProblem(table)?.fails ? rowSizeProblem(table)!.message : undefined)
   );
+}
+
+/** DECIMAL の 9 桁に満たない桁を入れるバイトの数（13.1.3 Fixed-Point Types） */
+const DECIMAL_LEFTOVER_BYTES = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+/** 秒の小数部の桁数ごとのバイトの数（13.7 Data Type Storage Requirements） */
+const FRACTION_BYTES = [0, 1, 1, 2, 2, 3, 3];
+
+/**
+ * 1 行の大きさの上限（65535 バイト）で数える、列の大きさ（13.7 Data Type Storage Requirements、10.4.7 Limits on Table Column Count
+ * and Row Size）。TEXT・BLOB などは表の外に置くので 9〜12 バイトだけ数える。どれも MySQL 8.4.13 で確かめた。
+ * 文字セットが分からない列は、1 文字を unknownBytes バイトで数える。分からない型なら undefined
+ */
+function rowColumnBytes(column: DdlColumn, unknownBytes: number): number | undefined {
+  const { type } = column;
+  const [first, second] = type.params.map(Number);
+  const integer = INTEGER_TYPES[type.name];
+  if (integer) return { TINYINT: 1, SMALLINT: 2, MEDIUMINT: 3, INT: 4, BIGINT: 8 }[integer];
+  if (DECIMAL_TYPES.has(type.name)) {
+    const precision = first ?? 10;
+    const scale = second ?? 0;
+    const digits = (n: number) => Math.floor(n / 9) * 4 + DECIMAL_LEFTOVER_BYTES[n % 9]!;
+    return digits(precision - scale) + digits(scale);
+  }
+  if (FLOAT_TYPES.has(type.name)) {
+    if (type.name === 'FLOAT') return type.params.length === 1 && first! > 24 ? 8 : 4;
+    return type.name === 'FLOAT4' ? 4 : 8;
+  }
+  const fraction = FRACTION_BYTES[first ?? 0] ?? 0;
+  switch (type.name) {
+    case 'DATE':
+      return 3;
+    case 'TIME':
+      return 3 + fraction;
+    case 'DATETIME':
+      return 5 + fraction;
+    case 'TIMESTAMP':
+      return 4 + fraction;
+    case 'YEAR':
+      return 1;
+    case 'BIT':
+      return Math.ceil((first ?? 1) / 8);
+    case 'ENUM':
+      return (type.values?.length ?? 0) > 255 ? 2 : 1;
+    case 'SET': {
+      const count = type.values?.length ?? 0;
+      return count <= 8 ? 1 : count <= 16 ? 2 : count <= 24 ? 3 : count <= 32 ? 4 : 8;
+    }
+    case 'TINYTEXT':
+    case 'TINYBLOB':
+      return 9;
+    case 'TEXT':
+    case 'BLOB':
+      // TEXT(n) と BLOB(n) は、n で TINYTEXT から LONGTEXT までのどれかになるので、いちばん小さい 9 バイトで数える
+      return type.params.length > 0 ? 9 : 10;
+    case 'MEDIUMTEXT':
+    case 'MEDIUMBLOB':
+    case 'LONG':
+    case 'LONG VARCHAR':
+    case 'LONG VARBINARY':
+      return 11;
+    case 'LONGTEXT':
+    case 'LONGBLOB':
+    case 'JSON':
+      return 12;
+    default:
+      break;
+  }
+  if (SPATIAL_TYPES.has(type.name)) return 12;
+  const charBytes = type.name === 'BINARY' || type.name === 'VARBINARY' ? 1 : (CHARSET_BYTES[columnCharset(column) ?? ''] ?? unknownBytes);
+  if (['CHAR', 'CHARACTER', 'NCHAR', 'BINARY'].includes(type.name)) return (first ?? 1) * charBytes;
+  if (['VARCHAR', 'VARCHARACTER', 'NVARCHAR', 'VARBINARY'].includes(type.name) && first !== undefined) {
+    const bytes = first * charBytes;
+    return bytes + (bytes > 255 ? 2 : 1);
+  }
+  return undefined;
+}
+
+/**
+ * 1 行の大きさが上限の 65535 バイトを超える誤り（ERROR 1118）。列の大きさと、NULL を許す列の数を 8 で割って切り上げた
+ * バイトの数を足す（MySQL 8.4.13 で確かめた）。文字セットが分からない列があるときは、どの文字セットでも超えるときだけエラーにし、
+ * MySQL 8.4 の既定の utf8mb4 で超えるときは注意にする
+ */
+function rowSizeProblem(table: DdlCreateTable): { message: string; fails: boolean } | undefined {
+  const engine = otherEngine(table)?.toUpperCase();
+  if (engine !== undefined && !['MYISAM', 'MEMORY', 'HEAP'].includes(engine)) return undefined;
+  const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
+  const nullable = table.columns.filter(
+    (column) =>
+      column.nullable !== false &&
+      !column.autoIncrement &&
+      !column.serialDefaultValue &&
+      column.type.name !== 'SERIAL' &&
+      !primary?.parts.some((part) => part.column !== undefined && sameName(part.column, column.name)),
+  ).length;
+  const total = (unknownBytes: number) => {
+    let sum = Math.ceil(nullable / 8);
+    for (const column of table.columns) {
+      const bytes = rowColumnBytes(column, unknownBytes);
+      if (bytes === undefined) return undefined;
+      sum += bytes;
+    }
+    return sum;
+  };
+  const lower = total(1);
+  const upper = total(4);
+  if (lower === undefined || upper === undefined) return undefined;
+  // 長さが型の上限を超える VARCHAR は、厳格モードでなければ TEXT などに変わるので、ここでは調べない
+  if (table.columns.some((column) => ['VARCHAR', 'VARCHARACTER', 'NVARCHAR', 'VARBINARY'].includes(column.type.name) && (rowColumnBytes(column, 1) ?? 0) > 65537)) {
+    return undefined;
+  }
+  const limit = 65535;
+  const hint = 'TEXT と BLOB の列は表の外に置き、この合計には 9〜12 バイトしか数えないので、長い列を TEXT にすると作れます。';
+  if (lower > limit) {
+    return { message: `列の大きさの合計が ${lower} バイト以上になり、1 行の上限の ${limit} バイトを超えるので、MySQL はエラーにします（ERROR 1118）。${hint}`, fails: true };
+  }
+  if (upper > limit) {
+    return {
+      message: `文字セットを書いていない列があるので、列の大きさの合計はデータベースの既定の文字セットで決まります。MySQL 8.4 の既定の utf8mb4 なら ${upper} バイト以上になり、1 行の上限の ${limit} バイトを超えるので、MySQL はエラーにします（ERROR 1118）。${hint}`,
+      fails: false,
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -1421,6 +1547,7 @@ function typeError(table: DdlCreateTable): string | undefined {
     if (['CHAR', 'CHARACTER', 'NCHAR', 'BINARY'].includes(type.name) && first !== undefined && first > 255) {
       return `${type.name} の長さは 255 までなので、${where}（ERROR 1074）。`;
     }
+    if (INTEGER_TYPES[type.name] && first !== undefined && first > 255) return `整数の型の表示幅は 255 までなので、${where}（ERROR 1439）。`;
     // YEAR に書ける表示幅は 4 だけ（13.2.4 The YEAR Type。MySQL 8.4.13 で確かめた）
     if (type.name === 'YEAR' && first !== undefined && first !== 4) return `YEAR に書ける幅は 4 だけなので、${where}（ERROR 1818）。`;
     if (BLOB_TEXT_TYPES.has(type.name) && first !== undefined && first > 4294967295) {
@@ -1428,6 +1555,11 @@ function typeError(table: DdlCreateTable): string | undefined {
     }
     const comma = type.name === 'SET' ? type.values?.find((value) => value.includes(',')) : undefined;
     if (comma !== undefined) return `SET の値 '${comma}' にカンマがあるので、${where}（ERROR 1367）。SET の値はカンマで区切って入れるためです。`;
+    // SET の値は 64 個まで、ENUM と SET の値の長さは 255 文字まで（13.3.6 The SET Type。MySQL 8.4.13 で確かめた）
+    if (type.name === 'SET' && (type.values?.length ?? 0) > 64) return `SET に書ける値は 64 個までなので、${where}（ERROR 1097）。`;
+    const long = type.name === 'ENUM' || type.name === 'SET' ? type.values?.find((value) => [...value].length > 255) : undefined;
+    if (long !== undefined) return `${type.name} の値の長さは 255 文字までなので、${where}（ERROR 3505）。`;
+    if (column.srid !== undefined && !SPATIAL_TYPES.has(type.name)) return `SRID は位置の情報の型（GEOMETRY・POINT など）の列にしか書けないので、${where}（ERROR 1221）。`;
     if (DECIMAL_TYPES.has(type.name) || (FLOAT_TYPES.has(type.name) && second !== undefined)) {
       if (DECIMAL_TYPES.has(type.name) && first !== undefined && first > 65) {
         return `${type.name} の全体の桁数は 65 までなので、${where}（ERROR 1426）。`;
@@ -1435,10 +1567,11 @@ function typeError(table: DdlCreateTable): string | undefined {
       if (FLOAT_TYPES.has(type.name) && first !== undefined && first > 255) {
         return `${type.name} の全体の桁数は 255 までなので、${where}（ERROR 1439）。`;
       }
+      // MySQL は、小数点以下の桁数が全体の桁数を超えるかより先に、小数点以下の桁数の上限を調べる（MySQL 8.4.13 で確かめた）
+      if (second !== undefined && second > 30) return `小数点以下の桁数は 30 までなので、${where}（ERROR 1425）。`;
       if (first !== undefined && second !== undefined && second > first) {
         return `小数点以下の桁数 ${second} が全体の桁数 ${first} より大きいので、${where}（ERROR 1427）。`;
       }
-      if (second !== undefined && second > 30) return `小数点以下の桁数は 30 までなので、${where}（ERROR 1425）。`;
     }
     if (type.name === 'FLOAT' && second === undefined && first !== undefined && first > 53) {
       return `FLOAT(p) の精度は 53 までなので、${where}（ERROR 1063）。`;

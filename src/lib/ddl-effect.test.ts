@@ -177,6 +177,8 @@ describe('型の別名と MySQL が作る型', () => {
   };
   it.each([
     ['BOOL', 'TINYINT(1)'],
+    ['YEAR(4)', 'YEAR'],
+    ['YEAR UNSIGNED', 'YEAR'],
     ['SERIAL', 'BIGINT UNSIGNED'],
     ['INTEGER', 'INT'],
     ['DEC(5)', 'DECIMAL(5,0)'],
