@@ -5,6 +5,7 @@ import type {
   DdlColumn,
   DdlColumnPosition,
   DdlCreateTable,
+  DdlDataType,
   DdlForeignKey,
   DdlIndex,
   DdlName,
@@ -221,6 +222,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         const nameBefore = state.table.table;
         const snapshot = takeSnapshot(tables);
         const columnsBefore = [...state.table.columns];
+        const engineBefore = otherEngine(state.table);
         // 同じ文で消す外部キーの名前。MySQL は、同じ文で同じ名前の外部キーを足せず（ERROR 1826）、
         // MySQL が付ける名前の番号も、消す外部キーの番号の次から付ける（MySQL 8.4.13 で確かめた）
         const droppedForeignKeys = statement.actions.flatMap((a) => (a.kind === 'dropForeignKey' ? [a.name.name] : []));
@@ -289,6 +291,16 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           },
           typeWarnings,
         );
+        // ALGORITHM と LOCK でできない変更は、ほかの誤りのあとに調べられる
+        if (state.known) {
+          error ??= onlineDdlError(
+            state.table,
+            columnsBefore,
+            statement.actions,
+            statement.actions.flatMap((a) => (a.kind === 'algorithm' ? [`ALGORITHM=${a.value}`] : a.kind === 'lock' ? [`LOCK=${a.value}`] : [])),
+            engineBefore,
+          );
+        }
         if (error) {
           failed(statement, error, snapshot);
         } else {
@@ -299,6 +311,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           }
           const warnings = [
             ...dropIgnoredForeignKeys(state),
+            ...(state.known ? onlineForeignKeyWarnings(statement.actions, engineBefore) : []),
             ...typeWarnings,
             ...statement.actions.flatMap((a) =>
               a.kind === 'setDefault' && state.table.columns[columnIndex(state.table, a.column.name)]?.autoIncrement
@@ -338,7 +351,15 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         // 索引を足したあとの表で、ALTER TABLE ADD INDEX と同じ誤りを調べる（全文索引に入れられない列、索引の大きさなど）
         const error = state.known
-          ? (addIndexError(state, statement.index) ?? definitionError(withIndex(state.table, statement.index)))
+          ? (addIndexError(state, statement.index) ??
+            definitionError(withIndex(state.table, statement.index)) ??
+            onlineDdlError(
+              state.table,
+              state.table.columns,
+              [{ kind: 'addIndex', index: statement.index, sourceSpan: statement.sourceSpan }],
+              statement.options,
+              otherEngine(state.table),
+            ))
           : undefined;
         if (error) {
           problems.set(statement, [{ message: error, fails: true }]);
@@ -363,8 +384,17 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           failed(statement, `索引 ${statement.index.name} は表 ${tableName(state.table.table)} に無いので、MySQL はエラーにします（ERROR 1091）。`, snapshot);
           break;
         }
+        const onlineError = state.known
+          ? onlineDdlError(
+              state.table,
+              state.table.columns,
+              [{ kind: 'dropIndex', index: statement.index, sourceSpan: statement.sourceSpan }],
+              statement.options,
+              otherEngine(state.table),
+            )
+          : undefined;
         dropIndexNamed(state, statement.index.name, statement.sourceSpan);
-        const error = foreignKeyIndexError(state, indexesBefore, tables);
+        const error = foreignKeyIndexError(state, indexesBefore, tables) ?? onlineError;
         if (error) failed(statement, error, snapshot);
         else ensureForeignKeyIndexes(state);
         break;
@@ -373,20 +403,37 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         const snapshot = takeSnapshot(tables);
         let error: string | undefined;
         const renamed: { from: DdlName; to: DdlName }[] = [];
+        const warnings: string[] = [];
         for (const { from, to } of statement.renames) {
-          const state = find(from);
-          const existing = find(to);
+          // RENAME TABLE は一時表の名前を変えない（一時表は ALTER TABLE … RENAME TO で変える。MySQL 8.4.13 で確かめた）
+          const state = find(from, false);
+          const existing = find(to, false);
+          if (state && exactTable(state.table.table, to)) {
+            error = `表 ${tableName(to)} を同じ名前に変えようとしているので、MySQL はエラーにします（ERROR 1050）。`;
+            break;
+          }
           if (existing && existing !== state && existing.table.table.name === to.name) {
             error = `表 ${tableName(to)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
             break;
           }
           if (!state) {
+            // 同じ文の前の組で名前を変えた表は、もう無い（MySQL 8.4.13 で確かめた）
+            if (renamed.some((r) => exactTable(r.from, from))) {
+              error = `表 ${tableName(from)} は、この RENAME TABLE の前の組で名前を変えたので無く、MySQL はエラーにします（ERROR 1146）。`;
+              break;
+            }
             error = goneError(from);
             if (error) break;
-            notCreated(from, 'RENAME TABLE の名前の変更', statement.sourceSpan);
+            if (find(from, true)) {
+              warnings.push(
+                `表 ${tableName(from)} は一時表で、RENAME TABLE は一時表の名前を変えないので、同じ名前の普通の表が無ければ、MySQL はエラーにします（ERROR 1146）。一時表の名前は ALTER TABLE … RENAME TO で変えます。`,
+              );
+            } else {
+              notCreated(from, 'RENAME TABLE の名前の変更', statement.sourceSpan);
+            }
             continue;
           }
-          if (!state.table.temporary) renamed.push({ from: state.table.table, to });
+          renamed.push({ from: state.table.table, to });
           state.createdAs ??= state.table.table;
           renameReferencedTable(tables, state.table.table, to, statement.sourceSpan);
           renameGeneratedNames(state, to);
@@ -399,6 +446,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             unGone(to);
             gone.push({ name: from, how: '名前を変えた' });
           }
+          if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         }
         break;
       }
@@ -734,6 +782,182 @@ function engineChangeError(state: DdlTableState, statement: DdlAlterTable, table
   const role = child && parent ? '外部キーの子と親' : child ? '外部キーの子' : '外部キーの親';
   return `表 ${tableName(state.table.table)} は${role}になっているので、ストレージエンジンを ${engine} に変えられず、MySQL はエラーにします（ERROR 3776）。同じ文で外部キーを消しても、foreign_key_checks を 0 にしてもエラーになるので、外部キーは先に別の文で消します。`;
 }
+
+/** ALGORITHM・LOCK の指定でできない変更。値はそのときのエラーの番号 */
+interface OnlineLimit {
+  what: string;
+  instant?: string;
+  inplace?: string;
+  lockNone?: string;
+  lockShared?: string;
+}
+
+/**
+ * ALGORITHM と LOCK で指定したやり方では MySQL ができない変更（17.12.1 Online DDL Operations）。
+ * InnoDB と MyISAM の表だけを調べ、表の作り（全文索引の有無など）で変わらないものだけを返す。どれも MySQL 8.4.13 で確かめた
+ */
+function onlineDdlError(
+  table: DdlCreateTable,
+  columnsBefore: readonly DdlColumn[],
+  actions: readonly DdlAlterAction[],
+  options: readonly string[],
+  /** 文を当てる前の表のエンジン（InnoDB なら undefined） */
+  engineBefore: string | undefined,
+): string | undefined {
+  const option = (key: string) => options.find((o) => o.startsWith(`${key}=`))?.slice(key.length + 1);
+  const algorithm = option('ALGORITHM');
+  const lock = option('LOCK');
+  if (algorithm !== 'INSTANT' && algorithm !== 'INPLACE' && lock !== 'NONE' && lock !== 'SHARED') return undefined;
+  const engine = engineBefore?.toUpperCase();
+  if (engine !== undefined && engine !== 'MYISAM') return undefined;
+  const myisam = engine === 'MYISAM';
+  // ストレージエンジンを変えるときは、表を作り直す（InnoDB から InnoDB への作り直しは INPLACE でできる）
+  if ((otherEngine(table)?.toUpperCase() ?? 'INNODB') !== (engine ?? 'INNODB')) {
+    const limit: OnlineLimit = { what: 'ストレージエンジンの変更', instant: '1845', inplace: '1845', lockNone: '1846' };
+    if (algorithm === 'INSTANT' || algorithm === 'INPLACE') return `${limit.what}は ALGORITHM=${algorithm} ではできないので、MySQL はエラーにします（ERROR 1845）。`;
+    if (lock === 'NONE') return `${limit.what}は LOCK=NONE ではできないので、MySQL はエラーにします（ERROR 1846）。`;
+  }
+  // MyISAM の表は、ほとんどの変更を表を作り直して行う
+  const copy = (what: string): OnlineLimit => ({ what, instant: '1845', inplace: '1845', lockNone: '1845' });
+  const columnChange = (oldName: string, written: DdlColumn, position: unknown): OnlineLimit | undefined => {
+    const previous = columnsBefore.find((c) => sameName(c.name, oldName));
+    if (!previous) return undefined;
+    // 表の既定から受け継いだ文字セットは、変えたあとの表の列にある
+    const column = table.columns.find((c) => sameName(c.name, written.name)) ?? written;
+    const what = `列 ${oldName} の変更`;
+    const canonical = (type: DdlDataType) => INTEGER_TYPES[type.name] ?? type.name;
+    // ENUM と SET は、値を後ろに足すだけなら作り直さないので調べない
+    if (['ENUM', 'SET'].includes(previous.type.name) || ['ENUM', 'SET'].includes(column.type.name)) return undefined;
+    if (canonical(previous.type) !== canonical(column.type) || previous.type.unsigned !== column.type.unsigned) {
+      // エラーの番号は、CHECK 制約が使う列なら 1845 になることがある（MySQL 8.4.13 で確かめた）。ここでは制約の無い列の番号を書く
+      return myisam ? copy(what) : { what, instant: '1846', inplace: '1846', lockNone: '1846' };
+    }
+    // VARCHAR の長さを入れる場所が 1 バイトから 2 バイトに変わる（255 バイトを超える）ときは、表を作り直す。
+    // 文字セットが分からないときは、どの文字セットでも超えるとき（63 文字以下から 256 文字以上）だけにする
+    if (!myisam && ['VARCHAR', 'VARCHARACTER', 'NVARCHAR'].includes(column.type.name) && previous.type.name === column.type.name) {
+      const bytes = (c: DdlColumn, unknown: number) => Number(c.type.params[0] ?? 0) * (CHARSET_BYTES[columnCharset(c) ?? ''] ?? unknown);
+      if (bytes(previous, 4) <= 255 && bytes(column, 1) > 255) return { what, instant: '1846', inplace: '1846', lockNone: '1846' };
+    }
+    const lengthChanged = !INTEGER_TYPES[column.type.name] && previous.type.params.join(',') !== column.type.params.join(',');
+    const nullChanged = (previous.nullable === false) !== (column.nullable === false);
+    if (lengthChanged || nullChanged || position !== undefined) return myisam ? copy(what) : { what, instant: '1845' };
+    return undefined;
+  };
+  const limits = actions.flatMap((action): OnlineLimit[] => {
+    if (action.kind === 'renameTable') return [{ what: '表の名前の変更', lockNone: '1845', lockShared: '1845' }];
+    if (myisam) {
+      switch (action.kind) {
+        case 'addCheck':
+          return [{ ...copy(ONLINE_ACTION_NAMES[action.kind] ?? ''), lockNone: '1846' }];
+        case 'addColumn':
+        case 'dropColumn':
+        case 'addIndex':
+        case 'dropIndex':
+        case 'dropPrimaryKey':
+        case 'dropCheck':
+        case 'alterCheck':
+        case 'addForeignKey':
+        case 'convertCharset':
+        case 'force':
+        case 'setColumnVisibility':
+          return [copy(ONLINE_ACTION_NAMES[action.kind] ?? '')];
+        case 'tableOptions':
+          return action.options.some((o) => !['COMMENT', 'KEY_BLOCK_SIZE', 'STATS_PERSISTENT', 'STATS_AUTO_RECALC', 'STATS_SAMPLE_PAGES'].includes(o.name))
+            ? [copy('表のオプションの変更')]
+            : [];
+        case 'modifyColumn':
+        case 'changeColumn': {
+          const limit = columnChange(action.kind === 'changeColumn' ? action.oldName.name : action.column.name, action.column, action.position);
+          return limit ? [limit] : [];
+        }
+        default:
+          return [];
+      }
+    }
+    switch (action.kind) {
+      case 'addColumn':
+        if (action.column.generated?.stored) return [{ what: 'STORED の生成列の追加', instant: '1845', inplace: '1845', lockNone: '1845' }];
+        if (action.column.autoIncrement || action.column.type.name === 'SERIAL') {
+          return [{ what: 'AUTO_INCREMENT の列の追加', instant: '1846', lockNone: '1846' }];
+        }
+        return [];
+      case 'modifyColumn':
+      case 'changeColumn': {
+        const limit = columnChange(action.kind === 'changeColumn' ? action.oldName.name : action.column.name, action.column, action.position);
+        return limit ? [limit] : [];
+      }
+      case 'addIndex':
+        return action.index.kind === 'FULLTEXT'
+          ? [{ what: '全文索引の追加', instant: '1846', lockNone: '1846' }]
+          : [{ what: '索引の追加', instant: '1845' }];
+      case 'dropIndex':
+      case 'renameIndex':
+      case 'setIndexVisibility':
+        return [{ what: ONLINE_ACTION_NAMES[action.kind] ?? '', instant: '1845' }];
+      case 'dropPrimaryKey':
+        // 同じ文で主キーを足すときは、作り直さずにできる
+        return actions.some((a) => a.kind === 'addIndex' && a.index.kind === 'PRIMARY')
+          ? [{ what: '主キーの置き換え', instant: '1845' }]
+          : [{ what: '主キーの削除', instant: '1846', inplace: '1846', lockNone: '1846' }];
+      case 'addCheck':
+        return [{ what: 'CHECK 制約の追加', instant: '1845', inplace: '1845', lockNone: '1846' }];
+      case 'addForeignKey':
+        // INPLACE は foreign_key_checks を 0 にするとできるので調べない
+        return [{ what: '外部キーの追加', instant: '1846' }];
+      case 'convertCharset':
+        return [{ what: 'CONVERT TO CHARACTER SET', instant: '1846', inplace: '1846', lockNone: '1846' }];
+      case 'tableOptions':
+        return [{ what: '表のオプションの変更', instant: '1845' }];
+      case 'force':
+        return [{ what: 'FORCE', instant: '1845' }];
+      default:
+        return [];
+    }
+  });
+  for (const limit of limits) {
+    const fail = (setting: string, code: string | undefined) =>
+      code && `${limit.what}は ${setting} ではできないので、MySQL はエラーにします（ERROR ${code}）。`;
+    const message =
+      (algorithm === 'INSTANT' && fail('ALGORITHM=INSTANT', limit.instant)) ||
+      (algorithm === 'INPLACE' && fail('ALGORITHM=INPLACE', limit.inplace)) ||
+      (lock === 'NONE' && fail('LOCK=NONE', limit.lockNone)) ||
+      (lock === 'SHARED' && fail('LOCK=SHARED', limit.lockShared));
+    if (message) return message;
+  }
+  return undefined;
+}
+
+/**
+ * InnoDB の表に外部キーを足す ALTER TABLE は、foreign_key_checks が 1 なら ALGORITHM=INPLACE と LOCK=NONE でできない
+ * （ERROR 1846）。0 ならできる（MySQL 8.4.13 で確かめた）ので、注意だけを出す
+ */
+function onlineForeignKeyWarnings(actions: readonly DdlAlterAction[], engineBefore: string | undefined): string[] {
+  if (engineBefore !== undefined || !actions.some((a) => a.kind === 'addForeignKey')) return [];
+  const setting = actions.flatMap((a) =>
+    (a.kind === 'algorithm' && a.value === 'INPLACE') || (a.kind === 'lock' && a.value === 'NONE') ? [`${a.kind === 'algorithm' ? 'ALGORITHM' : 'LOCK'}=${a.value}`] : [],
+  )[0];
+  return setting
+    ? [`外部キーの追加は、foreign_key_checks が 1（既定）なら ${setting} ではできないので、MySQL がエラーにします（ERROR 1846）。foreign_key_checks を 0 にするとできます。`]
+    : [];
+}
+
+/** ALGORITHM・LOCK の誤りの文に書く、変更の呼び名 */
+const ONLINE_ACTION_NAMES: Record<string, string> = {
+  addColumn: '列の追加',
+  dropColumn: '列の削除',
+  addIndex: '索引の追加',
+  dropIndex: '索引の削除',
+  renameIndex: '索引の名前の変更',
+  setIndexVisibility: '索引を見せるかどうかの変更',
+  dropPrimaryKey: '主キーの削除',
+  addCheck: 'CHECK 制約の追加',
+  dropCheck: 'CHECK 制約の削除',
+  alterCheck: 'CHECK 制約の変更',
+  addForeignKey: '外部キーの追加',
+  convertCharset: 'CONVERT TO CHARACTER SET',
+  force: 'FORCE',
+  setColumnVisibility: '列を見せるかどうかの変更',
+};
 
 /** 表 target を参照する外部キー（削除した表のものを除く） */
 function referencingForeignKeys(

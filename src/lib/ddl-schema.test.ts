@@ -383,6 +383,23 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect([...schemaOf('CREATE TABLE z (a INT) ENGINE=MyISAM ROW_FORMAT=FIXED KEY_BLOCK_SIZE=3').schema.problems.values()].flat()).toEqual([]);
     });
 
+    it('外部キーを足す ALTER の ALGORITHM=INPLACE と LOCK=NONE は、foreign_key_checks で変わるので注意する', () => {
+      const base = 'CREATE TABLE z (a INT PRIMARY KEY); CREATE TABLE y (b INT); ';
+      for (const setting of ['ALGORITHM=INPLACE', 'LOCK=NONE']) {
+        const problems = [...schemaOf(`${base}ALTER TABLE y ADD FOREIGN KEY (b) REFERENCES z (a), ${setting}`).schema.problems.values()].flat();
+        expect(problems.map((p) => [p.fails, p.message.includes('ERROR 1846'), p.message.includes('foreign_key_checks')])).toEqual([[false, true, true]]);
+      }
+      // ALGORITHM=INSTANT はどの設定でもできない
+      const instant = [...schemaOf(`${base}ALTER TABLE y ADD FOREIGN KEY (b) REFERENCES z (a), ALGORITHM=INSTANT`).schema.problems.values()].flat();
+      expect(instant.map((p) => [p.fails, p.message.includes('ERROR 1846')])).toEqual([[true, true]]);
+    });
+
+    it('RENAME TABLE は一時表の名前を変えないので、一時表だけがあるときは注意する', () => {
+      const { schema } = schemaOf('CREATE TEMPORARY TABLE z (a INT); RENAME TABLE z TO y');
+      expect([...schema.problems.values()].flat().map((p) => [p.fails, p.message.includes('ERROR 1146')])).toEqual([[false, true]]);
+      expect(schema.tables.map((t) => t.table.table.name)).toEqual(['z']);
+    });
+
     it('外部キーに MySQL が付ける名前の番号は、同じ文で消した外部キーの番号の次から付ける', () => {
       // MySQL 8.4.13 の SHOW CREATE TABLE と同じ: 同じ文で消すと c_ibfk_3、別の文で消すと c_ibfk_1 を使い直す
       const base = 'CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT, b INT, FOREIGN KEY (pid) REFERENCES p (id), FOREIGN KEY (b) REFERENCES p (id));';
