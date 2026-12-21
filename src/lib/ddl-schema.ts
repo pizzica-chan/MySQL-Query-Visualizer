@@ -358,7 +358,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             // 足した列と変えた列だけを見る。文字セットは表から受け継いだあとの列で決める
             ...strictModeWarnings(
               statement.actions.flatMap((a) =>
-                a.kind === 'addColumn' || a.kind === 'changeColumn' || a.kind === 'modifyColumn'
+                a.kind === 'addColumn' || a.kind === 'changeColumn' || a.kind === 'modifyColumn' || a.kind === 'setDefault'
                   ? state.table.columns.filter((c) => sameName(c.name, a.column.name))
                   : [],
               ),
@@ -1208,6 +1208,19 @@ function storedStatusError(table: DdlCreateTable, oldName: string, column: DdlCo
 }
 
 /**
+ * 列に PRIMARY KEY と DEFAULT NULL を書いた誤り（ERROR 1067）。主キーが 2 つある誤り（ERROR 1068）などより先に調べられる
+ * （MySQL 8.4.13 で確かめた）
+ */
+function primaryDefaultNullError(table: DdlCreateTable): string | undefined {
+  const inPrimary = (name: string) =>
+    table.indexes.some((index) => index.kind === 'PRIMARY' && index.parts.some((part) => part.column !== undefined && sameName(part.column, name)));
+  const column = table.columns.find(
+    (c) => c.default?.kind === 'null' && !c.autoIncrement && (c.primaryKey || (c.primaryKeyWritten && inPrimary(c.name))),
+  );
+  return column && `主キーの列 ${column.name} には DEFAULT NULL を書けないので、MySQL はエラーにします（ERROR 1067）。`;
+}
+
+/**
  * 外部キーの列の数と、参照先の列の数が違う（ERROR 1239）。参照先の表やストレージエンジンにかかわらずエラーになる
  * （MySQL 8.4.13 で確かめた）
  */
@@ -1289,6 +1302,7 @@ function queryTableDefinitionError(table: DdlCreateTable): string | undefined {
 function definitionError(table: DdlCreateTable): string | undefined {
   return (
     nameLengthError(table) ??
+    primaryDefaultNullError(table) ??
     structureError(table) ??
     foreignKeyColumnCountError(table) ??
     primaryKeyIndexError(table) ??
@@ -1931,8 +1945,10 @@ function defaultError(table: DdlCreateTable): string | undefined {
       }
       // 主キーの列は NOT NULL になるので、DEFAULT NULL を書けない。列に書いた PRIMARY KEY なら ERROR 1067、
       // 表に書いた PRIMARY KEY (列) なら ERROR 1171 になる（MySQL 8.4.13 で確かめた）
+      // ALTER TABLE の MODIFY・CHANGE で書き直した列は、前からある主キーに入っていても、表に書いた主キーと同じに扱う
       const primary = table.indexes.find((index) => index.kind === 'PRIMARY');
-      if ((column.primaryKey || (primary?.fromColumn !== undefined && sameName(primary.fromColumn, column.name))) && !column.autoIncrement) {
+      const inPrimary = primary?.parts.some((part) => part.column !== undefined && sameName(part.column, column.name)) === true;
+      if ((column.primaryKey || (column.primaryKeyWritten && inPrimary)) && !column.autoIncrement) {
         return `主キーの列 ${column.name} には DEFAULT NULL を書けないので、MySQL はエラーにします（ERROR 1067）。`;
       }
       // AUTO_INCREMENT の列は、列に書いた PRIMARY KEY でも ERROR 1171 になる
@@ -4147,7 +4163,7 @@ function copyTable(statement: DdlCreateTable): DdlCreateTable {
 }
 
 function copyColumn(column: DdlColumn): DdlColumn {
-  return { ...column, primaryKey: false, unique: false };
+  return { ...column, primaryKey: false, unique: false, ...(column.primaryKey ? { primaryKeyWritten: true } : {}) };
 }
 
 /** 型の書き方の後ろの、文字セットの指定（[BINARY] CHARACTER SET x [BINARY] など） */

@@ -79,6 +79,11 @@ export interface DdlColumn {
   serialDefaultValue: boolean;
   /** 列に書いた PRIMARY KEY / KEY */
   primaryKey: boolean;
+  /**
+   * 表の定義に写すとき、列に PRIMARY KEY を書いてあったか（写した列は primaryKey を false にして索引の側で扱うので、別に残す）。
+   * 主キーの列に DEFAULT NULL を書いた誤りの番号が、列に書いたか表に書いたかで変わるのに使う
+   */
+  primaryKeyWritten?: boolean;
   /** 列に書いた UNIQUE [KEY] */
   unique: boolean;
   comment?: string;
