@@ -296,6 +296,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         error ??= generatedDependencyError(state, columnsBefore);
         error ??= partitionReferencedError(state, statement, tables);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
+        // 外部キーのために MySQL が作る索引も、索引の名前の重なりや無い列の誤りで数える（MySQL 8.4.13 で確かめた）
+        if (!error) ensureForeignKeyIndexes(state);
         if (state.known && statement.actions.some((a) => a.kind === 'convertCharset')) error ??= convertKeyLengthError(state.table);
         if (state.known) error ??= definitionError(state.table);
         // 表のオプションの誤りは、オプションを変えた文でだけ調べる
@@ -364,6 +366,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             ),
             ...fulltextParserWarnings(state.table.indexes.filter((index) => !indexesBefore.includes(index))),
             ...foreignKeyUniqueKeyWarnings(state, tables, addedForeignKeys),
+            ...referencedKeyDropWarnings(state, indexesBefore, tables),
             // 前からある索引の注意は、CREATE TABLE で伝えたので繰り返さない
             ...(state.known ? keyLengthProblems(state.table).map((p) => p.message).filter((m) => !keyLengthBefore.includes(m)) : []),
             ...(state.known && rowSizeProblem(state.table) && rowSizeProblem(state.table)!.message !== rowSizeBefore ? [rowSizeProblem(state.table)!.message] : []),
@@ -429,7 +432,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         dropIndexNamed(state, statement.index.name, statement.sourceSpan);
         const error = foreignKeyIndexError(state, indexesBefore, tables) ?? onlineError;
         if (error) failed(statement, error, snapshot);
-        else ensureForeignKeyIndexes(state);
+        else {
+          ensureForeignKeyIndexes(state);
+          const warnings = referencedKeyDropWarnings(state, indexesBefore, tables);
+          if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
+        }
         break;
       }
       case 'renameTable': {
@@ -1189,6 +1196,37 @@ function storedStatusError(table: DdlCreateTable, oldName: string, column: DdlCo
 }
 
 /**
+ * 外部キーの列の数と、参照先の列の数が違う（ERROR 1239）。参照先の表やストレージエンジンにかかわらずエラーになる
+ * （MySQL 8.4.13 で確かめた）
+ */
+function foreignKeyColumnCountError(table: DdlCreateTable): string | undefined {
+  const foreignKey = table.foreignKeys.find((f) => f.reference.columns.length > 0 && f.columns.length !== f.reference.columns.length);
+  if (!foreignKey) return undefined;
+  return `外部キー${foreignKey.generatedName ? '' : ` ${foreignKey.constraintName}`}の列が ${foreignKey.columns.length} つで、参照先の列が ${foreignKey.reference.columns.length} つなので、MySQL はエラーにします（ERROR 1239）。列の数をそろえます。`;
+}
+
+/**
+ * 参照される主キーや一意索引を消して、同じ列から始まる索引だけが残るとき。MySQL 8.4 の既定
+ * （restrict_fk_on_non_standard_key が ON）ではエラーになり（ERROR 1553）、OFF にすると消せる（MySQL 8.4.13 で確かめた）。
+ * 設定で変わるので、エラーとは決めず、注意として伝える
+ */
+function referencedKeyDropWarnings(state: DdlTableState, indexesBefore: readonly DdlIndex[], tables: readonly DdlTableState[]): string[] {
+  const dropped = indexesBefore.filter((index) => !state.table.indexes.includes(index));
+  const standard = (index: DdlIndex, columns: readonly string[]) =>
+    (index.kind === 'PRIMARY' || index.kind === 'UNIQUE') && indexStartsWith(index, columns, true);
+  const warnings: string[] = [];
+  for (const { state: child, foreignKey } of referencingForeignKeys(tables, state.table.table)) {
+    const columns = foreignKey.reference.columns;
+    const index = dropped.find((d) => standard(d, columns));
+    if (!index || state.table.indexes.some((i) => standard(i, columns))) continue;
+    warnings.push(
+      `${index.kind === 'PRIMARY' ? '主キー' : `索引 ${indexName(index)} `}は表 ${tableName(child.table.table)} の外部キー ${foreignKey.constraintName} が参照しているので、消すと MySQL 8.4 の既定の設定ではエラーになります（ERROR 1553）。残る索引は主キーや一意索引と同じ並びではありません。restrict_fk_on_non_standard_key を OFF にすると消せます。`,
+    );
+  }
+  return warnings;
+}
+
+/**
  * 索引を消したあと、外部キーの列（この表の外部キーの列と、ほかの表の外部キーが参照する列）を先頭に持つ索引が
  * 無くなったら、MySQL はエラーにする（ERROR 1553。foreign_key_checks を 0 にしてもエラーになる。MySQL 8.4.13 で確かめた）
  */
@@ -1223,10 +1261,6 @@ const NO_LITERAL_DEFAULT_TYPES = new Set([
 const SIZED_STRING_TYPES = new Set(['CHAR', 'CHARACTER', 'NCHAR', 'VARCHAR', 'VARCHARACTER', 'NVARCHAR', 'BINARY', 'VARBINARY']);
 
 /**
- * 表の定義そのものの誤りのうち、MySQL がエラーにすると分かるもの。CREATE TABLE と、ALTER TABLE を当てたあとに調べる。
- * どれも MySQL 8.4.13 で確かめたエラー
- */
-/**
  * CREATE TABLE … SELECT で、書いた列だけで分かる誤り。SELECT の列は分からないので、索引の列が表にあるかなどは調べない
  * （MySQL 8.4.13 で確かめた）
  */
@@ -1236,10 +1270,15 @@ function queryTableDefinitionError(table: DdlCreateTable): string | undefined {
   return nameLengthError(table) ?? typeError(table) ?? defaultError(table) ?? autoIncrementError(table);
 }
 
+/**
+ * 表の定義そのものの誤りのうち、MySQL がエラーにすると分かるもの。CREATE TABLE と、ALTER TABLE を当てたあとに調べる。
+ * どれも MySQL 8.4.13 で確かめたエラー
+ */
 function definitionError(table: DdlCreateTable): string | undefined {
   return (
     nameLengthError(table) ??
     structureError(table) ??
+    foreignKeyColumnCountError(table) ??
     primaryKeyIndexError(table) ??
     typeError(table) ??
     defaultError(table) ??

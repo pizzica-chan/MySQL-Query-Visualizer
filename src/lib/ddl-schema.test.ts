@@ -418,6 +418,21 @@ CREATE TABLE cx (r ${child}, FOREIGN KEY (r) REFERENCES px (k));`);
       expect(problems.map((p) => [p.fails, p.message.includes('ERROR 3978')])).toEqual([[false, true]]);
     });
 
+    it('参照される主キーや一意索引を消して、同じ列から始まる索引だけが残るときは、設定でエラーになると注意を出す', () => {
+      const base = 'CREATE TABLE z (id INT PRIMARY KEY, u INT, UNIQUE KEY zu (u)); CREATE TABLE y (a INT, b INT, FOREIGN KEY (a) REFERENCES z (id), FOREIGN KEY (b) REFERENCES z (u)); ';
+      for (const sql of [
+        'ALTER TABLE z DROP PRIMARY KEY, ADD KEY (id)',
+        'ALTER TABLE z DROP INDEX zu, ADD UNIQUE (u, id)',
+        'ALTER TABLE z ADD KEY k (u); DROP INDEX zu ON z',
+      ]) {
+        const problems = [...schemaOf(base + sql).schema.problems.values()].flat();
+        expect(problems.map((p) => [p.fails, p.message.includes('ERROR 1553')])).toEqual([[false, true]]);
+      }
+      // 主キーや一意索引と同じ並びの索引が残るなら、注意は出さない
+      const problems = [...schemaOf(base + 'ALTER TABLE z DROP PRIMARY KEY, ADD UNIQUE (id)').schema.problems.values()].flat();
+      expect(problems).toEqual([]);
+    });
+
     it('USING RTREE を書いた KEY は、空間索引として表の定義に入れる', () => {
       const { schema } = schemaOf('CREATE TABLE z (a POINT NOT NULL SRID 0, KEY (a) USING RTREE)');
       expect(schema.tables[0]!.table.indexes.map((index) => index.kind)).toEqual(['SPATIAL']);
