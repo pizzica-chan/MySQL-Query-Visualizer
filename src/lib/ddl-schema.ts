@@ -128,6 +128,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   for (const statement of statements) {
     switch (statement.kind) {
       case 'createTable': {
+        const systemError = systemSchemaError(statement.table.schema, 'table');
+        if (systemError) {
+          rejected(statement, systemError);
+          break;
+        }
         // LIKE に自分の名前を書くと、表があってもなくても ERROR 1066 になる（MySQL 8.4.13 で確かめた）
         if (statement.like && exactTable(statement.like, statement.table)) {
           rejected(statement, `LIKE に作る表と同じ名前 ${tableName(statement.table)} を書いたので、MySQL はエラーにします（ERROR 1066）。`);
@@ -555,6 +560,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         const name = statement.name.name;
         const error =
           (badName(name) ? badNameMessage('データベース', name, '1102') : undefined) ??
+          systemSchemaError(name, statement.ifNotExists ? 'createIfNotExists' : 'create') ??
           databaseCharsetError(statement.options, name) ??
           (databases.get(name) === true && !statement.ifNotExists
             ? `データベース ${name} はこの SQL の前の文で作ったので、MySQL はエラーにします（ERROR 1007）。`
@@ -565,6 +571,11 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
       }
       case 'dropDatabase': {
         const name = statement.name.name;
+        const systemError = systemSchemaError(name, 'drop');
+        if (systemError) {
+          problems.set(statement, [{ message: systemError, fails: true }]);
+          break;
+        }
         if (databases.get(name) === false && !statement.ifExists) {
           problems.set(statement, [{ message: `データベース ${name} はこの SQL の前の文で削除したので、MySQL はエラーにします（ERROR 1008）。`, fails: true }]);
         } else databases.set(name, false);
@@ -3750,10 +3761,27 @@ function optionsCharsetError(options: readonly { name: string; value: string }[]
   return undefined;
 }
 
-/** CREATE DATABASE の文字セットと照合順序の名前の誤り */
+/** CREATE DATABASE の文字セットと照合順序の誤りと、ENCRYPTION の値の誤り（ERROR 1525。MySQL 8.4.13 で確かめた） */
 function databaseCharsetError(options: readonly { name: string; value: string }[], name: string): string | undefined {
-  const option = (key: string) => options.find((o) => o.name === key)?.value;
-  return charsetPairError(option('CHARACTER SET'), option('COLLATE'), `データベース ${name} `);
+  const encryption = options.find((o) => o.name === 'ENCRYPTION' && !/^[yn]$/i.test(o.value));
+  if (encryption) return `データベースの ENCRYPTION に書けるのは 'Y' と 'N' だけなので、'${encryption.value}' で MySQL はエラーにします（ERROR 1525）。`;
+  return optionsCharsetError(options, `データベース ${name} `);
+}
+
+/**
+ * MySQL が使うデータベースの誤り。information_schema と performance_schema（大文字と小文字は区別しない）は、作ることも消すことも
+ * 表を作ることもできない（ERROR 1044）。mysql（小文字だけ）は作ることも消すこともできない（ERROR 3552。IF NOT EXISTS を書いた
+ * CREATE DATABASE は通る）。どれも MySQL 8.4.13 で確かめた
+ */
+function systemSchemaError(schema: string | undefined, use: 'table' | 'create' | 'createIfNotExists' | 'drop'): string | undefined {
+  const lower = schema?.toLowerCase();
+  if (lower === 'information_schema' || lower === 'performance_schema') {
+    return `データベース ${schema} は MySQL が使うもので、作ることも消すことも表を作ることもできないので、MySQL はエラーにします（ERROR 1044）。`;
+  }
+  if (schema === 'mysql' && (use === 'create' || use === 'drop')) {
+    return `データベース mysql は MySQL が使うもので、作ることも消すこともできないので、MySQL はエラーにします（ERROR 3552）。`;
+  }
+  return undefined;
 }
 
 /** 索引を足したあとの表の写し（要らなくなる、外部キーのために MySQL が作った索引は除く） */
