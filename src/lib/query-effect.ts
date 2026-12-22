@@ -446,10 +446,13 @@ function describeOperationTarget(query: ParsedQuery): QueryEffectSection | null 
     return {
       kind: 'target',
       title: '表示対象',
-      lines: query.columns.map((col) => ({
-        text: formatSelectColumnLine(col, query.tables),
-        sourceSpan: col.sourceSpan,
-      })),
+      lines: [
+        ...query.columns.map((col) => ({
+          text: formatSelectColumnLine(col, query.tables),
+          sourceSpan: col.sourceSpan,
+        })),
+        ...(query.windows ?? []).map((w) => ({ text: `WINDOW ${w.text}` })),
+      ],
     };
   }
 

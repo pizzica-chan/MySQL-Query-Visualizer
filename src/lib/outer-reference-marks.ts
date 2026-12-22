@@ -122,6 +122,8 @@ export function markOuterReferences(query: ParsedQuery, outer: Names = new Map()
     }),
     groupBy: query.groupBy.map((fragment) => rewriteFragment(fragment, rewrites)),
     orderBy: query.orderBy.map((fragment) => rewriteFragment(fragment, rewrites)),
+    // WINDOW 句は alias-resolver.ts が置き換えないので、ここで別名を実テーブル名にする
+    windows: query.windows?.map((fragment) => rewriteFragment(fragment, names)),
     // UNION のブランチは内側ではなく隣にあるので、この問い合わせの名前を渡さない
     unionBranches: query.unionBranches?.map((branch) => ({ ...branch, query: markOuterReferences(branch.query, outer) })),
     ctes: query.ctes?.map((cte) => ({ ...cte, query: markOuterReferences(cte.query, outer) })),

@@ -879,6 +879,7 @@ function querySignature(query: ParsedQuery): string {
       : '',
     (query.ctes ?? []).map(cteSignature).sort().join('||'),
     normalizeExpr(query.groupByModifier),
+    fragmentSetSignature(query.windows ?? []),
   ];
   return parts.join('##');
 }
@@ -984,7 +985,8 @@ function compareTopLevel(a: ParsedQuery, b: ParsedQuery): DiffCategoryResult[] {
   const aJoins = a.joins.map((j) => joinSignature(j, aIdMap, aNameMap)).sort();
   const bJoins = b.joins.map((j) => joinSignature(j, bIdMap, bNameMap)).sort();
   let joinDetails: string[] = [];
-  if (joinsSignature(a) !== joinsSignature(b)) {
+  // 結合が無ければ、読む表の違いは「テーブル」に出る
+  if (joinsSignature(a) !== joinsSignature(b) && (a.joins.length > 0 || b.joins.length > 0)) {
     joinDetails = diffSortedLists(aJoins, bJoins, (sig) => {
       const parts = sig.split('|');
       // 条件の無い結合は、パーサーの内部の印ではなく画面用の言葉で出す
@@ -1064,6 +1066,13 @@ function compareTopLevel(a: ParsedQuery, b: ParsedQuery): DiffCategoryResult[] {
     embeddedSubqueriesSignature(a) === embeddedSubqueriesSignature(b)
       ? []
       : ['式の中のサブクエリ（SELECT 列・関数の引数・SET の右辺など）の内容が異なります'];
+  const windowDetails =
+    fragmentSetSignature(a.windows ?? []) === fragmentSetSignature(b.windows ?? [])
+      ? []
+      : [
+          'WINDOW 句の定義が異なります',
+          ...diffSortedLists((a.windows ?? []).map((w) => normalizeExpr(w.text)), (b.windows ?? []).map((w) => normalizeExpr(w.text))),
+        ];
 
   const aDel = (a.deleteTargets ?? []).map((d) => normalizeExpr(d.name)).sort();
   const bDel = (b.deleteTargets ?? []).map((d) => normalizeExpr(d.name)).sort();
@@ -1095,9 +1104,10 @@ function compareTopLevel(a: ParsedQuery, b: ParsedQuery): DiffCategoryResult[] {
           (a.ctes ?? []).map((c) => normalizeExpr(c.name)),
           (b.ctes ?? []).map((c) => normalizeExpr(c.name)),
         ).concat(
-          aCtes.length === bCtes.length && aCtes.some((s, i) => s !== bCtes[i])
-            ? ['同名 CTE の本体に差分があります']
-            : [],
+          (a.ctes ?? []).flatMap((cte) => {
+            const other = (b.ctes ?? []).find((c) => normalizeExpr(c.name) === normalizeExpr(cte.name));
+            return other && cteSignature(other) !== cteSignature(cte) ? [`CTE ${cte.name} の本体が異なります`] : [];
+          }),
         );
 
   const all = [
@@ -1115,7 +1125,7 @@ function compareTopLevel(a: ParsedQuery, b: ParsedQuery): DiffCategoryResult[] {
     category('cte', cteDetails),
     category('set', setDetails),
     category('deleteTargets', deleteDetails),
-    category('other', embeddedDetails),
+    category('other', [...embeddedDetails, ...windowDetails]),
   ];
 
   const hasContent: Record<DiffCategoryId, boolean> = {

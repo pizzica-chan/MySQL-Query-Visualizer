@@ -306,7 +306,11 @@ function formatOverClause(over: any): ExprText {
   if (typeof named === 'string') return plainExpr(named ? ` OVER ${named}` : '');
   const spec = named?.window_specification;
   if (!spec) return plainExpr(named?.name ? ` OVER ${named.name}` : '');
+  return x` OVER (${formatWindowSpec(spec)})`;
+}
 
+/** ウィンドウの括弧の中（PARTITION BY・ORDER BY・枠） */
+function formatWindowSpec(spec: any): ExprText {
   const parts: ExprText[] = [];
   const partitionBy = toArray<any>(spec.partitionby)
     .map((p: any) => exprToText(p?.expr ?? p))
@@ -322,7 +326,18 @@ function formatOverClause(over: any): ExprText {
   const frame = formatWindowFrame(spec.window_frame_clause);
   if (frame.text) parts.push(mapPlainText(frame, (s) => s.toUpperCase()));
 
-  return x` OVER (${joinExpr(parts, ' ')})`;
+  return joinExpr(parts, ' ');
+}
+
+/** WINDOW 句。`OVER w` の計算の範囲はここで決まるので、落とすと何を計算するかが分からない */
+function parseWindows(ast: any): SqlFragment[] | undefined {
+  const windows = toArray<any>(ast.window?.expr).flatMap((entry: any): SqlFragment[] => {
+    const spec = entry?.as_window_specification?.window_specification;
+    if (!entry?.name || !spec) return [];
+    const text = x`${displayIdentifier(String(entry.name))} AS (${formatWindowSpec(spec)})`;
+    return [{ text: text.text, exprs: { text } }];
+  });
+  return windows.length > 0 ? windows : undefined;
 }
 
 /** 式に付く COLLATE と、CONVERT(x USING charset) の USING。表示から外すと別の比較・変換が同じ式に見える */
@@ -745,7 +760,8 @@ function attachCteDefinitions(tables: TableRef[], ctes: CteRef[]): TableRef[] {
 
   const byName = new Map(ctes.map((c) => [c.name, c]));
   return tables.map((table) => {
-    const cte = byName.get(table.table) ?? (table.alias ? byName.get(table.alias) : undefined);
+    // CTE を読むのは、データベース名を付けずに CTE の名前を書いた表だけ。別名が CTE の名前と同じ表（`FROM orders c`）は、実テーブル
+    const cte = table.schema ? undefined : byName.get(table.table);
     if (!cte) return table;
 
     return {
@@ -1496,6 +1512,7 @@ function buildSelectParsedCore(ast: any): ParsedQuery {
     columns: fillMissingColumnSpans(parseColumns(ast.columns), ast),
     groupBy,
     groupByModifier: groupByModifierText(ast),
+    windows: parseWindows(ast),
     // `FOR UPDATE SKIP LOCKED` などの行ロックの指定。パーサーは位置を返さない
     lockingClause: typeof ast.locking_read === 'string' && ast.locking_read ? ast.locking_read.toUpperCase() : undefined,
     orderBy,
@@ -1651,7 +1668,7 @@ function attachSetColumnSchemas(query: ParsedQuery, schemas: readonly SetColumnS
 }
 
 function parseUpdateAst(ast: any, rawSql: string): ParsedQuery {
-  return collectEmbeddedSubqueries(() => parseUpdateAstCore(ast, rawSql));
+  return collectEmbeddedSubqueries(() => applyCtesToQuery(parseUpdateAstCore(ast, rawSql), parseWithClause(ast.with)));
 }
 
 function parseUpdateAstCore(ast: any, rawSql: string): ParsedQuery {
@@ -1831,7 +1848,7 @@ function parseLimitAndOrder(ast: any): {
 }
 
 function parseDeleteAst(ast: any, rawSql: string): ParsedQuery {
-  return collectEmbeddedSubqueries(() => parseDeleteAstCore(ast, rawSql));
+  return collectEmbeddedSubqueries(() => applyCtesToQuery(parseDeleteAstCore(ast, rawSql), parseWithClause(ast.with)));
 }
 
 function parseDeleteAstCore(ast: any, rawSql: string): ParsedQuery {

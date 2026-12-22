@@ -507,6 +507,32 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
     'SELECT x.id FROM (SELECT 1 AS a) o JOIN o x ON x.a < o.a',
     'SELECT x.id FROM (SELECT 1 AS a) o JOIN o x ON o.a < x.a',
   ),
+  // --- WINDOW 句と、UPDATE・DELETE の WITH（使う語の数が同じだと、中身の違いを見落としていた） ---
+  different(
+    'WINDOW 句の PARTITION BY と ORDER BY の列が逆',
+    'SELECT a, SUM(b) OVER w FROM t WINDOW w AS (PARTITION BY c ORDER BY id)',
+    'SELECT a, SUM(b) OVER w FROM t WINDOW w AS (PARTITION BY id ORDER BY c)',
+  ),
+  different(
+    'サブクエリの中の WINDOW 句',
+    'SELECT d.s FROM (SELECT SUM(b) OVER w AS s FROM t WINDOW w AS (PARTITION BY c ORDER BY id)) d',
+    'SELECT d.s FROM (SELECT SUM(b) OVER w AS s FROM t WINDOW w AS (PARTITION BY id ORDER BY c)) d',
+  ),
+  same(
+    'WINDOW 句の中の別名だけの変更',
+    'SELECT x.a, SUM(x.b) OVER w FROM t x WINDOW w AS (PARTITION BY x.c)',
+    'SELECT y.a, SUM(y.b) OVER w FROM t y WINDOW w AS (PARTITION BY y.c)',
+  ),
+  different(
+    'UPDATE の WITH の、名前と読む表が逆',
+    'WITH c AS (SELECT id FROM o) UPDATE t SET a = 1 WHERE id IN (SELECT id FROM c)',
+    'WITH o AS (SELECT id FROM c) UPDATE t SET a = 1 WHERE id IN (SELECT id FROM c)',
+  ),
+  different(
+    'DELETE の WITH の、列の大小が逆',
+    'WITH c AS (SELECT id FROM o WHERE a > b) DELETE FROM t WHERE id IN (SELECT id FROM c)',
+    'WITH c AS (SELECT id FROM o WHERE b > a) DELETE FROM t WHERE id IN (SELECT id FROM c)',
+  ),
   same(
     '外側と同じ表を読む相関サブクエリの、別名だけの変更',
     'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t s WHERE s.a < x.a)',

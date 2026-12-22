@@ -1083,8 +1083,11 @@ describe('対象テーブル欄の別名', () => {
     ['UPDATE users x SET x.a = 1', 'users（x） の行'],
     ['DELETE x FROM users AS x WHERE x.a = 1', 'users（x） の行'],
     ['SELECT a FROM db.users', 'db.users の行'],
+    // 別名が CTE の名前と同じでも、データベース名を付けた表と同じく、読むのは実テーブル
+    ['WITH c AS (SELECT 1 AS id) SELECT c.id FROM orders c', 'orders（c） の行'],
+    ['WITH c AS (SELECT 1 AS id) SELECT id FROM db.c', 'db.c の行'],
   ])('要約と同じ表記にする: %s', (sql, expected) => {
-    expect(scopeLines(sql)).toEqual([expected]);
+    expect(scopeLines(sql).filter((line) => !line.includes('WITH で定義'))).toEqual([expected]);
   });
 
   it('日本語の説明の起点も同じ表記にする', () => {
@@ -1092,6 +1095,28 @@ describe('対象テーブル欄の別名', () => {
     if (!result.success) throw new Error(result.error.message);
     const scope = buildQueryEffect(result.query, 'japanese').sections.find((s) => s.kind === 'scope');
     expect(lineTexts(scope)[0]).toBe('users（x） を起点に行の組み合わせを構成');
+  });
+});
+
+describe('WITH と WINDOW 句', () => {
+  it.each([
+    'WITH c AS (SELECT id FROM o) UPDATE t SET a = 1 WHERE id IN (SELECT id FROM c)',
+    'WITH c AS (SELECT id FROM o) DELETE FROM t WHERE id IN (SELECT id FROM c)',
+    'WITH c AS (SELECT id FROM o) UPDATE t JOIN c ON c.id = t.id SET t.a = 1',
+  ])('UPDATE と DELETE の WITH も説明する: %s', (sql) => {
+    expect(scopeLines(sql)).toContain('c（CTE）— WITH で定義された一時結果セット');
+  });
+
+  it('OVER w の計算の範囲を決める WINDOW 句を、表示対象に出す', () => {
+    const result = parseMySqlQuery('SELECT a, SUM(b) OVER w AS s FROM t WINDOW w AS (PARTITION BY c ORDER BY id ROWS 1 PRECEDING), v AS ()');
+    if (!result.success) throw new Error(result.error.message);
+    const target = buildQueryEffect(result.query).sections.find((s) => s.kind === 'target');
+    expect(lineTexts(target)).toEqual([
+      'a',
+      'SUM(b) OVER w AS s',
+      'WINDOW w AS (PARTITION BY c ORDER BY id ROWS 1 PRECEDING)',
+      'WINDOW v AS ()',
+    ]);
   });
 });
 

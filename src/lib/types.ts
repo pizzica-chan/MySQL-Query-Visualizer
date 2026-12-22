@@ -169,6 +169,8 @@ export interface ParsedQuery {
   groupBy: SqlFragment[];
   /** GROUP BY に付く修飾子（`WITH ROLLUP`）。付くと小計行が増え、列の並び順も結果を決める */
   groupByModifier?: string;
+  /** WINDOW 句で名前を付けたウィンドウ（`w AS (PARTITION BY c ORDER BY id)`）。列には `OVER w` とだけ出る */
+  windows?: SqlFragment[];
   /** 行ロックの指定（`FOR UPDATE SKIP LOCKED` など）。文の最上位の SELECT だけが持つ */
   lockingClause?: string;
   lockingClauseSpan?: SourceSpan;
