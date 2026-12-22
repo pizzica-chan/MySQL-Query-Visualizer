@@ -522,7 +522,7 @@ function joinSourceLabels(join: JoinEdge, tables: TableRef[]): string[] {
 export interface TablePresenceClassification {
   required: TableRef[];
   optional: TableRef[];
-  /** 外部結合だが実質 INNER となり必須側に含まれるテーブル id */
+  /** 外部結合だが実質 INNER になる表の id。あとの RIGHT JOIN で任意になる表も含む（画面の印は、必須の表にだけ付ける） */
   effectiveInnerTableIds: Set<string>;
 }
 
@@ -530,119 +530,35 @@ function tableIndexInFrom(query: ParsedQuery, tableId: string): number {
   return query.tables.findIndex((t) => t.id === tableId);
 }
 
-function markRightJoinLeftSideOptional(
-  query: ParsedQuery,
-  join: JoinEdge,
-  requiredIds: Set<string>,
-  optionalIds: Set<string>,
-): void {
-  const targetIdx = tableIndexInFrom(query, join.targetId);
-  if (targetIdx < 0) return;
-
-  for (const table of query.tables) {
-    if (tableIndexInFrom(query, table.id) >= targetIdx) continue;
-    optionalIds.add(table.id);
-    requiredIds.delete(table.id);
-  }
-}
-
 /**
- * 必須テーブルから INNER / LEFT JOIN 経由の上流を辿る。
- * RIGHT JOIN 実質 INNER 時の seed 復元専用 — ON が中間表を経由する場合に b 等を落とさない。
+ * 結果の行に必ずレコードがある表（必須）と、相手が無くて NULL で埋まることがある表（任意）に分ける。
+ *
+ * FROM 句は左から順に結合するので、結合の順に、NULL で埋まりうる表を集める。
+ * - LEFT JOIN は右の表が、RIGHT JOIN はそれより左の表すべてが、NULL で埋まりうる
+ * - 内部結合は、前の結合で NULL になりうる表を必須に戻さない（`a LEFT JOIN b ON …, c` の b は任意のまま）。
+ *   ON や WHERE が NULL の行を除くときは、もとの外部結合を実質 INNER JOIN と判定している（join-effective-inner.ts）
  */
-function expandRequiredUpstreamTables(
-  query: ParsedQuery,
-  tableId: string,
-  visited = new Set<string>(),
-): Set<string> {
-  const upstream = new Set<string>();
-  if (visited.has(tableId)) return upstream;
-  visited.add(tableId);
-
-  for (const join of query.joins) {
-    if (join.targetId !== tableId) continue;
-    if (!isInnerLikeJoin(join) && join.type !== 'LEFT JOIN') continue;
-
-    const sourceIds = new Set<string>(resolveJoinLayoutSources(join, query.tables));
-    if (join.sourceId && join.sourceId !== tableId) {
-      sourceIds.add(join.sourceId);
-    }
-
-    for (const sourceId of sourceIds) {
-      if (sourceId === tableId) continue;
-      upstream.add(sourceId);
-      for (const nested of expandRequiredUpstreamTables(query, sourceId, visited)) {
-        upstream.add(nested);
-      }
-    }
-  }
-
-  return upstream;
-}
-
-/** JOIN 種別と実質 INNER から、結果行にレコードが必須か任意かを分類 */
 export function classifyTablePresenceRequirement(query: ParsedQuery): TablePresenceClassification {
   const effectiveInnerByJoin = effectiveInnerAnalysisByJoinId(query);
-  const requiredIds = new Set<string>();
   const optionalIds = new Set<string>();
   const effectiveInnerTableIds = new Set<string>();
 
-  if (query.tables.length === 0) {
-    return { required: [], optional: [], effectiveInnerTableIds };
-  }
-
-  requiredIds.add(query.tables[0]!.id);
-
   for (const join of query.joins) {
     const analysis = effectiveInnerByJoin.get(join.id);
-    const effectiveInner = Boolean(analysis && analysis.reasons.length > 0);
-    const sourceIds = resolveJoinLayoutSources(join, query.tables);
-
-    if (isInnerLikeJoin(join)) {
-      requiredIds.add(join.targetId);
-      for (const id of sourceIds) requiredIds.add(id);
-      optionalIds.delete(join.targetId);
-    } else if (join.type === 'LEFT JOIN') {
-      if (effectiveInner) {
-        requiredIds.add(join.targetId);
-        optionalIds.delete(join.targetId);
-        effectiveInnerTableIds.add(join.targetId);
-      } else {
-        optionalIds.add(join.targetId);
-      }
-    } else if (join.type === 'RIGHT JOIN') {
-      requiredIds.add(join.targetId);
-      optionalIds.delete(join.targetId);
-      if (effectiveInner && analysis) {
-        const rejectedIds = analysis.nullableTableIds;
-        const seedIds = new Set<string>([...sourceIds, ...rejectedIds]);
-        for (const id of rejectedIds) {
-          effectiveInnerTableIds.add(id);
-        }
-        for (const id of seedIds) {
-          requiredIds.add(id);
-          optionalIds.delete(id);
-          for (const upstream of expandRequiredUpstreamTables(query, id)) {
-            requiredIds.add(upstream);
-            optionalIds.delete(upstream);
-          }
-        }
-      } else {
-        markRightJoinLeftSideOptional(query, join, requiredIds, optionalIds);
-      }
-    } else if (join.type === 'FULL JOIN') {
-      optionalIds.add(join.targetId);
-      for (const id of sourceIds) optionalIds.add(id);
-    } else if (join.type === 'CROSS JOIN') {
-      // ON / USING 付きは isInnerLikeJoin 側。ここは直積（ON なし）のみ
-      requiredIds.add(join.targetId);
+    if (analysis && analysis.reasons.length > 0) {
+      const nullableIds = join.type === 'LEFT JOIN' ? [join.targetId] : analysis.nullableTableIds;
+      for (const id of nullableIds) effectiveInnerTableIds.add(id);
+      continue;
+    }
+    if (join.type === 'LEFT JOIN' || join.type === 'FULL JOIN') optionalIds.add(join.targetId);
+    if (join.type === 'RIGHT JOIN' || join.type === 'FULL JOIN') {
+      const targetIdx = tableIndexInFrom(query, join.targetId);
+      for (const table of query.tables.slice(0, Math.max(targetIdx, 0))) optionalIds.add(table.id);
     }
   }
 
-  for (const id of requiredIds) optionalIds.delete(id);
-
   return {
-    required: query.tables.filter((t) => requiredIds.has(t.id)),
+    required: query.tables.filter((t) => !optionalIds.has(t.id)),
     optional: query.tables.filter((t) => optionalIds.has(t.id)),
     effectiveInnerTableIds,
   };

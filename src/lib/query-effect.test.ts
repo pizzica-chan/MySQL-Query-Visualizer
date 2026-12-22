@@ -597,6 +597,21 @@ describe('query-effect', () => {
       ).toBe(true);
     });
 
+    // 内部結合の相手や、ON の手前の表を、必須に戻していた。乱数で作った SQL と表で、NULL になる行があることを確かめた
+    it.each([
+      ['カンマで続けた表', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id, c', ['a', 'c'], ['b']],
+      ['ON が任意の表を読まない INNER JOIN', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.k = 1', ['a', 'c'], ['b']],
+      ['NULL でも成り立つ ON', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.k = COALESCE(b.k, 0)', ['a', 'c'], ['b']],
+      ['INNER JOIN のあとの RIGHT JOIN', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.k = 1', ['c'], ['a', 'b']],
+      ['NULL の行を除く ON', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id', ['a', 'b', 'c'], []],
+    ])('前の外部結合で任意になった表を、あとの内部結合で必須に戻さない: %s', (_name, sql, requiredNames, optionalNames) => {
+      const result = parseMySqlQuery(sql);
+      if (!result.success) throw new Error(result.error.message);
+      const { required, optional } = classifyTablePresenceRequirement(result.query);
+      expect(required.map((t) => t.table)).toEqual(requiredNames);
+      expect(optional.map((t) => t.table)).toEqual(optionalNames);
+    });
+
     it('RIGHT JOIN のみでは右テーブルが必須・左テーブルが任意になる', () => {
       const result = parseMySqlQuery(`
         SELECT * FROM a_table RIGHT JOIN b_table ON a_table.id = b_table.id
