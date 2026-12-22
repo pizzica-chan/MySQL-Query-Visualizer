@@ -11,6 +11,7 @@ import {
   INNODB_STRICT_MODE_SAMPLES,
 } from './fixtures/ddl-samples';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
+import { QUERY_GRAMMAR_INVALID, QUERY_GRAMMAR_VALID } from './fixtures/query-grammar-samples';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
 import { SQL_MODE_CASES, SQL_MODE_TABLES } from './fixtures/sql-mode-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
@@ -145,6 +146,21 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     expect(
       accepted.map((s) => `${s.name}\n    ${s.sql}\n    → このツール: ${s.message}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`),
     ).toEqual([]);
+  }, 600_000);
+
+  // 構文を調べる処理（query-grammar.ts）の見本。書けるとした SQL を MySQL が構文の誤りにせず、書けないとした SQL を誤りにすることを確かめる
+  it('構文を調べる処理の見本は、MySQL の判定と同じになる', () => {
+    ensureMySql();
+    const codes = new Set([...SYNTAX_ERROR_CODES, '3667', '3954']);
+    // 1235 は構文には合うが、MySQL 8.4 がまだ実行できない書き方
+    codes.delete('1235');
+    const statements = [
+      ...QUERY_GRAMMAR_VALID.map((sql, index) => ({ name: `書ける ${index}`, sql })),
+      ...QUERY_GRAMMAR_INVALID.map((sql, index) => ({ name: `書けない ${index}`, sql })),
+    ];
+    const errors = new Map(runStatements([], statements).map((f) => [f.name, f.error]));
+    const mismatched = statements.filter(({ name }) => codes.has(errors.get(name)?.split(':')[0] ?? '') !== name.startsWith('書けない'));
+    expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
 
   // このツールは sql_mode を変えると書ける SQL をエラーにしない（fixtures/sql-mode-cases.ts）。

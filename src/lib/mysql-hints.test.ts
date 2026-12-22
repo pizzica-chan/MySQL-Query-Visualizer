@@ -70,7 +70,7 @@ describe('MySQL ヒント / 修飾子の前処理', () => {
     it('USE INDEX を除去して解析できる', () => {
       const result = expectParseOk(`
         SELECT u.id
-        FROM users USE INDEX (idx_name) u
+        FROM users u USE INDEX (idx_name)
         JOIN orders o ON o.user_id = u.id
       `);
       if (!result.success) return;
@@ -84,10 +84,16 @@ describe('MySQL ヒント / 修飾子の前処理', () => {
         'USE INDEX FOR JOIN (idx_name)',
         'USE KEY FOR ORDER BY (idx_name)',
       ]) {
-        const result = expectParseOk(`SELECT id FROM users ${hint} u JOIN orders o ON o.user_id = u.id`);
+        const result = expectParseOk(`SELECT id FROM users u ${hint} JOIN orders o ON o.user_id = u.id`);
         if (!result.success) return;
         expect(tableNames(result.query)[0]).toBe('users');
       }
+    });
+
+    // 別名はインデックスのヒントの前に書く（MySQL 8.4 リファレンス 10.9.4 Index Hints: tbl_name [[AS] alias] [index_hint_list]）
+    it('インデックスのヒントの後ろに別名を書いた SQL は、構文の誤りにする', () => {
+      const result = parseMySqlQuery('SELECT id FROM users USE INDEX (idx_name) u');
+      expect(!result.success && result.error.message).toBe('1 行 43 列の「u」で構文を解釈できません');
     });
 
     it('PARTITION 指定を除去して解析できる', () => {
@@ -98,13 +104,13 @@ describe('MySQL ヒント / 修飾子の前処理', () => {
 
     it('バッククォート付き USE INDEX / PARTITION を解析できる', () => {
       for (const hint of [
-        'USE INDEX (`idx_name`)',
-        'USE KEY (`idx_name`)',
-        'FORCE INDEX (`idx_a`, `idx_b`)',
-        'PARTITION (`p0`)',
+        'u USE INDEX (`idx_name`)',
+        'u USE KEY (`idx_name`)',
+        'u FORCE INDEX (`idx_a`, `idx_b`)',
+        'PARTITION (`p0`) u',
       ]) {
         const result = expectParseOk(
-          `SELECT id FROM users ${hint} u JOIN orders o ON o.user_id = u.id`,
+          `SELECT id FROM users ${hint} JOIN orders o ON o.user_id = u.id`,
         );
         if (!result.success) return;
         expect(tableNames(result.query)[0]).toBe('users');
@@ -114,10 +120,9 @@ describe('MySQL ヒント / 修飾子の前処理', () => {
     it('複数インデックスヒントを解析できる', () => {
       expectParseOk(`
         SELECT id
-        FROM users
+        FROM users u
           USE INDEX (idx_a)
           IGNORE INDEX FOR GROUP BY (idx_b)
-        u
         JOIN orders o ON o.user_id = u.id
       `);
     });

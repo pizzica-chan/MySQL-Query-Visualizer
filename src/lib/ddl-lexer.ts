@@ -223,8 +223,10 @@ export function lexDdl(sql: string): DdlLexResult {
         i += prefixed[0].length;
         continue;
       }
-      const number = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(rest)![0];
-      if (!isIdentChar(sql[i + number.length]) || ch === '.') {
+      // 名前の区切りの「.」の後ろ（db.1t.c）では、次の「.」は小数点ではない
+      const number = (isAfterQualifierDot(tokens, i) ? /^\d+/ : /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/).exec(rest)![0];
+      // 小数点があれば、後ろに文字が続いても数はそこで終わる（1.5abc は 1.5 と abc）
+      if (!isIdentChar(sql[i + number.length]) || number.includes('.')) {
         push('number', i, i + number.length);
         i += number.length;
         continue;
@@ -256,6 +258,12 @@ export function lexDdl(sql: string): DdlLexResult {
 function isQualifierDot(tokens: readonly DdlToken[], pos: number): boolean {
   const prev = tokens[tokens.length - 1];
   return !!prev && prev.end === pos && (prev.kind === 'word' || prev.kind === 'quoted');
+}
+
+/** 直前の字句が、名前のすぐ後ろの「.」か */
+function isAfterQualifierDot(tokens: readonly DdlToken[], pos: number): boolean {
+  const dot = tokens[tokens.length - 1];
+  return !!dot && dot.text === '.' && dot.end === pos && isQualifierDot(tokens.slice(-2, -1), dot.start);
 }
 
 /** 80500 → 8.5.0、100000 → 10.0.0 */

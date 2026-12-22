@@ -15,7 +15,9 @@ import {
   type ExprPiece,
   type ExprText,
 } from './expr-text';
+import { lexDdl } from './ddl-lexer';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
+import { checkQueryGrammar, type QueryGrammarError, type QueryGrammarResult } from './query-grammar';
 import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
 import {
   findMisboundLogicalOperator,
@@ -1961,15 +1963,39 @@ function findInBlockAst(node: any, match: (n: any) => boolean): any | undefined 
   return undefined;
 }
 
+/** 集約関数の引数に、この問い合わせの表の列ではないかもしれない列があるか */
+function mayAggregateOutside(aggregate: any, statement: any): boolean {
+  const own = new Set<string>();
+  for (const table of Array.isArray(statement.from) ? statement.from : []) {
+    const name = table?.as ?? table?.table;
+    if (typeof name === 'string') own.add(name.toLowerCase());
+  }
+  return Boolean(
+    findInBlockAst(
+      aggregate.args,
+      (n) => n.type === 'column_ref' && n.column !== '*' && !(typeof n.table === 'string' && own.has(n.table.toLowerCase())),
+    ),
+  );
+}
+
 /**
  * WHERE に書けない関数。SQL パーサーは受け付けるので、MySQL では動かない SQL を説明してしまう。
  * - 集約関数は WHERE に書けない（行を絞ったあとで集約するので。集約した値で絞るなら HAVING）
  * - ウィンドウ関数は SELECT の列と ORDER BY にだけ書ける（MySQL 8.4 Reference Manual「Window Function Concepts and
  *   Syntax」: Window functions are permitted only in the select list and ORDER BY clause）
+ * サブクエリの WHERE でも、引数が外側の問い合わせの列なら、外側で集約する関数になるので書ける
+ * （HAVING EXISTS (SELECT 1 FROM o WHERE o.a = SUM(t1.b))。MySQL 8.4 で確かめた）。外側の列かもしれないものは、誤りとしない
  */
 function misplacedFunctionError(ast: any, sql: string, processedToInput: number[]): ParseResult | null {
+  const outermost = new Set<any>();
+  for (const root of Array.isArray(ast) ? ast : [ast]) {
+    for (let branch = root; branch && !outermost.has(branch); branch = branch._next) outermost.add(branch);
+  }
   for (const statement of statementAsts(ast)) {
-    const aggregate = findInBlockAst(statement.where, (n) => n.type === 'aggr_func' && !n.over);
+    const aggregate = findInBlockAst(
+      statement.where,
+      (n) => n.type === 'aggr_func' && !n.over && (outermost.has(statement) || !mayAggregateOutside(n, statement)),
+    );
     const windowed = findInBlockAst(statement.where, (n) => Boolean(n.over));
     const node = aggregate ?? windowed;
     if (!node) continue;
@@ -2139,7 +2165,30 @@ function forwardJoinReferenceError(query: ParsedQuery, sql: string): ParseResult
   return null;
 }
 
+/** query-grammar.ts が見つけた構文の誤りを、エラーにする */
+function grammarErrorResult(sql: string, grammarError: QueryGrammarError, detail?: string): ParseResult {
+  const { span, message, ended } = grammarError;
+  const { line, column } = lineColumnAt(sql, span.start);
+  const summary = message
+    ? `${line} 行 ${column} 列: ${message}`
+    : ended
+      ? `${line} 行 ${column} 列で構文を解釈できません（SQL が途中で終わっています）`
+      : `${line} 行 ${column} 列の「${sql.slice(span.start, span.end)}」で構文を解釈できません`;
+  return { success: false, error: { message: summary, ...(detail ? { detail } : {}), position: span.start, span } };
+}
+
+/**
+ * SQL パーサーの結果を、MySQL の構文（query-grammar.ts）と突き合わせる。
+ * - SQL パーサーが受け付けても、MySQL で書けない SQL なら、構文の誤りにする（動かない SQL の作用を説明しない）
+ * - SQL パーサーが読めなくても、MySQL で書ける SQL なら、SQL の誤りとは言わずに、対応していないと書く
+ */
 export function parseMySqlQuery(sql: string): ParseResult {
+  const grammar = checkQueryGrammar(sql);
+  const result = parseWithSqlParser(sql, grammar);
+  return result.success && grammar.status === 'invalid' ? grammarErrorResult(sql, grammar.error) : result;
+}
+
+function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResult {
   resetIds();
 
   const trimmed = sql.trim();
@@ -2167,7 +2216,8 @@ export function parseMySqlQuery(sql: string): ParseResult {
   // ずらさないと、空行や字下げで始まる SQL でエディタの強調位置がその分だけ手前にずれる
   const leadingTrim = sql.length - sql.trimStart().length;
   const toInputOffset = (offset: number): number => offset + leadingTrim;
-  const oracleOnly = oracleOnlySyntaxError(trimmed, leadingTrim, sql);
+  const mayBeInvalid = grammar.status !== 'valid';
+  const oracleOnly = mayBeInvalid ? oracleOnlySyntaxError(trimmed, leadingTrim, sql) : null;
   if (oracleOnly) return oracleOnly;
   /** 前処理後の SQL 上のオフセットと、入力 sql 上のオフセットの対応表。構文エラーの位置を戻すのに使う */
   let processedToInputForError: number[] | null = null;
@@ -2211,9 +2261,9 @@ export function parseMySqlQuery(sql: string): ParseResult {
     });
     const misplaced = misplacedFunctionError(ast, sql, processedToInputForError);
     if (misplaced) return misplaced;
-    const notMySql = notMySqlSyntaxError(sql);
+    const notMySql = mayBeInvalid ? notMySqlSyntaxError(sql) : null;
     if (notMySql) return notMySql;
-    const notMySqlExpression = notMySqlExpressionError(ast, sql, processedToInputForError);
+    const notMySqlExpression = mayBeInvalid ? notMySqlExpressionError(ast, sql, processedToInputForError) : null;
     if (notMySqlExpression) return notMySqlExpression;
     const misbound = findMisboundLogicalOperator(ast);
     if (misbound) {
@@ -2332,10 +2382,14 @@ export function parseMySqlQuery(sql: string): ParseResult {
         },
       };
     }
-    const cause = likelySyntaxErrorCause(sql, rawSpan.start, syntaxErrorFound(message) === null);
-    if (cause) {
+    const cause = mayBeInvalid
+      ? likelySyntaxErrorCause(sql, rawSpan.start, syntaxErrorFound(message) === null)
+      : likelyUnreadableCause(sql, rawSpan.start);
+    // 原因の候補が、MySQL が構文の誤りとする位置より後ろにあれば、本当の原因ではない
+    if (cause && !(grammar.status === 'invalid' && cause.span.start > grammar.error.span.start)) {
       return { success: false, error: { message: cause.message, detail: message, position: cause.span.start, span: cause.span } };
     }
+    if (grammar.status === 'invalid') return grammarErrorResult(sql, grammar.error, message);
     // SQL パーサーは NULL 安全な等価演算子 <=> を読めず、`<=` のあとの `>` でエラーにする。
     // 「「>」で構文を解釈できません」では原因が分からないので、演算子ごと示して対応していないと書く
     if (rawSpan.start >= 2 && sql.slice(rawSpan.start - 2, rawSpan.start + 1) === '<=>') {
@@ -2427,6 +2481,17 @@ export function parseMySqlQuery(sql: string): ParseResult {
     const found = syntaxErrorFound(message);
     // 見つかった文字は、パーサーの文（前処理で書き換えたあとの SQL）からではなく、元の SQL のエラーの範囲から取る
     const foundText = sql.slice(span.start, span.end).trim();
+    if (grammar.status === 'valid') {
+      return {
+        success: false,
+        error: {
+          message: `${line} 行 ${column} 列${foundText ? `の「${foundText}」` : ''}のあたりの書き方には対応していません（MySQL の構文には合っています）`,
+          detail: message,
+          position: span.start,
+          span,
+        },
+      };
+    }
     const summary =
       found === undefined
         ? `${line} 行 ${column} 列で構文を解釈できません（${message}）`
@@ -2473,7 +2538,7 @@ function notMySqlSyntaxError(sql: string): ParseResult | null {
   }
   // IN の左に式が無い（`WHERE IN (1, 2)`）。SQL パーサーは IN という名前の関数の呼び出しとして読む。
   // IN は予約語なので、MySQL では関数の名前にできず、構文エラーになる（本物の MySQL 8.0 で確かめた）
-  const missingLeft = /(?:\b(?:WHERE|AND|OR|XOR|ON|HAVING|WHEN|THEN|ELSE)\s+|[(,]\s*)(?:NOT\s+)?IN\s*\(/iu.exec(masked);
+  const missingLeft = /(?:\b(?:WHERE|AND|OR|XOR|ON|HAVING|WHEN|THEN|ELSE)\s+|[(,]\s*)(?:NOT\s+)?IN\s*\(/iu.exec(markLiterals(sql, masked));
   if (missingLeft) {
     const start = missingLeft.index + missingLeft[0].search(/\bIN\s*\($/iu);
     return fail(start, start + 2, 'IN の左に、比べる式がありません。例: WHERE a IN (1, 2)');
@@ -2570,6 +2635,25 @@ function reservedAliasSpan(sql: string, message: string): SourceSpan | undefined
 }
 
 /**
+ * maskNonCode で空白にした文字列とバッククォートの名前を、「'」で埋める（長さは変えない）。
+ * 空白のままだと、`SELECT 'x' FROM t` や `a IN ('x')` を、項目の抜けた SELECT や IN と読む
+ */
+function markLiterals(sql: string, masked: string): string {
+  try {
+    const parts: string[] = [];
+    let end = 0;
+    for (const token of lexDdl(sql).tokens) {
+      if (token.kind !== 'string' && token.kind !== 'quoted') continue;
+      parts.push(masked.slice(end, token.start), "'".repeat(token.end - token.start));
+      end = token.end;
+    }
+    return parts.join('') + masked.slice(end);
+  } catch {
+    return masked;
+  }
+}
+
+/**
  * パーサーのエラー位置より手前にある、本当の原因と考えられる所。
  * - 閉じていない文字列・バッククォート・コメント。パーサーは SQL の末尾を指し、「途中で終わっています」のエラーになる
  * - 全角の空白や記号。MySQL は U+0080〜U+FFFF を名前の文字として読む（MySQL 8.4 リファレンス 11.2）ので、
@@ -2599,15 +2683,28 @@ function likelySyntaxErrorCause(
     }
   }
   const masked = maskNonCode(sql);
+  const withLiterals = markLiterals(sql, masked);
+  return (
+    separatorLookalikeCause(sql, masked, errorStart) ??
+    missingSelectItemCause(sql, withLiterals, errorStart) ??
+    nestedSetOperationCause(masked) ??
+    missingOperandCause(sql, withLiterals, errorStart) ??
+    unbalancedParenCause(sql, masked, errorStart, endedEarly)
+  );
+}
+
+/**
+ * MySQL の構文には合うが、SQL パーサーが読めない SQL で、原因と考えられる所。
+ * 全角の空白や記号は名前の文字なので、`SELECT a，b FROM t` は MySQL では 1 つの列として読めるが、打ち間違いとみなして案内する
+ */
+function likelyUnreadableCause(sql: string, errorStart: number): { message: string; span: SourceSpan } | null {
+  const masked = maskNonCode(sql);
+  return separatorLookalikeCause(sql, masked, errorStart) ?? nestedSetOperationCause(masked);
+}
+
+function separatorLookalikeCause(sql: string, masked: string, errorStart: number): { message: string; span: SourceSpan } | null {
   const index = separatorLookalikeIndex(masked.slice(0, errorStart + 1));
-  if (index < 0) {
-    return (
-      missingSelectItemCause(sql, masked, errorStart) ??
-      nestedSetOperationCause(masked) ??
-      missingOperandCause(sql, masked, errorStart) ??
-      unbalancedParenCause(sql, masked, errorStart, endedEarly)
-    );
-  }
+  if (index < 0) return null;
   const at = lineColumnAt(sql, index);
   return separatorLookalikeMessage(masked[index]!, index, `${at.line} 行 ${at.column} 列`);
 }

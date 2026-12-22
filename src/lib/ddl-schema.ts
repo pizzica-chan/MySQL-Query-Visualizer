@@ -3273,7 +3273,8 @@ function partitionOperationError(state: DdlTableState, action: PartitionAction, 
 
 /** 名前の並びに 2 回書いた名前 */
 function repeatedName(names: readonly string[]): string | undefined {
-  return names.find((name, i) => names.findIndex((other) => sameName(other, name)) !== i);
+  const seen = new Set<string>();
+  return names.find((name) => seen.size === seen.add(name.toLowerCase()).size);
 }
 
 /** パーティションを足したりまとめ直したりしたあとの、パーティションの並びの誤り */
