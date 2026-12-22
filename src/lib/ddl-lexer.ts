@@ -42,6 +42,14 @@ export function ddlLineColumn(sql: string, offset: number): string {
   return `${before.split('\n').length} 行 ${offset - lastNewline} 列`;
 }
 
+/**
+ * SQL の区切りになる空白。全角の空白や NBSP は、MySQL が名前の文字として読むので含めない。
+ * SQL の先頭の BOM は、mysql クライアントと同じく読み飛ばす（lexDdl）
+ */
+export function isSqlSpace(ch: string | undefined): boolean {
+  return ch !== undefined && ' \t\n\v\f\r'.includes(ch);
+}
+
 /** 引用符で囲まない名前に使える文字（MySQL 8.4 リファレンス 11.2 Schema Object Names） */
 export function isIdentChar(ch: string | undefined): boolean {
   if (ch === undefined) return false;
@@ -119,7 +127,7 @@ export function lexDdl(sql: string): DdlLexResult {
 
   while (i < sql.length) {
     const ch = sql[i]!;
-    if (/\s/.test(ch)) {
+    if (isSqlSpace(ch) || (i === 0 && ch === '\ufeff')) {
       i += 1;
       continue;
     }

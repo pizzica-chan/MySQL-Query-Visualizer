@@ -192,4 +192,43 @@ describe('containsDdlStatement', () => {
   ])('%s → %s', (sql, expected) => {
     expect(containsDdlStatement(sql)).toBe(expected);
   });
+
+  it('文字列とバッククォートの名前の中の空白は書いたとおりに残し、字句の間の空白とコメントは 1 つの空白にする', () => {
+    const table = only(
+      "CREATE TABLE t (a VARCHAR(9) CHECK (a <>\n  'x   y' -- 注釈\n  AND a <> ''), b ENUM('p  q',  'p q'))  PARTITION BY  LIST COLUMNS (a) (PARTITION p0 VALUES IN ('m  n'))",
+      'createTable',
+    );
+    expect(table.checks[0]!.expr).toBe("a <> 'x   y' AND a <> ''");
+    expect(table.columns[1]!.type.text).toBe("ENUM('p  q', 'p q')");
+    expect(table.partition!.text).toBe("PARTITION BY LIST COLUMNS (a) (PARTITION p0 VALUES IN ('m  n'))");
+  });
+
+  it.each(['TABLE s', 'VALUES ROW(1)', 'SELECT 1 AS a'])('PARTITION BY の後ろの %s は、行を入れる問い合わせとして読む', (query) => {
+    const table = only(`CREATE TABLE t (a INT) PARTITION BY HASH (a) PARTITIONS 2 ${query}`, 'createTable');
+    expect(table.partition!.text).toBe('PARTITION BY HASH (a) PARTITIONS 2');
+    expect(table.asQuery!.text).toBe(query);
+  });
+
+  it('文字列の中の区切りの文字では、文を分けない', () => {
+    const { statements } = parseDdl("DELIMITER //\nCREATE TABLE t (a INT COMMENT 'http://x')//\nDROP TABLE t//\nDELIMITER ;");
+    expect(statements.map((s) => s.kind)).toEqual(['createTable', 'dropTable']);
+  });
+
+  it('全角の空白は、DDL の語とつながっていても DDL として読み、位置を案内する', () => {
+    expect(containsDdlStatement('ALTER\u3000TABLE t ADD b INT')).toBe(true);
+    expect(containsDdlStatement('\u3000CREATE TABLE t (a INT)')).toBe(true);
+    const error = errorOf("CREATE TABLE a (x INT COMMENT '全角\u3000');\nCREATE TABLE\u3000b (x INT);");
+    expect(error.message).toContain('2 行 13 列に全角の空白');
+  });
+
+  it('文字列の中の全角の空白は、別の誤りの原因にしない', () => {
+    expect(errorOf("CREATE TABLE t (a INT COMMENT '全角\u3000', b VARCHAR)").message).toContain('VARCHAR には長さが必要です');
+  });
+
+  it('USE で選んだデータベースを、データベース名を書かなかった表に持たせる', () => {
+    const { statements, skipped } = parseDdl('USE a; DROP TABLE t; USE `b`; DROP TABLE t, c.t; DROP DATABASE b; DROP TABLE t');
+    expect(skipped).toEqual([]);
+    const names = statements.flatMap((s) => (s.kind === 'dropTable' ? s.tables : [])).map((n) => [n.schema, n.defaultSchema]);
+    expect(names).toEqual([[undefined, 'a'], [undefined, 'b'], ['c', undefined], [undefined, undefined]]);
+  });
 });

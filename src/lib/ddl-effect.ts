@@ -265,7 +265,7 @@ function createTableLines(statement: DdlCreateTable): DdlEffectLine[] {
  */
 function columnLines(column: DdlColumn, withChecks = true): DdlEffectLine[] {
   const lines: DdlEffectLine[] = [];
-  if (column.autoIncrement || column.serialDefaultValue) {
+  if (isAutoNumbered(column)) {
     lines.push({
       text: `列 ${column.name} には、値を入れずに行を足すと、自動で連番が入ります（AUTO_INCREMENT）。`,
       tone: 'info',
@@ -305,6 +305,16 @@ function columnLines(column: DdlColumn, withChecks = true): DdlEffectLine[] {
   }
   if (withChecks) for (const check of column.checks) lines.push(checkLine(check));
   return lines;
+}
+
+/** 値を入れずに行を足すと連番が入る列か（SERIAL と SERIAL DEFAULT VALUE も AUTO_INCREMENT になる。13.1.1 Numeric Data Type Syntax） */
+export function isAutoNumbered(column: DdlColumn): boolean {
+  return column.autoIncrement || column.serialDefaultValue || column.type.name === 'SERIAL';
+}
+
+/** NULL を入れられない列か。主キーの列と連番の列は、NOT NULL を書かなくても NOT NULL になる（MySQL 8.4 で確かめた） */
+export function isNotNull(column: DdlColumn): boolean {
+  return column.nullable === false || column.primaryKey || isAutoNumbered(column);
 }
 
 /** 型の別名と、MySQL が作る型（13.1 Numeric Data Type Syntax ほか。information_schema.COLUMNS で確かめた） */
@@ -603,7 +613,7 @@ function redefineLines(
   const span = action.sourceSpan;
   const renamed = action.kind === 'changeColumn' && action.oldName.name !== column.name;
   const where = positionText(action.position);
-  const typeChanged = previous.type.text !== column.type.text;
+  const typeChanged = typeKey(previous.type) !== typeKey(column.type);
   const changes = [
     renamed ? `名前を ${column.name} に` : '',
     typeChanged ? `型を ${previous.type.text} から ${column.type.text} に` : '',
@@ -624,14 +634,33 @@ function redefineLines(
   return lines;
 }
 
+/**
+ * 型が同じかを比べるための文字列。大文字と小文字、別名（INTEGER と INT）、整数の表示幅（INT(11) の 11）の違いは、
+ * MySQL が作る型を変えないので除く。文字セットは、書いたものどうしを比べる
+ */
+function typeKey(type: DdlDataType): string {
+  const written = type.params.length > 0 ? `${type.name}(${type.params.join(',')})` : type.name;
+  const stored = storedTypeLabel(type) ?? written;
+  const charset = type.charset?.toLowerCase();
+  return JSON.stringify([
+    type.zerofill ? stored : stored.replace(/^(TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT)\(\d+\)$/, '$1'),
+    type.unsigned && !stored.endsWith('UNSIGNED') ? 'UNSIGNED' : '',
+    type.zerofill,
+    type.values ?? [],
+    charset === 'binary' ? '' : charset === 'utf8' ? 'utf8mb3' : (charset ?? ''),
+    type.binary ?? false,
+  ]);
+}
+
 /** もとの列の定義にあって、書き直した定義に書かなかったので、なくなる属性 */
 function lostAttributes(previous: DdlColumn, column: DdlColumn): string[] {
   const lost: string[] = [];
+  if (previous.generated && !column.generated) lost.push(`生成列の式 (${previous.generated.expr})`);
   // 主キーの列は書かなくても NOT NULL のまま（主キーは索引なので残る）
   if (previous.nullable === false && column.nullable !== false && !previous.primaryKey) lost.push('NOT NULL');
   if (previous.default && !column.default) lost.push(`DEFAULT ${previous.default.text}`);
   if (previous.onUpdate && !column.onUpdate) lost.push(`ON UPDATE ${previous.onUpdate.text}`);
-  if (previous.autoIncrement && !column.autoIncrement) lost.push('AUTO_INCREMENT');
+  if (isAutoNumbered(previous) && !isAutoNumbered(column)) lost.push('AUTO_INCREMENT');
   if (previous.comment !== undefined && column.comment === undefined) lost.push(`COMMENT '${previous.comment}'`);
   if (previous.type.charset && !column.type.charset) lost.push(`CHARACTER SET ${previous.type.charset}`);
   if (previous.collate && !column.collate) lost.push(`COLLATE ${previous.collate}`);
@@ -651,7 +680,7 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
       ];
       if (column.default) {
         lines.push({ text: `今ある行の列 ${column.name} には、既定値 ${column.default.text} が入ります。`, tone: 'info', sourceSpan: span });
-      } else if (column.nullable === false && !column.autoIncrement && !column.generated) {
+      } else if (isNotNull(column) && !isAutoNumbered(column) && !column.generated) {
         // NOT NULL で既定値の無い列を足すと、今ある行には型の暗黙の既定値が入る（MySQL 8.4.13 で INT は 0、VARCHAR は空文字列。
         // DATETIME は既定の sql_mode では '0000-00-00 00:00:00' が入れられずエラー）
         lines.push({
@@ -659,14 +688,16 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
           tone: 'caution',
           sourceSpan: span,
         });
-      } else if (!column.generated && !column.autoIncrement) {
+      } else if (!column.generated && !isAutoNumbered(column)) {
         lines.push({ text: `今ある行の列 ${column.name} は NULL になります。`, tone: 'info', sourceSpan: span });
       }
       lines.push(...columnLines(column));
-      if (column.primaryKey || column.unique) {
+      if (column.primaryKey || column.unique || column.serialDefaultValue || column.type.name === 'SERIAL') {
+        // 連番の列は、今ある行にも違う値が入るので、値は重ならない
+        const auto = isAutoNumbered(column);
         lines.push({
-          text: `列 ${column.name} に${column.primaryKey ? '主キー' : '一意索引'}を作ります。今ある行で値が重なると、エラーになります。`,
-          tone: 'caution',
+          text: `列 ${column.name} に${column.primaryKey ? '主キー' : '一意索引'}を作ります。${auto ? '今ある行にも連番が入ります。' : '今ある行で値が重なると、エラーになります。'}`,
+          tone: auto ? 'info' : 'caution',
           sourceSpan: span,
         });
       }
@@ -859,7 +890,7 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
     case 'orderBy':
       return [
         {
-          text: `行を ${joinNames(action.columns)} の順に並べて表を作り直します。このあと行を足したり消したりすると、この順は保たれません。主キーのある InnoDB の表では、行は主キーの順に並ぶので、この指定は効きません。`,
+          text: `行を ${joinNames(action.columns.map(({ name, order }) => (order ? `${name} ${order}` : name)))} の順に並べて表を作り直します。このあと行を足したり消したりすると、この順は保たれません。主キーのある InnoDB の表では、行は主キーの順に並ぶので、この指定は効きません。`,
           tone: 'info',
           sourceSpan: span,
         },

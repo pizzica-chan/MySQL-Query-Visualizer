@@ -28,6 +28,8 @@ export interface DdlSkippedStatement {
 export interface DdlName {
   /** データベース名（db.tbl の db） */
   schema?: string;
+  /** データベース名を書かなかったときのデータベース。前の USE か、外部キーの子の表から分かるときだけ */
+  defaultSchema?: string;
   name: string;
   sourceSpan: SourceSpan;
 }
@@ -52,7 +54,7 @@ export interface DdlDataType {
   binary?: boolean;
   /** 文字セットを持つ型（CHAR・VARCHAR・TEXT・ENUM・SET など）か */
   textual?: boolean;
-  /** 書いたとおりの型（空白は 1 つにまとめる） */
+  /** 書いたとおりの型（字句の間の空白は 1 つにまとめ、コメントは除く） */
   text: string;
   sourceSpan: SourceSpan;
 }
@@ -238,7 +240,7 @@ export type DdlAlterAction =
   | { kind: 'force'; sourceSpan: SourceSpan }
   /** SECONDARY_LOAD（load: true）と SECONDARY_UNLOAD */
   | { kind: 'secondaryLoad'; load: boolean; sourceSpan: SourceSpan }
-  | { kind: 'orderBy'; columns: string[]; sourceSpan: SourceSpan }
+  | { kind: 'orderBy'; columns: { name: string; order?: 'ASC' | 'DESC' }[]; sourceSpan: SourceSpan }
   | { kind: 'validation'; withValidation: boolean; sourceSpan: SourceSpan }
   | { kind: 'algorithm'; value: string; sourceSpan: SourceSpan }
   | { kind: 'lock'; value: string; sourceSpan: SourceSpan }

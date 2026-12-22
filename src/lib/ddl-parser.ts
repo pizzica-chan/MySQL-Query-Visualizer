@@ -29,9 +29,11 @@ import type {
   DdlTruncateTable,
   DdlValue,
 } from './ddl-types';
-import { DdlSyntaxError, ddlLineColumn, isIdentChar, lexDdl, type DdlToken } from './ddl-lexer';
+import { DdlSyntaxError, ddlLineColumn, isIdentChar, isSqlSpace, lexDdl, type DdlToken } from './ddl-lexer';
 import { MYSQL_RESERVED_WORDS } from './mysql-reserved-words';
 import { parseMySqlQuery } from './parser';
+import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
+import { maskNonCode } from './sql-lex';
 
 /*
  * DDL のパーサー。構文は MySQL 8.4 リファレンスの次の節に合わせ、MySQL 8.4.13 で実行して確かめた。
@@ -109,8 +111,19 @@ export function containsDdlStatement(sql: string): boolean {
   }
   return splitStatements(sql, tokens).some((statement) => {
     const first = statement[0];
-    return first?.kind === 'word' && DDL_FIRST_WORDS.has(first.upper);
+    return first !== undefined && startsAsDdl(first);
   });
+}
+
+/** 文の最初の字句が DDL の語か。全角の空白で次の語とつながった「ALTER　TABLE」も、DDL として読んで誤りを案内する */
+function startsAsDdl(first: DdlToken): boolean {
+  if (first.kind !== 'word') return false;
+  let word = first.upper;
+  for (let at = separatorLookalikeIndex(word); at >= 0; at = separatorLookalikeIndex(word)) {
+    if (at > 0) return DDL_FIRST_WORDS.has(word.slice(0, at));
+    word = word.slice(1);
+  }
+  return DDL_FIRST_WORDS.has(word);
 }
 
 /** 前の空白とコメントを除いた最初の語が、DDL の文の始まりの語か */
@@ -118,7 +131,7 @@ function startsWithDdlWord(sql: string): boolean {
   let i = 0;
   while (i < sql.length) {
     const ch = sql[i]!;
-    if (/\s/.test(ch)) {
+    if (isSqlSpace(ch) || (i === 0 && ch === '\ufeff')) {
       i += 1;
     } else if (ch === '#' || (ch === '-' && sql[i + 1] === '-' && /\s/.test(sql[i + 2] ?? ' '))) {
       const end = sql.indexOf('\n', i);
@@ -139,18 +152,28 @@ function startsWithDdlWord(sql: string): boolean {
 
 /**
  * DDL の SQL を解析する。読めない書き方があれば DdlSyntaxError を投げる。
- * DDL でない文と、対応していない DDL の文は skipped に入れる。対応している文が 1 つも無ければエラーにする
+ * DDL でない文と、対応していない DDL の文は skipped に入れる。対応している文が 1 つも無ければエラーにする。
+ * USE は、あとの文でデータベース名を書かなかった表が、どのデータベースの表かを決めるのに使う
  */
 export function parseDdl(sql: string): DdlScript {
   const { tokens, notes } = lexDdl(sql);
   const statements: DdlStatement[] = [];
   const skipped: DdlSkippedStatement[] = [];
   const allNotes: DdlNote[] = [...notes];
+  let database: string | undefined;
   for (const statementTokens of splitStatements(sql, tokens)) {
-    const parser = new StatementParser(sql, statementTokens);
-    const result = parser.parseStatement();
+    const used = usedDatabase(statementTokens);
+    if (used !== undefined) {
+      database = used;
+      continue;
+    }
+    const result = parseWithLookalikeHint(sql, statementTokens, database);
     if ('skipped' in result) skipped.push(result.skipped);
-    else statements.push(result.statement);
+    else {
+      statements.push(result.statement);
+      // 今のデータベースを削除すると、データベースを選んでいない状態になる（MySQL 8.4 で確かめた）
+      if (result.statement.kind === 'dropDatabase' && result.statement.name.name === database) database = undefined;
+    }
   }
   if (statements.length === 0) {
     const unsupported = skipped.find((s) => s.unsupportedDdl);
@@ -163,6 +186,39 @@ export function parseDdl(sql: string): DdlScript {
     throw new DdlSyntaxError('解析できる DDL の文がありません', { start: 0, end: 0 });
   }
   return { statements, skipped, notes: allNotes };
+}
+
+/** 「USE データベース名」の文なら、そのデータベース名 */
+function usedDatabase(tokens: readonly DdlToken[]): string | undefined {
+  const [first, name] = tokens;
+  if (tokens.length !== 2 || first!.kind !== 'word' || first!.upper !== 'USE') return undefined;
+  return name!.kind === 'word' || name!.kind === 'quoted' ? name!.value : undefined;
+}
+
+/**
+ * 1 つの文を解析する。読めなかった位置までに、全角の空白や記号など、区切りに見えて区切りにならない文字があれば、
+ * それを原因として案内する（SELECT の解析と同じ）
+ */
+function parseWithLookalikeHint(sql: string, tokens: readonly DdlToken[], database: string | undefined): StatementResult {
+  const start = tokens[0]!.start;
+  const lookalike = (end: number): DdlSyntaxError | null => {
+    // 先頭の BOM は読み飛ばすので数えない。文字列とコメントの中は伏せる
+    const index = separatorLookalikeIndex(maskNonCode(sql.slice(start, end)));
+    if (index < 0) return null;
+    const at = start + index;
+    const { message, span } = separatorLookalikeMessage(sql[at]!, at, ddlLineColumn(sql, at));
+    return new DdlSyntaxError(message, span);
+  };
+  try {
+    const result = new StatementParser(sql, tokens, database).parseStatement();
+    // 「CREATE TABLE　t」は TABLE　t が 1 つの語になり、対応していない文に見える
+    const cause = 'skipped' in result && startsAsDdl(tokens[0]!) ? lookalike(tokens[Math.min(2, tokens.length - 1)]!.end) : null;
+    if (cause) throw cause;
+    return result;
+  } catch (error) {
+    if (!(error instanceof DdlSyntaxError)) throw error;
+    throw lookalike(Math.max(error.span.start + 1, error.span.end)) ?? error;
+  }
 }
 
 /**
@@ -193,6 +249,11 @@ function splitStatements(sql: string, tokens: readonly DdlToken[]): DdlToken[][]
       }
     }
     if (delimiter !== ';') {
+      // 文字列とバッククォートの名前の中の文字は、区切りにならない
+      if (token.kind === 'string' || token.kind === 'quoted') {
+        current.push(token);
+        continue;
+      }
       if (nextDelimiter < token.start) {
         const found = sql.indexOf(delimiter, token.start);
         nextDelimiter = found < 0 ? sql.length : found;
@@ -415,12 +476,22 @@ const QUERY_START_WORDS = new Set(['SELECT', 'WITH', 'TABLE', 'VALUES']);
 
 type StatementResult = { statement: DdlStatement } | { skipped: DdlSkippedStatement };
 
+/** ALGORITHM と LOCK に書ける値（15.1.9 ALTER TABLE）。ほかの値は ERROR 1800 と 1801 になる（MySQL 8.4 で確かめた） */
+const ONLINE_OPTION_VALUES: Record<'ALGORITHM' | 'LOCK', string[]> = {
+  ALGORITHM: ['DEFAULT', 'INSTANT', 'INPLACE', 'COPY'],
+  LOCK: ['DEFAULT', 'NONE', 'SHARED', 'EXCLUSIVE'],
+};
+
 class StatementParser {
   private pos = 0;
+  /** 外部キーの参照先にデータベース名を書かなかったときのデータベース（子の表のデータベース。MySQL 8.4 で確かめた） */
+  private referenceDatabase: string | undefined;
 
   constructor(
     private readonly sql: string,
     private readonly tokens: readonly DdlToken[],
+    /** 前の USE で選んだデータベース */
+    private readonly database: string | undefined,
   ) {}
 
   // --- 文 ---
@@ -505,6 +576,7 @@ class StatementParser {
     this.expectWord('TABLE');
     const ifNotExists = this.acceptWords('IF', 'NOT', 'EXISTS');
     const table = this.qualifiedName();
+    this.referenceDatabase = table.schema ?? table.defaultSchema;
     const result: DdlCreateTable = {
       kind: 'createTable',
       sourceSpan: this.spanFrom(start, this.tokens.length - 1),
@@ -763,7 +835,8 @@ class StatementParser {
     if (spec!.numeric) {
       for (;;) {
         if (this.acceptWord('UNSIGNED')) type.unsigned = true;
-        else if (this.acceptWord('SIGNED')) type.unsigned = false;
+        // SIGNED は読むだけ。UNSIGNED と一緒に書くと UNSIGNED のままになる（MySQL 8.4 で確かめた）
+        else if (this.acceptWord('SIGNED')) continue;
         else if (this.acceptWord('ZEROFILL')) {
           // ZEROFILL を書くと UNSIGNED にもなる（13.1.6 Numeric Data Type Attributes）
           type.zerofill = true;
@@ -778,11 +851,11 @@ class StatementParser {
       // NCHAR・NVARCHAR・NATIONAL の型は文字セットが utf8mb3 と決まっているので、文字セットを書けない（MySQL 8.4.13 で確かめた）
       let binary = !!this.acceptWord('BINARY');
       if (/^(NATIONAL|NCHAR|NVARCHAR)/.test(name)) {
-        if (['CHARACTER', 'CHARSET', 'ASCII', 'UNICODE', 'BYTE'].some((word) => this.isWord(word))) {
+        if (['CHARACTER', 'CHAR', 'CHARSET', 'ASCII', 'UNICODE', 'BYTE'].some((word) => this.isWord(word))) {
           this.fail(this.peek(), `${name} の文字セットは utf8mb3 と決まっているので、文字セットを書けません`);
         }
         if (!binary && this.acceptWord('BINARY')) binary = true;
-      } else if (this.acceptWords('CHARACTER', 'SET') || this.acceptWord('CHARSET')) type.charset = this.charsetName();
+      } else if (this.acceptCharset()) type.charset = this.charsetName();
       else if (this.acceptWord('ASCII')) type.charset = 'latin1';
       else if (this.acceptWord('UNICODE')) type.charset = 'ucs2';
       else if (this.acceptWord('BYTE')) type.charset = 'binary';
@@ -790,7 +863,7 @@ class StatementParser {
       if (binary) type.binary = true;
     }
     type.sourceSpan = this.spanFrom(start, this.pos - 1);
-    type.text = this.textBetween(type.sourceSpan.start, type.sourceSpan.end).replace(/\s+/g, ' ');
+    type.text = this.compactText(start, this.pos);
     return type;
   }
 
@@ -813,8 +886,8 @@ class StatementParser {
       this.next();
       return this.literalFrom(start);
     }
-    // 文字セットの指定（_utf8mb4'x'）
-    if (token!.kind === 'word' && token!.text.startsWith('_') && this.peek(1)?.kind === 'string') this.next();
+    // 文字セットの指定（_utf8mb4'x'、_utf8mb4 X'41'）
+    if (token!.kind === 'word' && token!.text.startsWith('_') && ['string', 'hex', 'bit'].includes(this.peek(1)?.kind ?? '')) this.next();
     if (this.isPunct('-') || this.isPunct('+')) this.next();
     const value = this.peek();
     if (!value || !['string', 'number', 'hex', 'bit'].includes(value.kind)) this.fail(value);
@@ -966,7 +1039,7 @@ class StatementParser {
   private reference(): DdlReference {
     const start = this.pos;
     this.expectWord('REFERENCES');
-    const table = this.qualifiedName();
+    const table = this.qualifiedName(this.referenceDatabase);
     const reference: DdlReference = { table, columns: [], sourceSpan: this.spanFrom(start, start) };
     if (this.isPunct('(')) reference.columns = this.columnList();
     if (this.acceptWord('MATCH')) reference.match = this.expectWord('FULL', 'PARTIAL', 'SIMPLE').upper;
@@ -1030,7 +1103,7 @@ class StatementParser {
   private tableOptionKey(): string | null {
     const saved = this.pos;
     const hasDefault = !!this.acceptWord('DEFAULT');
-    if (this.acceptWords('CHARACTER', 'SET') || this.acceptWord('CHARSET')) return 'CHARACTER SET';
+    if (this.acceptCharset()) return 'CHARACTER SET';
     if (this.acceptWord('COLLATE')) return 'COLLATE';
     if (this.acceptWord('ENCRYPTION')) return 'ENCRYPTION';
     if (hasDefault) {
@@ -1142,17 +1215,26 @@ class StatementParser {
     else if (method === 'KEY' && this.isPunct('(') && this.peek(1)?.kind === 'punct' && this.peek(1)!.text === ')') this.pos += 2;
     else this.parenthesized();
     let depth = 0;
+    let hasDefinitions = false;
     while (!this.atEnd()) {
       const token = this.peek()!;
-      if (depth === 0 && this.pos > start && token.kind === 'word' && ['IGNORE', 'REPLACE', 'AS', 'SELECT', 'WITH'].includes(token.upper)) break;
+      if (depth === 0 && token.kind === 'word' && (['IGNORE', 'REPLACE', 'AS'].includes(token.upper) || QUERY_START_WORDS.has(token.upper))) break;
+      if (depth === 0 && token.kind === 'punct' && token.text === '(') {
+        // 括弧で囲んだ問い合わせを書けるのは、パーティションの定義の一覧の後ろだけ。
+        // 「PARTITIONS 2 (SELECT …)」は、括弧を定義の一覧として読むので、構文の誤りになる（MySQL 8.4 で確かめた）
+        if (this.isQueryStart(0)) {
+          if (!hasDefinitions) this.fail(this.peek(1));
+          break;
+        }
+        hasDefinitions = true;
+      }
       // パーティションの指定の後ろに「,」で続けて書けるものは無い（ALTER TABLE の ADD なども続けられない）
       if (depth === 0 && token.kind === 'punct' && token.text === ',') this.fail();
       if (token.kind === 'punct' && token.text === '(') depth += 1;
       if (token.kind === 'punct' && token.text === ')') depth -= 1;
       this.next();
     }
-    const span = this.spanFrom(start, this.pos - 1);
-    return { text: this.textBetween(span.start, span.end).replace(/\s+/g, ' '), sourceSpan: span };
+    return { text: this.compactText(start, this.pos), sourceSpan: this.spanFrom(start, this.pos - 1) };
   }
 
   // --- ALTER TABLE ---
@@ -1162,6 +1244,7 @@ class StatementParser {
     this.expectWord('ALTER');
     this.expectWord('TABLE');
     const table = this.qualifiedName();
+    this.referenceDatabase = table.schema ?? table.defaultSchema;
     const actions: DdlAlterAction[] = [];
     if (!this.atEnd()) {
       for (;;) {
@@ -1214,12 +1297,11 @@ class StatementParser {
       this.expectEnd();
     }
     this.pos = this.tokens.length;
-    const span = this.spanFrom(start, this.pos - 1);
     return {
       kind: 'partition',
       operation: operation.label,
-      text: this.textBetween(span.start, span.end).replace(/\s+/g, ' '),
-      sourceSpan: span,
+      text: this.compactText(start, this.pos),
+      sourceSpan: this.spanFrom(start, this.pos - 1),
     };
   }
 
@@ -1308,12 +1390,12 @@ class StatementParser {
         const newName = this.identifier();
         return [{ kind: 'renameIndex', oldName, newName, sourceSpan: span() }];
       }
-      this.acceptWord('TO', 'AS');
+      if (!this.acceptWord('TO', 'AS')) this.acceptPunct('=');
       const newName = this.qualifiedName();
       return [{ kind: 'renameTable', newName, sourceSpan: span() }];
     }
     if (this.acceptWords('CONVERT', 'TO')) {
-      if (!this.acceptWords('CHARACTER', 'SET')) this.expectWord('CHARSET');
+      if (!this.acceptCharset()) this.fail();
       const charset = this.acceptWord('DEFAULT') ? 'DEFAULT' : this.charsetName();
       const collate = this.acceptWord('COLLATE') ? this.charsetName() : undefined;
       return [{ kind: 'convertCharset', charset, ...(collate ? { collate } : {}), sourceSpan: span() }];
@@ -1330,12 +1412,11 @@ class StatementParser {
     }
     if (this.acceptWord('FORCE')) return [{ kind: 'force', sourceSpan: span() }];
     if (this.acceptWords('ORDER', 'BY')) {
-      const columns: string[] = [];
+      const columns: { name: string; order?: 'ASC' | 'DESC' }[] = [];
       do {
-        let column = this.identifier().name;
+        const { name } = this.identifier();
         const order = this.acceptWord('ASC', 'DESC');
-        if (order) column += ` ${order.upper}`;
-        columns.push(column);
+        columns.push({ name, ...(order ? { order: order.upper as 'ASC' | 'DESC' } : {}) });
       } while (this.acceptPunct(','));
       return [{ kind: 'orderBy', columns, sourceSpan: span() }];
     }
@@ -1345,11 +1426,9 @@ class StatementParser {
       return [{ kind: 'validation', withValidation, sourceSpan: span() }];
     }
     if (this.isWord('ALGORITHM', 'LOCK')) {
-      const kind = this.next()!.upper === 'ALGORITHM' ? 'algorithm' : 'lock';
-      this.acceptPunct('=');
-      const value = this.next();
-      if (!value || value.kind !== 'word') this.fail(value);
-      return [{ kind, value: value!.upper, sourceSpan: span() }];
+      const key = this.next()!.upper as 'ALGORITHM' | 'LOCK';
+      const value = this.onlineOptionValue(key);
+      return [{ kind: key === 'ALGORITHM' ? 'algorithm' : 'lock', value, sourceSpan: span() }];
     }
     const options = this.tableOptions();
     if (options.length > 0) return [{ kind: 'tableOptions', options, sourceSpan: span() }];
@@ -1426,14 +1505,22 @@ class StatementParser {
     const seen = new Set<string>();
     while (this.isWord('ALGORITHM', 'LOCK')) {
       if (seen.has(this.peek()!.upper)) this.fail();
-      const key = this.next()!.upper;
+      const key = this.next()!.upper as 'ALGORITHM' | 'LOCK';
       seen.add(key);
-      this.acceptPunct('=');
-      const value = this.next();
-      if (!value || value.kind !== 'word') this.fail(value);
-      options.push(`${key}=${value!.upper}`);
+      options.push(`${key}=${this.onlineOptionValue(key)}`);
     }
     return options;
+  }
+
+  /** ALGORITHM と LOCK の後ろの [=] 値 */
+  private onlineOptionValue(key: 'ALGORITHM' | 'LOCK'): string {
+    this.acceptPunct('=');
+    const token = this.peek();
+    if (token?.kind !== 'word') this.fail(token);
+    const values = ONLINE_OPTION_VALUES[key];
+    if (!values.includes(token!.upper)) this.fail(token, `${key} に書けるのは ${values.join('・')} です`);
+    this.next();
+    return token!.upper;
   }
 
   private dropIndex(): DdlDropIndex {
@@ -1499,7 +1586,7 @@ class StatementParser {
       const optionStart = this.pos;
       this.acceptWord('DEFAULT');
       let key: string;
-      if (this.acceptWords('CHARACTER', 'SET') || this.acceptWord('CHARSET')) key = 'CHARACTER SET';
+      if (this.acceptCharset()) key = 'CHARACTER SET';
       else if (this.acceptWord('COLLATE')) key = 'COLLATE';
       else if (this.acceptWord('ENCRYPTION')) key = 'ENCRYPTION';
       else {
@@ -1554,7 +1641,7 @@ class StatementParser {
   }
 
   /** db.tbl か tbl。「.」の後ろの名前は予約語でもよい */
-  private qualifiedName(): DdlName {
+  private qualifiedName(database = this.database): DdlName {
     const first = this.identifier();
     // 「db . tbl」のように空白を挟んでもよい
     if (this.isPunct('.')) {
@@ -1568,7 +1655,12 @@ class StatementParser {
         sourceSpan: { start: first.sourceSpan.start, end: token!.end },
       };
     }
-    return { name: first.name, sourceSpan: first.sourceSpan };
+    return { ...(database !== undefined ? { defaultSchema: database } : {}), name: first.name, sourceSpan: first.sourceSpan };
+  }
+
+  /** 文字セットを書く語（CHARACTER SET・CHAR SET・CHARSET）があれば読む */
+  private acceptCharset(): boolean {
+    return this.acceptWords('CHARACTER', 'SET') || this.acceptWords('CHAR', 'SET') || this.acceptWord('CHARSET') !== null;
   }
 
   /** 文字セット・照合順序の名前（名前でも文字列でも書ける。binary は予約語ではない） */
@@ -1605,6 +1697,7 @@ class StatementParser {
   /** (…) の中身を、書いたとおりの文字列で取る */
   private parenthesized(): { text: string; sourceSpan: SourceSpan } {
     const open = this.expectPunct('(');
+    const from = this.pos;
     let depth = 1;
     while (depth > 0) {
       const token = this.next();
@@ -1615,7 +1708,7 @@ class StatementParser {
     const close = this.tokens[this.pos - 1]!;
     if (close.start === open.end) this.fail(close);
     return {
-      text: this.textBetween(open.end, close.start).trim().replace(/\s+/g, ' '),
+      text: this.compactText(from, this.pos - 1),
       sourceSpan: { start: open.start, end: close.end },
     };
   }
@@ -1727,6 +1820,17 @@ class StatementParser {
 
   private textBetween(start: number, end: number): string {
     return this.sql.slice(start, end);
+  }
+
+  /**
+   * from 番目から to 番目の手前までの字句を、表示用の 1 行の文字列にする。字句の間の空白とコメントは 1 つの空白にまとめ、
+   * 文字列とバッククォートの名前の中は書いたとおりに残す
+   */
+  private compactText(from: number, to: number): string {
+    return this.tokens
+      .slice(from, to)
+      .map((token, i, all) => (i > 0 && all[i - 1]!.end < token.start ? ' ' : '') + token.text)
+      .join('');
   }
 
   /**

@@ -16,6 +16,7 @@ import {
   type ExprText,
 } from './expr-text';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
+import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
 import {
   findMisboundLogicalOperator,
   fixLogicalOperatorPrecedence,
@@ -2551,16 +2552,6 @@ function reservedAliasSpan(sql: string, message: string): SourceSpan | undefined
   return { start, end: start + match[1]!.length };
 }
 
-/** 全角の空白と、半角に対応する全角の記号（，（）＝ など）。英数字の全角（ａ、１）は名前に使えるので含めない */
-const FULL_WIDTH_SEPARATOR_RE = /[　！-／：-＠［-｀｛-～]/;
-/**
- * SQL の区切りにならない、半角の空白に見える文字。Web ページや文書からのコピーで混ざる（NBSP など）。
- * MySQL は U+0080〜U+FFFF を名前の文字として読むので、NBSP などは前後の語とつながる。
- * 幅の無い文字（U+200B）と BOM（U+FEFF）は名前の文字にも空白にもならず、MySQL は構文エラーにする（本物の MySQL 8.0 で確かめた）。
- * 全角の空白（U+3000）は FULL_WIDTH_SEPARATOR_RE が先に扱う
- */
-const INVISIBLE_SPACE_RE = /[   -​  ﻿]/;
-
 /**
  * パーサーのエラー位置より手前にある、本当の原因と考えられる所。
  * - 閉じていない文字列・バッククォート・コメント。パーサーは SQL の末尾を指し、「途中で終わっています」のエラーになる
@@ -2591,10 +2582,7 @@ function likelySyntaxErrorCause(
     }
   }
   const masked = maskNonCode(sql);
-  const checked = masked.slice(0, errorStart + 1);
-  const fullWidthIndex = checked.search(FULL_WIDTH_SEPARATOR_RE);
-  const invisibleIndex = checked.search(INVISIBLE_SPACE_RE);
-  const index = fullWidthIndex < 0 ? invisibleIndex : invisibleIndex < 0 ? fullWidthIndex : Math.min(fullWidthIndex, invisibleIndex);
+  const index = separatorLookalikeIndex(masked.slice(0, errorStart + 1));
   if (index < 0) {
     return (
       missingSelectItemCause(sql, masked, errorStart) ??
@@ -2603,20 +2591,8 @@ function likelySyntaxErrorCause(
       unbalancedParenCause(sql, masked, errorStart, endedEarly)
     );
   }
-  const ch = masked[index]!;
   const at = lineColumnAt(sql, index);
-  if (INVISIBLE_SPACE_RE.test(ch)) {
-    const code = `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
-    return {
-      message: `${at.line} 行 ${at.column} 列に、空白のように見えても SQL の区切りにならない文字（${code}）があります。半角の空白に置き換えるか、取り除いてください`,
-      span: { start: index, end: index + 1 },
-    };
-  }
-  const message =
-    ch === '　'
-      ? `${at.line} 行 ${at.column} 列に全角の空白があります。全角の空白は区切りにならず、前後の語とつながった名前として読まれます。半角の空白にしてください`
-      : `${at.line} 行 ${at.column} 列の「${ch}」は全角の文字です。SQL の記号は半角（「${String.fromCharCode(ch.charCodeAt(0) - 0xfee0)}」）で書いてください`;
-  return { message, span: { start: index, end: index + 1 } };
+  return separatorLookalikeMessage(masked[index]!, index, `${at.line} 行 ${at.column} 列`);
 }
 
 /**

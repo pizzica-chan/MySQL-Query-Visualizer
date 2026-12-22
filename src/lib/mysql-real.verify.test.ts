@@ -24,7 +24,8 @@ import { parseMySqlQuery } from './parser';
  * 開発のときだけ使う（npm run check:mysql）。Docker の MySQL 8.4 を起動し、その中の mysql クライアントで実行する。
  * 配布物は外部と通信しない。この確認は配布物に入らない
  */
-const CONTAINER = 'query-visualizer-mysql84';
+// どのテストも同じ名前のデータベースを作り直すので、-t で分けて同時に実行するときは、MYSQL_CHECK_CONTAINER で別のコンテナを使う
+const CONTAINER = process.env.MYSQL_CHECK_CONTAINER ?? 'query-visualizer-mysql84';
 // npm run check:mysql で実行したときだけ動かす（npm test では飛ばす）
 const enabled = process.env.npm_lifecycle_event === 'check:mysql' || process.env.MYSQL_CHECK === '1';
 
@@ -184,7 +185,8 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     const mismatched = statements.filter(({ name }) => {
       if (name.endsWith(': 準備') || name === '後片付け') return errors.has(name);
       const error = errors.get(name);
-      return name.startsWith('誤り ') ? error?.split(':')[0] !== '1064' : error !== undefined;
+      const invalid = /^誤り (\d+):/.exec(name);
+      return invalid ? error?.split(':')[0] !== (DDL_INVALID_SAMPLES[Number(invalid[1])]!.code ?? '1064') : error !== undefined;
     });
     expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
   }, 600_000);
@@ -272,7 +274,7 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     // 整数の表示幅（INT(11) の 11）は MySQL 8.4 では残らないが、書いたとおりに見せて、添える型は出さない。ZEROFILL は UNSIGNED も付く
     const normalize = (text: string) => text.replace(/ (?:unsigned )?zerofill$/, '').replace(/^((?:tiny|small|medium|big)?int)\(\d+\)$/, '$1');
     expect(actual.map(normalize)).toEqual(expected.map(normalize));
-  });
+  }, 600_000);
 
   it('文字セットを書かない列の索引と 1 行の大きさは、データベースの既定の文字セットで決まる', () => {
     ensureMySql();
@@ -287,7 +289,7 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     // 1 行の大きさも同じ（ERROR 1118）
     expect(run('', 'CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400))')).toContain('ERROR 1118');
     expect(run(' CHARACTER SET latin1', 'CREATE TABLE z (a VARCHAR(16000), b VARCHAR(400))')).not.toContain('ERROR');
-  });
+  }, 600_000);
 
   it('innodb_strict_mode で変わる表のオプションは、ON ならそのエラーになり、OFF なら実行できる', () => {
     ensureMySql();
@@ -303,7 +305,7 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
       return strict.includes(`ERROR ${code}`) && !relaxed.includes('ERROR') ? [] : [`${sql}\n    ON: ${strict}\n    OFF: ${relaxed}`];
     });
     expect(mismatched).toEqual([]);
-  });
+  }, 600_000);
 
   it('その月に無い日の既定値は、どちらの sql_mode でもエラーになり、ALLOW_INVALID_DATES を入れると作れる', () => {
     ensureMySql();
@@ -316,7 +318,7 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
       (sql) => !run('', sql).includes('ERROR 1067') || !run("SET sql_mode = ''; ", sql).includes('ERROR 1067') || run("SET sql_mode = 'ALLOW_INVALID_DATES'; ", sql).includes('ERROR'),
     );
     expect(mismatched).toEqual([]);
-  });
+  }, 600_000);
 
   it('DDL の見本は、このツールでも実行できるものと誤りのものに分かれる', () => {
     for (const { sql } of DDL_VALID_SAMPLES) expect(() => parseDdl(sql)).not.toThrow();
