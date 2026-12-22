@@ -1194,8 +1194,7 @@ class StatementParser {
 
   /**
    * PARTITION BY … を、書いたとおりの文字列で取る。続く問い合わせの前で止まる。
-   * 区切り方（[LINEAR] HASH (式)・[LINEAR] KEY [ALGORITHM = n] (列)・RANGE / LIST の (式) か COLUMNS (列)）だけを確かめ、
-   * 後ろのパーティションの定義は確かめない
+   * 構文は 15.1.20 CREATE TABLE の partition_options。式の中は確かめない
    */
   private partitionClause(): { text: string; sourceSpan: SourceSpan } {
     const start = this.pos;
@@ -1214,27 +1213,96 @@ class StatementParser {
     if ((method === 'RANGE' || method === 'LIST') && this.acceptWord('COLUMNS')) this.parenthesized();
     else if (method === 'KEY' && this.isPunct('(') && this.peek(1)?.kind === 'punct' && this.peek(1)!.text === ')') this.pos += 2;
     else this.parenthesized();
-    let depth = 0;
-    let hasDefinitions = false;
-    while (!this.atEnd()) {
-      const token = this.peek()!;
-      if (depth === 0 && token.kind === 'word' && (['IGNORE', 'REPLACE', 'AS'].includes(token.upper) || QUERY_START_WORDS.has(token.upper))) break;
-      if (depth === 0 && token.kind === 'punct' && token.text === '(') {
-        // 括弧で囲んだ問い合わせを書けるのは、パーティションの定義の一覧の後ろだけ。
-        // 「PARTITIONS 2 (SELECT …)」は、括弧を定義の一覧として読むので、構文の誤りになる（MySQL 8.4 で確かめた）
-        if (this.isQueryStart(0)) {
-          if (!hasDefinitions) this.fail(this.peek(1));
-          break;
-        }
-        hasDefinitions = true;
+    if (this.acceptWord('PARTITIONS')) this.partitionNumber();
+    if (this.acceptWord('SUBPARTITION')) {
+      this.expectWord('BY');
+      this.acceptWord('LINEAR');
+      // SUBPARTITION BY KEY は、PARTITION BY KEY と違って KEY () と書けない
+      const subMethod = this.expectWord('HASH', 'KEY').upper;
+      if (subMethod === 'KEY' && this.acceptWord('ALGORITHM')) {
+        this.expectPunct('=');
+        this.expectKind('number');
       }
-      // パーティションの指定の後ろに「,」で続けて書けるものは無い（ALTER TABLE の ADD なども続けられない）
-      if (depth === 0 && token.kind === 'punct' && token.text === ',') this.fail();
-      if (token.kind === 'punct' && token.text === '(') depth += 1;
-      if (token.kind === 'punct' && token.text === ')') depth -= 1;
-      this.next();
+      this.parenthesized();
+      if (this.acceptWord('SUBPARTITIONS')) this.partitionNumber();
     }
+    if (this.isPunct('(')) this.partitionDefinitions();
     return { text: this.compactText(start, this.pos), sourceSpan: this.spanFrom(start, this.pos - 1) };
+  }
+
+  /** パーティションの数や行の数。0x1 とも書ける（MySQL 8.4 で確かめた） */
+  private partitionNumber(): DdlToken {
+    const token = this.peek();
+    if (token?.kind !== 'hex' && !(token?.kind === 'number' && /^\d+$/.test(token.text))) this.fail(token);
+    this.pos += 1;
+    return token!;
+  }
+
+  /** (PARTITION p0 VALUES …, …) */
+  private partitionDefinitions(): void {
+    this.expectPunct('(');
+    do {
+      this.expectWord('PARTITION');
+      this.identifier();
+      if (this.acceptWord('VALUES')) {
+        if (this.expectWord('LESS', 'IN').upper === 'IN') this.partitionValues();
+        else {
+          this.expectWord('THAN');
+          if (!this.acceptWord('MAXVALUE')) this.partitionValues();
+        }
+      }
+      this.partitionOptions();
+      if (this.acceptPunct('(')) {
+        do {
+          this.expectWord('SUBPARTITION');
+          this.identifier();
+          this.partitionOptions();
+        } while (this.acceptPunct(','));
+        this.expectPunct(')');
+      }
+    } while (this.acceptPunct(','));
+    this.expectPunct(')');
+  }
+
+  /** VALUES の後ろの値の並び。値を 1 つも書かない括弧、余分なカンマ、DEFAULT は書けない */
+  private partitionValues(): void {
+    const from = this.pos + 1;
+    this.parenthesized();
+    const close = this.pos - 1;
+    let depth = 0;
+    let empty = true;
+    for (let i = from; i <= close; i += 1) {
+      const token = this.tokens[i]!;
+      const punct = token.kind === 'punct' ? token.text : undefined;
+      if (depth === 0 && (i === close || punct === ',')) {
+        if (empty) this.fail(token);
+        empty = true;
+        continue;
+      }
+      if (depth === 0 && token.kind === 'word' && token.upper === 'DEFAULT') this.fail(token);
+      if (punct === '(') depth += 1;
+      if (punct === ')') depth -= 1;
+      empty = false;
+    }
+  }
+
+  /** パーティションとサブパーティションの定義に書く ENGINE・COMMENT など。同じものを 2 回書いてもよい */
+  private partitionOptions(): void {
+    for (;;) {
+      if (this.isWord('STORAGE') && this.isWordAt(1, 'ENGINE')) this.pos += 1;
+      if (this.acceptWord('ENGINE', 'TABLESPACE')) {
+        const engine = this.tokens[this.pos - 1]!.upper === 'ENGINE';
+        this.acceptPunct('=');
+        if (engine && this.peek()?.kind === 'string') this.pos += 1;
+        else this.identifier();
+      } else if (this.acceptWord('MAX_ROWS', 'MIN_ROWS', 'NODEGROUP')) {
+        this.acceptPunct('=');
+        this.partitionNumber();
+      } else if (this.acceptWord('COMMENT') || this.acceptWords('DATA', 'DIRECTORY') || this.acceptWords('INDEX', 'DIRECTORY')) {
+        this.acceptPunct('=');
+        this.stringValue();
+      } else return;
+    }
   }
 
   // --- ALTER TABLE ---
@@ -1284,25 +1352,83 @@ class StatementParser {
     return PARTITION_OPERATIONS.find((op) => op.words.every((w, i) => this.isWordAt(i, w)));
   }
 
-  /** パーティションを操作する指定なら、文の終わりまでを読む */
+  /** パーティションを操作する指定なら、文の終わりまで読む */
   private partitionOperation(): Extract<DdlAlterAction, { kind: 'partition' }> | null {
     const operation = this.peekPartitionOperation();
     if (!operation) return null;
     const start = this.pos;
-    if (operation.label === 'PARTITION BY') {
-      this.partitionClause();
-      this.expectEnd();
-    } else if (operation.label === 'REMOVE PARTITIONING') {
-      this.pos += 2;
-      this.expectEnd();
-    }
-    this.pos = this.tokens.length;
+    if (operation.label === 'PARTITION BY') this.partitionClause();
+    else this.pos += operation.words.length;
+    const details = operation.label === 'PARTITION BY' ? {} : this.partitionOperationDetails(operation.label);
+    this.expectEnd();
     return {
       kind: 'partition',
       operation: operation.label,
       text: this.compactText(start, this.pos),
       sourceSpan: this.spanFrom(start, this.pos - 1),
+      ...details,
     };
+  }
+
+  /** パーティションの操作の語の後ろを読む（15.1.9.1 ALTER TABLE Partition Operations。書ける語は MySQL 8.4 で確かめた） */
+  private partitionOperationDetails(label: string): Pick<Extract<DdlAlterAction, { kind: 'partition' }>, 'names' | 'count' | 'noBinlog' | 'withTable'> {
+    const noBinlog =
+      ['ADD', 'COALESCE', 'REORGANIZE', 'ANALYZE', 'OPTIMIZE', 'REPAIR', 'REBUILD'].includes(label.split(' ')[0]!) &&
+      this.acceptWord('NO_WRITE_TO_BINLOG', 'LOCAL') !== null;
+    const binlog = noBinlog ? { noBinlog } : {};
+    const names = () => {
+      const list: string[] = [];
+      do list.push(this.identifier().name);
+      while (this.acceptPunct(','));
+      return list;
+    };
+    const namesOrAll = () => (this.acceptWord('ALL') ? {} : { names: names() });
+    switch (label) {
+      case 'REMOVE PARTITIONING':
+        return {};
+      case 'ADD PARTITION':
+        if (this.atEnd()) return binlog;
+        if (this.acceptWord('PARTITIONS')) return { ...binlog, count: BigInt(this.partitionNumber().text) };
+        this.partitionDefinitions();
+        return binlog;
+      case 'COALESCE PARTITION':
+        return { ...binlog, count: BigInt(this.partitionNumber().text) };
+      case 'DROP PARTITION':
+        return { names: names() };
+      case 'REORGANIZE PARTITION': {
+        if (this.atEnd()) return binlog;
+        const list = names();
+        this.expectWord('INTO');
+        this.partitionDefinitions();
+        return { ...binlog, names: list };
+      }
+      case 'EXCHANGE PARTITION': {
+        const name = this.identifier().name;
+        this.expectWord('WITH');
+        this.expectWord('TABLE');
+        const withTable = this.qualifiedName();
+        if (this.acceptWord('WITH', 'WITHOUT')) this.expectWord('VALIDATION');
+        return { names: [name], withTable };
+      }
+      case 'DISCARD PARTITION':
+      case 'IMPORT PARTITION': {
+        const list = namesOrAll();
+        this.expectWord('TABLESPACE');
+        return list;
+      }
+      case 'CHECK PARTITION': {
+        const list = namesOrAll();
+        while (this.acceptWord('QUICK', 'FAST', 'MEDIUM', 'EXTENDED', 'CHANGED') || this.acceptWords('FOR', 'UPGRADE'));
+        return list;
+      }
+      case 'REPAIR PARTITION': {
+        const list = namesOrAll();
+        while (this.acceptWord('QUICK', 'EXTENDED', 'USE_FRM'));
+        return list;
+      }
+      default:
+        return namesOrAll();
+    }
   }
 
   private alterAction(): DdlAlterAction[] {

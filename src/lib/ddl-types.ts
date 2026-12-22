@@ -244,7 +244,22 @@ export type DdlAlterAction =
   | { kind: 'validation'; withValidation: boolean; sourceSpan: SourceSpan }
   | { kind: 'algorithm'; value: string; sourceSpan: SourceSpan }
   | { kind: 'lock'; value: string; sourceSpan: SourceSpan }
-  | { kind: 'partition'; operation: string; text: string; sourceSpan: SourceSpan };
+  | {
+      kind: 'partition';
+      /** 操作の語（DROP PARTITION など） */
+      operation: string;
+      /** 書いたとおりの指定 */
+      text: string;
+      /** 操作するパーティションの名前。ALL と書いたときと、名前を書かない操作では無い */
+      names?: string[];
+      /** ADD PARTITION PARTITIONS n と COALESCE PARTITION n の n */
+      count?: bigint;
+      /** NO_WRITE_TO_BINLOG か LOCAL を書いたか */
+      noBinlog?: boolean;
+      /** EXCHANGE PARTITION … WITH TABLE の表 */
+      withTable?: DdlName;
+      sourceSpan: SourceSpan;
+    };
 
 export interface DdlAlterTable {
   kind: 'alterTable';

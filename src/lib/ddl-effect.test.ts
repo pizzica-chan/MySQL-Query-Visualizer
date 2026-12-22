@@ -89,6 +89,10 @@ describe('DDL の作用説明', () => {
       'パーティション p2 のデータファイル（.ibd）を削除します。中の行は読めなくなります。',
     );
     expect(linesOf('ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE t2')[1]).toBe('パーティション p0 の行と、表 t2 の行を入れ替えます。');
+    expect(linesOf('ALTER TABLE t REORGANIZE PARTITION')[1]).toBe(
+      'パーティションを、ストレージエンジンの既定の数（InnoDB では 1 個）に作り直します。行は消えません。',
+    );
+    expect(linesOf('ALTER TABLE t REBUILD PARTITION LOCAL p0')[1]).toBe('パーティション p0 を作り直します。');
     expect(linesOf('ALTER TABLE t COALESCE PARTITION 2')[1]).toBe(
       'パーティションを 2 個減らします。減らしたパーティションの行は、残りのパーティションに移ります。',
     );

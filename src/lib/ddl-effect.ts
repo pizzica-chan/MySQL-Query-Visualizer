@@ -909,7 +909,7 @@ function alterActionLines(action: DdlAlterAction): DdlEffectLine[] {
     case 'lock':
       return [{ text: algorithmLockText(`${action.kind.toUpperCase()}=${action.value}`), tone: 'info', sourceSpan: span }];
     case 'partition':
-      return [partitionLine(action.operation, action.text, span)];
+      return [partitionLine(action)];
   }
 }
 
@@ -988,71 +988,57 @@ function partitionMethodText(text: string): string {
   }
 }
 
-/** 「DROP PARTITION p0, p1」の後ろのパーティションの名前。ALL ならすべてのパーティション */
-function partitionNames(operation: string, text: string): string {
-  const names = text
-    .slice(operation.length)
-    .replace(/\s+TABLESPACE\s*$/i, '')
-    .trim();
-  return /^ALL$/i.test(names) ? 'すべてのパーティション' : spaced(`パーティション ${names}`);
-}
-
-function partitionLine(operation: string, text: string, sourceSpan: SourceSpan): DdlEffectLine {
+function partitionLine(action: Extract<DdlAlterAction, { kind: 'partition' }>): DdlEffectLine {
+  const { operation, text, names, count, withTable, sourceSpan } = action;
+  /** 操作するパーティション。名前を書かずに ALL と書いたら、すべてのパーティション */
+  const target = names ? spaced(`パーティション ${names.join(', ')}`) : 'すべてのパーティション';
   switch (operation) {
     case 'DROP PARTITION':
-      return { text: `${partitionNames(operation, text)}を削除します。中の行もすべて失われます。`, tone: 'danger', sourceSpan };
+      return { text: `${target}を削除します。中の行もすべて失われます。`, tone: 'danger', sourceSpan };
     case 'TRUNCATE PARTITION':
-      return { text: `${partitionNames(operation, text)}の行をすべて削除します。`, tone: 'danger', sourceSpan };
+      return { text: `${target}の行をすべて削除します。`, tone: 'danger', sourceSpan };
     case 'DISCARD PARTITION':
       return {
-        text: `${partitionNames(operation, text)}のデータファイル（.ibd）を削除します。中の行は読めなくなります。`,
+        text: `${target}のデータファイル（.ibd）を削除します。中の行は読めなくなります。`,
         tone: 'danger',
         sourceSpan,
       };
     case 'IMPORT PARTITION':
-      return { text: `${partitionNames(operation, text)}に、データファイル（.ibd）を取り込みます。`, tone: 'info', sourceSpan };
+      return { text: `${target}に、データファイル（.ibd）を取り込みます。`, tone: 'info', sourceSpan };
     case 'REMOVE PARTITIONING':
       return { text: 'パーティションをやめ、行を 1 つの表にまとめます。行は消えません。', tone: 'info', sourceSpan };
-    case 'COALESCE PARTITION': {
-      const count = text.slice(operation.length).trim();
+    case 'COALESCE PARTITION':
       return {
         text: `パーティションを ${count} 個減らします。減らしたパーティションの行は、残りのパーティションに移ります。`,
         tone: 'info',
         sourceSpan,
       };
-    }
-    case 'EXCHANGE PARTITION': {
-      const match = /^EXCHANGE\s+PARTITION\s+(\S+)\s+WITH\s+TABLE\s+(\S+)/i.exec(text);
+    case 'EXCHANGE PARTITION':
       return {
-        text: match
-          ? `パーティション ${match[1]} の行と、表 ${match[2]} の行を入れ替えます。`
-          : `パーティションの行と、別の表の行を入れ替えます（${text}）。`,
+        text: `パーティション ${names![0]} の行と、表 ${tableLabel(withTable!)} の行を入れ替えます。`,
         tone: 'caution',
         sourceSpan,
       };
-    }
     case 'ADD PARTITION':
       return { text: `パーティションを足します（${text}）。`, tone: 'info', sourceSpan };
-    case 'REORGANIZE PARTITION': {
-      const match = /^REORGANIZE\s+PARTITION\s+(.+?)\s+INTO\b/i.exec(text);
+    case 'REORGANIZE PARTITION':
       return {
-        text: match
-          ? `パーティション ${match[1]} を、INTO の後ろに書いたパーティションに分け直します。行は新しいパーティションに移ります（${text}）。`
-          : `パーティションを作り直します（${text}）。`,
-        tone: 'info',
+        text: names
+          ? `${target}を、INTO の後ろに書いたパーティションに分け直します。行は新しいパーティションに移ります（${text}）。`
+          : 'パーティションを、ストレージエンジンの既定の数（InnoDB では 1 個）に作り直します。行は消えません。',
+        tone: names ? 'info' : 'caution',
         sourceSpan,
       };
-    }
     case 'ANALYZE PARTITION':
-      return { text: `${partitionNames(operation, text)}の統計を取り直します。行は変わりません。`, tone: 'info', sourceSpan };
+      return { text: `${target}の統計を取り直します。行は変わりません。`, tone: 'info', sourceSpan };
     case 'CHECK PARTITION':
-      return { text: `${partitionNames(operation, text)}に壊れたところが無いかを調べます。行は変わりません。`, tone: 'info', sourceSpan };
+      return { text: `${target}に壊れたところが無いかを調べます。行は変わりません。`, tone: 'info', sourceSpan };
     case 'OPTIMIZE PARTITION':
-      return { text: `${partitionNames(operation, text)}を作り直して、使っていない領域を詰めます。`, tone: 'info', sourceSpan };
+      return { text: `${target}を作り直して、使っていない領域を詰めます。`, tone: 'info', sourceSpan };
     case 'REBUILD PARTITION':
-      return { text: `${partitionNames(operation, text)}を作り直します。`, tone: 'info', sourceSpan };
+      return { text: `${target}を作り直します。`, tone: 'info', sourceSpan };
     case 'REPAIR PARTITION':
-      return { text: `${partitionNames(operation, text)}の壊れたところを直します。`, tone: 'info', sourceSpan };
+      return { text: `${target}の壊れたところを直します。`, tone: 'info', sourceSpan };
     case 'PARTITION BY':
       return { text: `行を、${partitionMethodText(text)}パーティションに分け直します（${text}）。`, tone: 'info', sourceSpan };
     default:
