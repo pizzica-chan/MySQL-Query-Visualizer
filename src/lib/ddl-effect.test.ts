@@ -199,4 +199,34 @@ describe('型の別名と MySQL が作る型', () => {
   it.each(['INT', 'INT(11)', 'VARCHAR(5)', 'DECIMAL(5,2)', 'REAL', 'TEXT(100)', 'CHAR(3)'])('%s には添えない', (type) => {
     expect(storedOf(type)).toBeUndefined();
   });
+
+
+  it.each(['id SERIAL', 'id BIGINT SERIAL DEFAULT VALUE', 'id INT PRIMARY KEY', 'id INT AUTO_INCREMENT PRIMARY KEY'])(
+    'ADD %s を、NULL になると説明しない',
+    (column) => {
+      const text = linesOf(`ALTER TABLE t ADD ${column}`).join('\n');
+      expect(text).not.toContain('NULL になります');
+      expect(text).toMatch(/主キー|一意索引/);
+      expect(text.includes('自動で連番が入ります')).toBe(column !== 'id INT PRIMARY KEY');
+    },
+  );
+
+  it.each([
+    ['int', 'INT NOT NULL', false],
+    ['INTEGER', 'INT', false],
+    ['INT(11)', 'INT', false],
+    ['DECIMAL', 'DECIMAL(10,0)', false],
+    ['INT', 'INT UNSIGNED', true],
+    ['INT', 'BIGINT', true],
+    ['VARCHAR(10)', 'VARCHAR(20)', true],
+    ["ENUM('a')", "ENUM('A')", true],
+  ])('%s から %s への MODIFY で、型が変わるか: %s', (from, to, changed) => {
+    const text = linesOf(`CREATE TABLE t (a ${from}); ALTER TABLE t MODIFY a ${to}`).join('\n');
+    expect(text.includes('今ある値が新しい型に合わないと')).toBe(changed);
+  });
+
+  it('MODIFY で生成列でなくすと、式がなくなることを伝える', () => {
+    const text = linesOf('CREATE TABLE t (a INT, b INT AS (a + 1) STORED); ALTER TABLE t MODIFY b INT').join('\n');
+    expect(text).toContain('生成列の式 (a + 1)');
+  });
 });

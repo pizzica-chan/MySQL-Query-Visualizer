@@ -654,4 +654,33 @@ ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4;`);
   it.each(DDL_VALID_SAMPLES.map((s) => [s.name, s.sql] as const))('%s を当てても例外にならない', (_name, sql) => {
     expect(() => schemaOf(sql)).not.toThrow();
   });
+
+  it('USE で切り替えたデータベースの同じ名前の表を、別の表として扱う', () => {
+    const { schema } = schemaOf('USE a; DROP TABLE IF EXISTS t; CREATE TABLE t (id INT); USE b; DROP TABLE IF EXISTS t; CREATE TABLE t (id INT, x INT); ALTER TABLE t ADD y INT');
+    expect(schema.tables.map((state) => [columnsOf(state), state.droppedBy])).toEqual([[['id'], undefined], [['id', 'x', 'y'], undefined]]);
+  });
+
+  it('DROP DATABASE は、そのデータベースの表を削除したものとして扱い、一時表とほかのデータベースの表は残す', () => {
+    const { schema } = schemaOf('USE d; CREATE TABLE t (a INT); CREATE TEMPORARY TABLE tmp (a INT); CREATE TABLE e.t (a INT); DROP DATABASE d');
+    expect(schema.tables.map((state) => state.droppedBy !== undefined)).toEqual([true, false, false]);
+  });
+
+  it('ほかのデータベースの表の外部キーが参照する表があると、DROP DATABASE に ERROR 3730 の注意を出す', () => {
+    const { script, schema } = schemaOf('CREATE TABLE d.p (id INT PRIMARY KEY); CREATE TABLE e.c (x INT, FOREIGN KEY (x) REFERENCES d.p (id)); DROP DATABASE d');
+    const problems = schema.problems.get(script.statements[2]!) ?? [];
+    expect(problems.map((p) => [p.fails, p.message.includes('ERROR 3730')])).toEqual([[false, true]]);
+  });
+
+  it.each([
+    ['CREATE TABLE t (a VARCHAR(800)); CREATE INDEX i ON t (a)', 'ERROR 1071'],
+    [`CREATE TABLE t (a INT); CREATE INDEX i ON t (a) COMMENT '${'x'.repeat(1025)}'`, 'ERROR 1688'],
+  ])('CREATE INDEX でも、ALTER TABLE の ADD INDEX と同じ注意を出す（%#）', (sql, code) => {
+    const warningsOf = (text: string) => {
+      const { script, schema } = schemaOf(text);
+      return (schema.problems.get(script.statements[1]!) ?? []).map((p) => p.message);
+    };
+    const warnings = warningsOf(sql);
+    expect(warnings.join('\n')).toContain(code);
+    expect(warnings).toEqual(warningsOf(sql.replace('CREATE INDEX i ON t', 'ALTER TABLE t ADD INDEX i')));
+  });
 });

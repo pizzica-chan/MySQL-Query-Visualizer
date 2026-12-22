@@ -108,4 +108,16 @@ describe('App — DDL の解析', () => {
     renderWith({ mode: 'compare', sqlA: 'CREATE TABLE t (a INT)', sqlB: 'SELECT 1' });
     expect(host.textContent).toContain('SQL 前後比較では DDL（CREATE TABLE など）を比べられません');
   });
+
+  it('列の名前の大文字と小文字が違っても、主キー・一意索引・外部キーの印と NOT NULL を出す', () => {
+    renderWith({
+      mode: 'analyze',
+      sql: 'CREATE TABLE t (ID INT, Mail INT, Pid INT, n SERIAL, PRIMARY KEY (id), UNIQUE (mail), FOREIGN KEY (pid) REFERENCES p (id))',
+    });
+    const rows = [...host.querySelectorAll('.ddl-column-row')].map((row) => [
+      [...row.querySelectorAll('.ddl-key')].map((key) => key.textContent),
+      row.querySelector('.ddl-column-null')?.textContent,
+    ]);
+    expect(rows).toEqual([[['PK'], 'NOT NULL'], [['UQ'], 'NULL'], [['FK'], 'NULL'], [['UQ'], 'NOT NULL']]);
+  });
 });

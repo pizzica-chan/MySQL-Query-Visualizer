@@ -43,7 +43,7 @@ export interface DdlTableState {
   /** あとの文で足したか変えた要素（列・索引・外部キー・CHECK・表のオプション） */
   changes: Map<object, DdlChange>;
   removed: DdlRemoved[];
-  /** あとの DROP TABLE で削除したときの、その文の範囲 */
+  /** あとの DROP TABLE か DROP DATABASE で削除したときの、その文の範囲 */
   droppedBy?: SourceSpan;
   /** CREATE TABLE のあとに、この表の定義を変えた文があるか */
   altered: boolean;
@@ -92,10 +92,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
   const find = (name: DdlName, temporary?: boolean): DdlTableState | undefined => {
     const kinds = temporary === undefined ? [true, false] : [temporary];
     for (const kind of kinds) {
-      for (let i = tables.length - 1; i >= 0; i -= 1) {
-        const state = tables[i]!;
-        if (!state.droppedBy && state.table.temporary === kind && sameTable(state.table.table, name)) return state;
-      }
+      const state = findTable([...tables].reverse().filter((t) => !t.droppedBy && t.table.temporary === kind), name);
+      if (state) return state;
     }
     return undefined;
   };
@@ -147,7 +145,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         // 表の名前の大文字と小文字は、Unix では区別し、Windows と macOS では区別しない（11.2.3 Identifier Case Sensitivity）ので、
         // 同じ書き方のときだけ同じ表と見なす
         const sameNamed = find(statement.table, statement.temporary);
-        if (sameNamed && sameNamed.table.table.name === statement.table.name) {
+        if (sameNamed && exactTable(sameNamed.table.table, statement.table)) {
           if (!statement.ifNotExists) {
             const message = `表 ${tableName(statement.table)} はこの SQL の前の文で作ってあるので、MySQL はエラーにします（ERROR 1050）。`;
             problems.set(statement, [{ message, fails: true }]);
@@ -392,6 +390,8 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           else notCreated(statement.table, 'CREATE INDEX の索引', statement.sourceSpan);
           break;
         }
+        const indexesBefore = [...state.table.indexes];
+        const keyLengthBefore = state.known ? keyLengthProblems(state.table).map((p) => p.message) : [];
         // 索引を足したあとの表で、ALTER TABLE ADD INDEX と同じ誤りを調べる（全文索引に入れられない列、索引の大きさなど）
         const error = state.known
           ? (addIndexError(state, statement.index) ??
@@ -411,8 +411,14 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         addIndex(state, { ...statement.index, sourceSpan: statement.sourceSpan }, statement.sourceSpan);
         ensureForeignKeyIndexes(state);
-        const parserWarnings = fulltextParserWarnings([statement.index]);
-        if (parserWarnings.length > 0) problems.set(statement, parserWarnings.map((message) => ({ message, fails: false })));
+        // ALTER TABLE ADD INDEX と同じ注意を出す
+        const added = state.table.indexes.filter((index) => !indexesBefore.includes(index));
+        const warnings = [
+          ...commentWarnings(state.table, false, added),
+          ...fulltextParserWarnings(added),
+          ...(state.known ? keyLengthProblems(state.table).map((p) => p.message).filter((m) => !keyLengthBefore.includes(m)) : []),
+        ];
+        if (warnings.length > 0) problems.set(statement, warnings.map((message) => ({ message, fails: false })));
         break;
       }
       case 'dropIndex': {
@@ -465,7 +471,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
             error = `表 ${tableName(to)} を同じ名前に変えようとしているので、MySQL はエラーにします（ERROR 1050）。`;
             break;
           }
-          if (existing && existing !== state && existing.table.table.name === to.name) {
+          if (existing && existing !== state && exactTable(existing.table.table, to)) {
             error = `表 ${tableName(to)} はもうあるので、MySQL はエラーにします（ERROR 1050）。`;
             break;
           }
@@ -578,7 +584,27 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         }
         if (databases.get(name) === false && !statement.ifExists) {
           problems.set(statement, [{ message: `データベース ${name} はこの SQL の前の文で削除したので、MySQL はエラーにします（ERROR 1008）。`, fails: true }]);
-        } else databases.set(name, false);
+          break;
+        }
+        // 一時表はデータベースを削除しても残る（MySQL 8.4 で確かめた）
+        const dropping = tables.filter((state) => !state.droppedBy && !state.table.temporary && schemaOf(state.table.table) === name);
+        for (const state of dropping) {
+          // 別のデータベースの表の外部キーが参照しているときの扱いは、DROP TABLE と同じ
+          const child = referencingForeignKeys(tables, state.table).find(({ state: other }) => !dropping.includes(other));
+          if (!child) continue;
+          problems.set(statement, [
+            ...(problems.get(statement) ?? []),
+            {
+              message: `表 ${tableName(state.table.table)} は表 ${tableName(child.state.table.table)} の外部キー ${child.foreignKey.constraintName} が参照しているので、foreign_key_checks が 1 なら MySQL はエラーにします（ERROR 3730）。`,
+              fails: false,
+            },
+          ]);
+        }
+        for (const state of dropping) {
+          state.droppedBy = statement.sourceSpan;
+          gone.push({ name: state.table.table, how: '削除した' });
+        }
+        databases.set(name, false);
         break;
       }
       default:
@@ -1198,8 +1224,8 @@ function missingError(state: DdlTableState, action: DdlAlterAction): string | un
     case 'setIndexVisibility':
       return findIndex(table, action.index.name) ? undefined : `索引 ${action.index.name} は${where}無いので、MySQL はエラーにします（ERROR 1176）。`;
     case 'orderBy': {
-      const unknown = action.columns.find((name) => columnIndex(table, name) < 0);
-      return unknown === undefined ? undefined : noColumn(unknown);
+      const unknown = action.columns.find(({ name }) => columnIndex(table, name) < 0);
+      return unknown === undefined ? undefined : noColumn(unknown.name);
     }
     default:
       return undefined;
@@ -1943,10 +1969,10 @@ function defaultValueProblem(column: DdlColumn): { message: string; fails: boole
 
 /** 引用符で囲んだ文字列の中身。囲んでいなければ undefined */
 function quotedText(text: string): string | undefined {
-  const m = /^(['"])([\s\S]*)\1$/.exec(text);
-  if (!m) return undefined;
-  const quote = m[1]!;
-  return m[2]!.split(quote + quote).join(quote).replace(/\\(.)/g, '$1');
+  const tokens = lexTokens(text);
+  // 続けて書いた文字列（'a' 'b'）はつながって 'ab' になる
+  if (tokens.length === 0 || tokens.some((token) => token.kind !== 'string' || token.national)) return undefined;
+  return tokens.map((token) => token.value).join('');
 }
 
 /**
@@ -2469,7 +2495,10 @@ function typeMismatch(child: DdlColumn, parent: DdlColumn): { reason: string; ch
  */
 function constraintNameError(state: DdlTableState, tables: readonly DdlTableState[]): string | undefined {
   if (state.table.temporary) return undefined;
-  const others = tables.filter((other) => other !== state && !other.droppedBy && !other.table.temporary);
+  const schema = schemaOf(state.table.table);
+  const others = tables.filter(
+    (other) => other !== state && !other.droppedBy && !other.table.temporary && schemaOf(other.table.table) === schema,
+  );
   for (const foreignKey of state.table.foreignKeys) {
     const owner = others.find((other) => other.table.foreignKeys.some((f) => sameName(f.constraintName, foreignKey.constraintName)));
     if (owner) {
@@ -2488,7 +2517,7 @@ function constraintNameError(state: DdlTableState, tables: readonly DdlTableStat
 /** 外部キーが参照する表。この SQL で作っていなければ undefined */
 function parentOf(state: DdlTableState, tables: readonly DdlTableState[], foreignKey: DdlForeignKey): DdlTableState | undefined {
   if (sameTable(state.table.table, foreignKey.reference.table)) return state;
-  return tables.find((t) => !t.droppedBy && !t.table.temporary && sameTable(t.table.table, foreignKey.reference.table));
+  return findTable(tables.filter((t) => !t.droppedBy && !t.table.temporary), foreignKey.reference.table);
 }
 
 /** index の最初の列が columns とちょうど同じ並びか（長さを付けた列は数えない）。exact なら列の数も同じ */
@@ -2582,7 +2611,7 @@ function foreignKeyTypeError(
       .map(({ state: owner, foreignKey }) => ({ owner, foreignKey })),
   ];
   for (const { owner, foreignKey } of pairs) {
-    const parent = tables.find((t) => !t.droppedBy && sameTable(t.table.table, foreignKey.reference.table));
+    const parent = findTable(tables.filter((t) => !t.droppedBy), foreignKey.reference.table);
     if (!parent || otherEngine(owner.table) || otherEngine(parent.table)) continue;
     for (let i = 0; i < foreignKey.columns.length; i += 1) {
       const child = owner.table.columns[columnIndex(owner.table, foreignKey.columns[i]!)];
@@ -2949,10 +2978,7 @@ function unknownColumnInExpr(expr: string, columnNames: readonly string[]): stri
     if (previous?.kind === 'punct' && previous.text === '.') continue;
     if (token.kind === 'word') {
       if (MYSQL_RESERVED_WORDS.has(token.upper) || NOT_COLUMN_WORDS.has(token.upper) || token.upper.startsWith('_')) continue;
-      // DATE '2020-01-01' などの型付きの値、COLLATE・AS・INTERVAL の後ろの名前と単位
-      if (next?.kind === 'string') continue;
-      if (previous?.kind === 'word' && ['COLLATE', 'AS', 'CHARSET', 'SET', 'INTERVAL', 'USING'].includes(previous.upper)) continue;
-      if (previous?.kind === 'number' || previous?.kind === 'string') continue;
+      if (isSyntaxWord(tokens, i) || (previous?.kind === 'word' && previous.upper === 'INTERVAL')) continue;
     }
     return token.value;
   }
@@ -3924,6 +3950,53 @@ const NOT_COLUMN_WORDS = new Set([
   'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'CURRENT_USER', 'LOCALTIME', 'LOCALTIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP',
 ]);
 
+/** 最初の引数に、時間の単位か型の名前を書く関数 */
+const UNIT_ARGUMENT_FUNCTIONS = new Set(['EXTRACT', 'TIMESTAMPADD', 'TIMESTAMPDIFF', 'GET_FORMAT']);
+
+/** i 番目の字句を囲む、いちばん内側の括弧の前の字句（関数の名前） */
+function enclosingFunction(tokens: readonly DdlToken[], i: number): DdlToken | undefined {
+  let depth = 0;
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const token = tokens[j]!;
+    if (token.kind !== 'punct') continue;
+    if (token.text === ')') depth += 1;
+    else if (token.text === '(') {
+      if (depth === 0) return tokens[j - 1];
+      depth -= 1;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 式の i 番目の字句（引用符で囲まない語）が、同じ名前の列があっても列を指さない位置にあるか。
+ * 関数の名前・型の名前・時間の単位・構文の語は、列の名前と同じつづりでも書ける
+ * （YEAR(d)、CAST(a AS DATE)、a + INTERVAL 1 DAY、JSON_VALUE(… NULL ON ERROR) など。MySQL 8.4 で確かめた）
+ */
+function isSyntaxWord(tokens: readonly DdlToken[], i: number): boolean {
+  const token = tokens[i]!;
+  if (token.kind !== 'word') return false;
+  const previous = tokens[i - 1];
+  const next = tokens[i + 1];
+  const isWord = (other: DdlToken | undefined, ...words: string[]) => other?.kind === 'word' && words.includes(other.upper);
+  if (previous?.kind === 'punct' && previous.text === '.') return false;
+  if (next?.kind === 'punct' && next.text === '(') return true;
+  // DATE '2020-01-01' などの型付きの値
+  if (next?.kind === 'string') return true;
+  if (token.upper === 'ERROR' && (isWord(previous, 'ON') || isWord(next, 'ON'))) return true;
+  if (token.upper === 'AT' && isWord(next, 'TIME', 'LOCAL')) return true;
+  if (!previous) return false;
+  if (isWord(previous, 'COLLATE', 'AS', 'CHARSET', 'SET', 'USING')) return true;
+  if (previous.kind === 'punct') {
+    if (previous.text === '(') return isWord(tokens[i - 2], ...UNIT_ARGUMENT_FUNCTIONS);
+    // CONVERT(a, DATE) の 2 つ目の引数は型
+    if (previous.text === ',') return isWord(enclosingFunction(tokens, i), 'CONVERT');
+    return previous.text === ')';
+  }
+  // 値や列のすぐ後ろに、演算子を挟まずに列は書けない（INTERVAL a DAY の DAY など）
+  return previous.kind !== 'word' || !MYSQL_RESERVED_WORDS.has(previous.upper);
+}
+
 /** 式の中で使っている列の名前（表の列の名前の中から探す。文字列とコメントの中は見ない） */
 function columnsInExpr(expr: string, columnNames: readonly string[]): string[] {
   let tokens;
@@ -3933,8 +4006,8 @@ function columnsInExpr(expr: string, columnNames: readonly string[]): string[] {
     return [];
   }
   const used: string[] = [];
-  for (const token of tokens) {
-    if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+  for (const [i, token] of tokens.entries()) {
+    if ((token.kind !== 'word' && token.kind !== 'quoted') || isSyntaxWord(tokens, i)) continue;
     const name = columnNames.find((c) => sameName(c, token.value));
     if (name && !used.some((u) => sameName(u, name))) used.push(name);
   }
@@ -4171,20 +4244,31 @@ function sameName(a: string | undefined, b: string | undefined): boolean {
   return a !== undefined && b !== undefined && a.toLowerCase() === b.toLowerCase();
 }
 
-/**
- * 表の名前が同じか。表の名前の大文字と小文字を区別するかは OS で変わるので、区別しない側で比べる。
- * データベース名を書いていない側は、同じデータベースの表とみなす
- */
-/**
- * 同じ書き方の表の名前か。表の名前の大文字と小文字は、Unix では区別し、Windows と macOS では区別しない
- * （11.2.3 Identifier Case Sensitivity）。どちらでもエラーになると分かるときだけ伝えるため、書き方が同じときだけ同じと見なす
- */
-function exactTable(a: DdlName, b: DdlName): boolean {
-  return (!a.schema || !b.schema || a.schema === b.schema) && a.name === b.name;
+/** 表のデータベース。書いていないときは、前の USE などから分かるデータベース。分からなければ undefined */
+export function schemaOf(name: DdlName): string | undefined {
+  return name.schema ?? name.defaultSchema;
 }
 
-function sameTable(a: DdlName, b: DdlName): boolean {
-  const sameSchema = !a.schema || !b.schema || sameName(a.schema, b.schema);
+/**
+ * 同じ書き方の表の名前か。表の名前の大文字と小文字は、Unix では区別し、Windows と macOS では区別しない
+ * （11.2.3 Identifier Case Sensitivity）。どちらでもエラーになると分かるときだけ伝えるため、書き方が同じときだけ同じと見なす。
+ * 片方だけデータベースが分からないときは、別のデータベースの表かもしれないので、同じとは見なさない
+ */
+function exactTable(a: DdlName, b: DdlName): boolean {
+  return schemaOf(a) === schemaOf(b) && a.name === b.name;
+}
+
+/** 名前が指す表。データベースまで同じ表が無ければ、データベースが分からない側を同じデータベースとみなして探す */
+function findTable(tables: readonly DdlTableState[], name: DdlName): DdlTableState | undefined {
+  return tables.find((t) => exactTable(t.table.table, name)) ?? tables.find((t) => sameTable(t.table.table, name));
+}
+
+/**
+ * 表の名前が同じか。表の名前の大文字と小文字を区別するかは OS で変わるので、区別しない側で比べる。
+ * データベースが分からない側は、同じデータベースの表とみなす
+ */
+export function sameTable(a: DdlName, b: DdlName): boolean {
+  const sameSchema = !schemaOf(a) || !schemaOf(b) || sameName(schemaOf(a), schemaOf(b));
   return sameSchema && sameName(a.name, b.name);
 }
 
@@ -4210,7 +4294,7 @@ function copyColumn(column: DdlColumn): DdlColumn {
 }
 
 /** 型の書き方の後ろの、文字セットの指定（[BINARY] CHARACTER SET x [BINARY] など） */
-const CHARSET_IN_TYPE = /(?:\s+BINARY)?\s+(?:CHARACTER\s+SET\s+\S+|CHARSET\s+\S+|ASCII|UNICODE)(?:\s+BINARY)?$|\s+BINARY$/i;
+const CHARSET_IN_TYPE = /(?:\s+BINARY)?\s+(?:CHAR(?:ACTER)?\s+SET\s+\S+|CHARSET\s+\S+|ASCII|UNICODE)(?:\s+BINARY)?$|\s+BINARY$/i;
 
 /**
  * 文字セットも照合順序も書かなかった文字列の列に、表の既定の文字セットを受け継がせる。

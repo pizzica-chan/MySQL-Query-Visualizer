@@ -284,6 +284,14 @@ async function layoutChecks(b) {
   const option = await b.eval(`(() => { const el = document.querySelector('.tab-bar-options span'); return el ? { height: el.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(el).lineHeight) } : null; })()`);
   check('幅 390px でも、タブの並びの表示オプションは 1 行で出す', option !== null && option.height <= option.lineHeight * 1.5, JSON.stringify(option));
   await b.screenshot(join(outDir, 'mobile.png'));
+
+  // 横向きのスマホのように低い画面でも、パネルの高さは min-height より小さくならない
+  await b.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 360, deviceScaleFactor: 1, mobile: true });
+  await sleep(300);
+  const heights = await b.eval(`['.panel--input', '.panel--output'].map((s) => document.querySelector(s)?.getBoundingClientRect().height ?? 0)`);
+  check('低い画面でも、入力と結果のパネルがつぶれない', heights[0] >= 420 && heights[1] >= 480, JSON.stringify(heights));
+  await b.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: true });
+  await sleep(300);
 }
 
 async function localHtmlChecks(b) {

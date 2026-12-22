@@ -1,7 +1,8 @@
 /**
  * DDL の解析を確かめる SQL。ddl-parser.test.ts が解析し、mysql-real.verify.test.ts が本物の MySQL 8.4 で実行する。
  * - valid: MySQL で実行できる DDL。setup は前もって実行する SQL（参照する表など）
- * - invalid: どの sql_mode でも MySQL が構文の誤り（ERROR 1064）にする DDL。errorIncludes はこのツールのエラー文に入る語
+ * - invalid: どの sql_mode でも MySQL が構文の誤り（ERROR 1064。違う番号になるものは code に書く）にする DDL。
+ *   errorIncludes はこのツールのエラー文に入る語
  */
 export interface DdlValidSample {
   name: string;
@@ -14,6 +15,8 @@ export interface DdlInvalidSample {
   sql: string;
   setup?: string;
   errorIncludes: string;
+  /** MySQL のエラー番号。書かなければ 1064 */
+  code?: string;
 }
 
 import { DDL_SAMPLE_SQL } from '../ddl-parser';
@@ -222,6 +225,20 @@ CREATE TABLE u (b INT)$$
 DELIMITER ;
 ALTER TABLE t ADD b INT;`,
   },
+  {
+    name: 'CHAR SET（CHARACTER SET と同じ）',
+    sql: 'CREATE TABLE t (a VARCHAR(10) CHAR SET utf8mb4 COLLATE utf8mb4_bin) DEFAULT CHAR SET = utf8mb4; ALTER TABLE t CONVERT TO CHAR SET utf8mb4; CREATE DATABASE IF NOT EXISTS ddl_other CHAR SET utf8mb4',
+  },
+  {
+    name: '文字セットを付けた 16 進とビットの既定値',
+    sql: "CREATE TABLE t (a VARCHAR(10) DEFAULT _utf8mb4 X'41', b VARCHAR(10) DEFAULT _utf8mb4 0x41, c VARCHAR(10) DEFAULT _utf8mb4 b'01000001')",
+  },
+  { name: 'ALTER TABLE の RENAME =', setup: PARENT, sql: 'ALTER TABLE parent RENAME = parent2' },
+  {
+    name: 'パーティションの後ろの TABLE と VALUES',
+    setup: 'CREATE TABLE s1 (a INT);',
+    sql: 'CREATE TABLE t (a INT) PARTITION BY HASH (a) PARTITIONS 2 TABLE s1; CREATE TABLE t2 (a INT) PARTITION BY HASH (a) PARTITIONS 2 VALUES ROW(1); CREATE TABLE t3 (a INT) PARTITION BY HASH (a) (PARTITION p0, PARTITION p1) (SELECT 1 AS a)',
+  },
 ];
 
 export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
@@ -276,6 +293,16 @@ export const DDL_INVALID_SAMPLES: readonly DdlInvalidSample[] = [
   { name: '「,」の後ろの REMOVE PARTITIONING', sql: 'ALTER TABLE t ADD d INT, REMOVE PARTITIONING', errorIncludes: '「REMOVE」' },
   { name: 'ADD と DROP PARTITION', sql: 'ALTER TABLE t ADD d INT, DROP PARTITION p0', errorIncludes: '「DROP」' },
   { name: 'SET DEFAULT に括弧で囲まない関数', sql: 'ALTER TABLE t ALTER a SET DEFAULT CURRENT_TIMESTAMP', errorIncludes: '「CURRENT_TIMESTAMP」' },
+  {
+    name: 'PARTITIONS の後ろの括弧で囲んだ問い合わせ',
+    sql: 'CREATE TABLE t (a INT) PARTITION BY HASH (a) PARTITIONS 2 (SELECT 1 AS a)',
+    errorIncludes: '「SELECT」',
+  },
+  { name: 'ALGORITHM に無い値', setup: 'CREATE TABLE t (a INT);', sql: 'ALTER TABLE t ADD b INT, ALGORITHM=FOO', errorIncludes: 'ALGORITHM に書けるのは', code: '1800' },
+  { name: 'LOCK に無い値', setup: 'CREATE TABLE t (a INT);', sql: 'CREATE INDEX i ON t (a) LOCK=FOO', errorIncludes: 'LOCK に書けるのは', code: '1801' },
+  { name: 'TABLE の後ろの全角の空白', sql: 'CREATE TABLE\u3000t (id INT)', errorIncludes: '1 行 13 列に全角の空白' },
+  { name: 'ALTER の後ろの全角の空白', setup: 'CREATE TABLE t (a INT);', sql: 'ALTER\u3000TABLE t ADD b INT', errorIncludes: '1 行 6 列に全角の空白' },
+  { name: '列の名前の後ろの全角の空白', sql: 'CREATE TABLE t (id\u3000INT)', errorIncludes: '全角の空白' },
 ];
 
 /**
@@ -290,6 +317,9 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  { sql: 'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_other.z (a INT); DROP DATABASE ddl_other; CREATE DATABASE ddl_other; ALTER TABLE ddl_other.z ADD b INT', code: '1146' },
+  // 関数の名前と同じ名前の列でも、列として使っていれば誤りになる
+  { sql: "CREATE TABLE z (year INT, b INT AS (year + YEAR('2020-01-01'))); ALTER TABLE z DROP COLUMN year", code: '3108' },
   { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z ADD COLUMN x INT, DROP COLUMN x', code: '1091' },
   { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z MODIFY b INT, DROP COLUMN b', code: '1054' },
   { sql: 'CREATE TABLE z (a INT, b INT, c INT, KEY i (a), CONSTRAINT k CHECK (a > 0)); ALTER TABLE z RENAME COLUMN b TO y, MODIFY y INT', code: '1054' },
@@ -906,6 +936,22 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  // 関数・型・時間の単位と同じ名前の列。式の中の関数の名前などを、列と取り違えない
+  'CREATE TABLE z (d DATE, year INT AS (YEAR(d)) STORED)',
+  "CREATE TABLE z (date DATE, c DATETIME CHECK (DATE(c) > '2000-01-01'))",
+  'CREATE TABLE z (id INT, d DATE NOT NULL, year INT, PRIMARY KEY (id, d)) PARTITION BY RANGE (YEAR(d)) (PARTITION p0 VALUES LESS THAN (2020))',
+  'CREATE TABLE z (day INT, a DATE, b DATE AS (a + INTERVAL 1 DAY), date INT, c DATE AS (CAST(b AS DATE)), m INT AS (TIMESTAMPDIFF(DAY, a, b)), n INT AS (EXTRACT(DAY FROM a))); ALTER TABLE z DROP COLUMN day',
+  "CREATE TABLE z (j JSON, a INT AS (JSON_VALUE(j, '$.a' RETURNING SIGNED DEFAULT 0 ON ERROR)), b INT AS (JSON_VALUE(j, '$.b' RETURNING SIGNED NULL ON EMPTY ERROR ON ERROR)))",
+  'CREATE TABLE z (a DATETIME, date INT, b DATE AS (CONVERT(a, DATE))); ALTER TABLE z DROP COLUMN date',
+  // 続けて書いた文字列はつながる
+  "CREATE TABLE z (a VARCHAR(2) DEFAULT 'a' 'b', b ENUM('ab') DEFAULT 'a' 'b')",
+  'CREATE TABLE z (a INT); ALTER TABLE z ORDER BY a DESC',
+  'CREATE TABLE z (id INT UNSIGNED PRIMARY KEY); CREATE TABLE y (x INT UNSIGNED SIGNED, FOREIGN KEY (x) REFERENCES z (id))',
+  // データベースが違えば、表と制約の名前は重なってよい
+  'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE z (id INT); USE ddl_other; CREATE TABLE z (id INT, x INT); DROP DATABASE ddl_other',
+  'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_check.z (x INT, CONSTRAINT q CHECK (x > 0)); CREATE TABLE ddl_other.z (x INT, CONSTRAINT q CHECK (x > 0)); DROP DATABASE ddl_other',
+  'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_other.p (id INT PRIMARY KEY); CREATE TABLE p (id BIGINT PRIMARY KEY); CREATE TABLE ddl_other.c (x INT, FOREIGN KEY (x) REFERENCES p (id)); DROP DATABASE ddl_other',
+  'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_other.z (id INT); DROP DATABASE ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_other.z (id INT, b INT); DROP DATABASE ddl_other',
   'CREATE TABLE z (a POINT NOT NULL SRID 0, b POINT NOT NULL SRID 0, KEY (a) USING RTREE, KEY (b) TYPE RTREE)',
   'CREATE TABLE z (a POINT NOT NULL SRID 0) ENGINE=MyISAM; CREATE INDEX i USING RTREE ON z (a)',
   'CREATE TABLE z (a POINT NOT NULL SRID 0); ALTER TABLE z ADD KEY (a) USING RTREE',

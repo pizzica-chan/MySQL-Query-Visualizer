@@ -211,8 +211,7 @@ body {
 /*
  * 狭い画面では画面の高さに収めず、ページを縦にスクロールして入力と結果を順に見せる。
  * 画面の高さに収めると、ヘッダーが折り返して高くなるスマホでは、入力欄と結果の欄の高さが 0 近くまでつぶれる。
- * パネルの高さを決めておくのは、エディタと JOIN 図が、親の高さに合わせて広がる作りだから。
- * svh はスマホのブラウザのアドレスバーを除いた高さ。対応していないブラウザは前の行の vh を使う
+ * パネルの高さは、.panel--compare-input の後ろの @media で決める
  */
 @media (max-width: 960px) {
   html,
@@ -227,22 +226,6 @@ body {
     flex: none;
     grid-template-columns: 1fr;
     grid-template-rows: auto auto;
-  }
-
-  .panel--input {
-    height: 70vh;
-    height: 70svh;
-    min-height: 420px;
-  }
-
-  .panel--compare-input {
-    min-height: 560px;
-  }
-
-  .panel--output {
-    height: 90vh;
-    height: 90svh;
-    min-height: 480px;
   }
 }
 
@@ -294,6 +277,29 @@ body {
 
 .panel--compare-input {
   min-height: 0;
+}
+
+/*
+ * 狭い画面でのパネルの高さ。高さを決めておくのは、エディタと JOIN 図が、親の高さに合わせて広がる作りだから。
+ * 上の .panel と .panel--compare-input の min-height: 0 で上書きされないよう、それらより後ろに書く。
+ * svh はスマホのブラウザのアドレスバーを除いた高さ。対応していないブラウザは前の行の vh を使う
+ */
+@media (max-width: 960px) {
+  .panel--input {
+    height: 70vh;
+    height: 70svh;
+    min-height: 420px;
+  }
+
+  .panel--compare-input {
+    min-height: 560px;
+  }
+
+  .panel--output {
+    height: 90vh;
+    height: 90svh;
+    min-height: 480px;
+  }
 }
 
 .compare-editors {

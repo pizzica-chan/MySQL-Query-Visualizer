@@ -3,12 +3,14 @@ import {
   DDL_IMPLICIT_COMMIT_NOTE,
   describeDdlStatements,
   indexLabel,
+  isAutoNumbered,
+  isNotNull,
   keyPartsLabel,
   storedTypeLabel,
   tableLabel,
   type DdlStatementEffect,
 } from '../lib/ddl-effect';
-import { applyDdlStatements, tableCharset, type DdlChange, type DdlSchema, type DdlTableState } from '../lib/ddl-schema';
+import { applyDdlStatements, sameTable, tableCharset, type DdlChange, type DdlSchema, type DdlTableState } from '../lib/ddl-schema';
 import type { DdlColumn, DdlForeignKey, DdlName, DdlScript } from '../lib/ddl-types';
 import { sourceSelectableProps, type OnSourceSpanSelect } from '../lib/source-link';
 import { handleTabListKeyDown } from '../lib/tab-keys';
@@ -123,13 +125,7 @@ function referencesTo(
   for (const { table: statement, droppedBy } of tables) {
     if (droppedBy) continue;
     for (const foreignKey of statement.foreignKeys) {
-      const target = foreignKey.reference.table;
-      // データベース名を書いていない側は、同じデータベースの表とみなす
-      const sameSchema = !target.schema || !name.schema || target.schema === name.schema;
-      // 表の名前の大文字と小文字は、区別しない側で比べる（ddl-schema.ts と同じ）
-      if (sameSchema && target.name.toLowerCase() === name.name.toLowerCase()) {
-        result.push({ table: statement.table, foreignKey });
-      }
+      if (sameTable(foreignKey.reference.table, name)) result.push({ table: statement.table, foreignKey });
     }
   }
   return result;
@@ -172,6 +168,12 @@ function DdlSchemaNotes({ schema, activeSourceSpan, onSourceSpanSelect }: Source
   );
 }
 
+/** 列の名前の集合。列の名前は大文字と小文字を区別しない（MySQL 8.4 リファレンス 11.2.3）ので、小文字にそろえる */
+function columnSet(names: readonly string[]): { has: (name: string) => boolean } {
+  const set = new Set(names.map((name) => name.toLowerCase()));
+  return { has: (name) => set.has(name.toLowerCase()) };
+}
+
 function DdlTableCard({
   state,
   referencedBy,
@@ -185,20 +187,19 @@ function DdlTableCard({
   const changeOf = (element: object) => state.changes.get(element);
   const select = (span: SourceSpan | undefined, className: string) =>
     sourceSelectableProps(span, activeSourceSpan, onSourceSpanSelect, className);
-  const primaryColumns = new Set(
-    statement.indexes.filter((i) => i.kind === 'PRIMARY').flatMap((i) => i.parts.map((p) => p.column ?? '')),
+  const primaryColumns = columnSet(statement.indexes.filter((i) => i.kind === 'PRIMARY').flatMap((i) => i.parts.map((p) => p.column ?? '')));
+  const uniqueColumns = columnSet(
+    statement.indexes.filter((i) => i.kind === 'UNIQUE' && i.parts.length === 1).map((i) => i.parts[0]!.column ?? ''),
   );
-  const uniqueColumns = new Set(
-    statement.indexes
-      .filter((i) => i.kind === 'UNIQUE' && i.parts.length === 1 && i.parts[0]!.column)
-      .map((i) => i.parts[0]!.column!),
-  );
-  const foreignKeyColumns = new Set(statement.foreignKeys.flatMap((f) => f.columns));
+  const foreignKeyColumns = columnSet(statement.foreignKeys.flatMap((f) => f.columns));
 
   return (
     <section className="ddl-table">
       <header className="ddl-table-header">
         <h3 {...select(statement.table.sourceSpan, 'ddl-table-name')}>{tableLabel(statement.table)}</h3>
+        {!statement.table.schema && statement.table.defaultSchema && (
+          <span className="ddl-badge" title="前の USE で選んだデータベース">データベース {statement.table.defaultSchema}</span>
+        )}
         {statement.temporary && <span className="ddl-badge">一時表</span>}
         {statement.ifNotExists && <span className="ddl-badge">IF NOT EXISTS</span>}
         {state.droppedBy && <span className="ddl-badge ddl-badge--dropped">あとで削除</span>}
@@ -208,7 +209,7 @@ function DdlTableCard({
         <p className="ddl-table-note">CREATE TABLE では {tableLabel(state.createdAs)} という名前で作り、あとの文で名前を変えています。</p>
       )}
       {state.droppedBy && (
-        <p {...select(state.droppedBy, 'ddl-table-note')}>この表は、あとの DROP TABLE で削除します。下は削除する前の定義です。</p>
+        <p {...select(state.droppedBy, 'ddl-table-note')}>この表は、あとの文で削除します。下は削除する前の定義です。</p>
       )}
 
       {statement.like && (
@@ -393,11 +394,9 @@ function DdlTableCard({
   );
 }
 
-function nullLabel(column: DdlColumn, primaryColumns: ReadonlySet<string>): string {
+function nullLabel(column: DdlColumn, primaryColumns: { has: (name: string) => boolean }): string {
   // 主キーの列は NULL を書かなくても NOT NULL になる（MySQL 8.4 リファレンス 15.1.20 CREATE TABLE）
-  if (column.primaryKey || primaryColumns.has(column.name)) return 'NOT NULL';
-  if (column.nullable === false) return 'NOT NULL';
-  return 'NULL';
+  return isNotNull(column) || primaryColumns.has(column.name) ? 'NOT NULL' : 'NULL';
 }
 
 function defaultLabel(column: DdlColumn): string {
@@ -406,7 +405,7 @@ function defaultLabel(column: DdlColumn): string {
     return `生成列（${when}）: ${column.generated.expr}`;
   }
   const parts: string[] = [];
-  if (column.autoIncrement) parts.push('AUTO_INCREMENT');
+  if (isAutoNumbered(column)) parts.push('AUTO_INCREMENT');
   if (column.default) parts.push(column.default.text);
   if (column.onUpdate) parts.push(`ON UPDATE ${column.onUpdate.text}`);
   return parts.join('、');
