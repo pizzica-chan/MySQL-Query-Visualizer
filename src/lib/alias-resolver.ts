@@ -14,18 +14,7 @@ export interface AliasResolutionOptions {
    * 外側の別名でも置き換える。置き換えないと、実テーブル名で表示したときに、その別名だけが残る
    */
   outerAliases?: Map<string, string>;
-  /**
-   * 外側の問い合わせの表を指す名前（小文字）と、置き換えたあとの名前（内部で使う。keepSelfJoinAliases のときだけ）。
-   * 別名の無い表も入れる
-   */
-  outerNames?: Map<string, string>;
 }
-
-/**
- * 内側と同じ名前になる外側の表に付ける印。相関サブクエリで外側と同じ表を読むとき、どちらも実テーブル名にすると、
- * `s.a < x.a` と `x.a < s.a` が同じ `t1.a < t1.a` になり、比較で違いが消える。外側へ 1 つ離れるごとに 1 つ付ける
- */
-const OUTER_MARK = '（外側）';
 
 function physicalTableName(table: TableRef): string {
   return table.schema ? `${table.schema}.${table.table}` : table.table;
@@ -37,12 +26,12 @@ function displayedPhysicalName(table: TableRef): string {
   return table.schema ? `${displayIdentifier(table.schema)}.${name}` : name;
 }
 
-/** 同じ実テーブルを 2 回以上参照しているときの、その正規化名の集合。派生テーブルの別名も 1 つと数える */
+/** 同じ実テーブルを 2 回以上参照しているときの、その正規化名の集合 */
 function selfJoinedPhysicalNames(tables: TableRef[]): Set<string> {
   const counts = new Map<string, number>();
   for (const t of tables) {
-    // 派生テーブルの別名と同じ名前の実テーブルも、置き換えると見分けられなくなる（`FROM (…) o JOIN o x`）
-    const key = (t.isDerived ? (t.alias ?? '') : physicalTableName(t)).toLowerCase();
+    if (t.isDerived) continue;
+    const key = physicalTableName(t).toLowerCase();
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const duplicated = new Set<string>();
@@ -79,15 +68,8 @@ export function resolveAliasesInExpr(text: string, expr: ExprText | undefined, a
   // 別名の参照は大文字小文字を区別しない（`u` と `U` は同じ別名）。MySQL の別名と、Oracle の引用符で囲まない名前がそうなる
   const tableByAlias = new Map([...aliasMap].map(([alias, table]) => [alias.toLowerCase(), table]));
   return replaceRefs(source, (ref) => {
-    // データベース名（Oracle ではスキーマ名）付きの参照（`db.u.x`）の u は、別名ではなく表の名前なので置き換えない。
-    // 外側の表の印だけは付ける
-    if (ref.schema !== undefined) {
-      const outer = tableByAlias.get(`${ref.schema}.${ref.name}`.toLowerCase());
-      const mark = outer?.slice(outer.replaceAll(OUTER_MARK, '').length);
-      if (!mark) return undefined;
-      const text = `${source.text.slice(ref.start, ref.end)}${mark}`;
-      return { text, refs: [{ name: `${ref.name}${mark}`, start: 0, end: text.length, schema: ref.schema }] };
-    }
+    // データベース名（Oracle ではスキーマ名）付きの参照（`db.u.x`）の u は、別名ではなく表の名前なので置き換えない
+    if (ref.schema !== undefined) return undefined;
     const tableName = tableByAlias.get(ref.name.toLowerCase());
     return tableName === undefined ? undefined : physicalNameExpr(tableName);
   });
@@ -241,32 +223,6 @@ function withOuterAliases(
   return merged;
 }
 
-/**
- * 比較用の名前の対応。map は式の中の名前の置き換え、names は入れ子の問い合わせに渡す、この問い合わせから見える表の名前。
- * 外側の表のうち、置き換えたあとの名前がこの問い合わせの表と同じになるものには、印（OUTER_MARK）を付ける
- */
-function scopedNames(
-  own: Map<string, string>,
-  tables: TableRef[],
-  outer: Map<string, string> = new Map(),
-): { map: Map<string, string>; names: Map<string, string> } {
-  const names = new Map<string, string>();
-  for (const table of tables) {
-    const resolved = (table.alias && own.get(table.alias)) ?? table.alias ?? displayedPhysicalName(table);
-    names.set((table.alias ?? table.table).toLowerCase(), resolved);
-    if (!table.alias && table.schema) names.set(physicalTableName(table).toLowerCase(), resolved);
-  }
-  const used = new Set([...names.values()].map((name) => name.toLowerCase()));
-  const map = new Map(own);
-  for (const [name, resolved] of outer) {
-    if (names.has(name)) continue;
-    const marked = used.has(resolved.replaceAll(OUTER_MARK, '').toLowerCase()) ? `${resolved}${OUTER_MARK}` : resolved;
-    names.set(name, marked);
-    map.set(name, marked);
-  }
-  return { map, names };
-}
-
 /** 解析結果の表示・比較用にエイリアスを実テーブル名へ置換する */
 export function applyAliasResolution(
   query: ParsedQuery,
@@ -275,19 +231,9 @@ export function applyAliasResolution(
 ): ParsedQuery {
   if (!enabled) return query;
 
-  // UNION のブランチは、この問い合わせの内側ではなく隣にあるので、この問い合わせの別名を渡さない
-  const branchOptions = options;
-  const own = buildAliasMap(query.tables, options);
-  let aliasMap: Map<string, string>;
-  // 入れ子の問い合わせ（サブクエリ・派生テーブル）には、この問い合わせの別名を外側の別名として渡す
-  if (options.keepSelfJoinAliases) {
-    const scoped = scopedNames(own, query.tables, options.outerNames);
-    aliasMap = scoped.map;
-    options = { ...options, outerNames: scoped.names };
-  } else {
-    aliasMap = withOuterAliases(own, query.tables, options.outerAliases);
-    options = { ...options, outerAliases: aliasMap };
-  }
+  const aliasMap = withOuterAliases(buildAliasMap(query.tables, options), query.tables, options.outerAliases);
+  // 入れ子の問い合わせ（サブクエリ・派生テーブル・UNION のブランチ）には、この問い合わせの別名を外側の別名として渡す
+  options = { ...options, outerAliases: aliasMap };
 
   return {
     ...query,
@@ -305,7 +251,7 @@ export function applyAliasResolution(
     orderBy: query.orderBy.map((o) => resolveFragment(o, aliasMap)),
     unionBranches: query.unionBranches?.map((branch) => ({
       ...branch,
-      query: applyAliasResolution(branch.query, true, branchOptions),
+      query: applyAliasResolution(branch.query, true, options),
     })),
     embeddedSubqueries: query.embeddedSubqueries?.map((sub) => applyAliasResolution(sub, true, options)),
   };

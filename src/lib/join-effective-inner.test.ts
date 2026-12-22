@@ -31,7 +31,7 @@ function analysisForJoin(query: ParsedQuery, joinId: string) {
 describe('join-effective-inner', () => {
   describe('analyzeEffectiveInnerJoins', () => {
     describe('後続 INNER JOIN', () => {
-      it('サンプル SQL で order_items LEFT JOIN を inner_join / where で検出する', () => {
+      it('サンプル SQL で order_items LEFT JOIN を inner_join / where / having で検出する', () => {
         const query = parseSql(SAMPLE_SQL);
         const oiJoin = leftJoinByCondition(query, 'oi.order_id');
         expect(oiJoin).toBeDefined();
@@ -42,8 +42,9 @@ describe('join-effective-inner', () => {
           true,
         );
         expect(analysis!.reasons.some((r) => r.kind === 'where' && r.label.includes('oi.quantity'))).toBe(true);
-        // GROUP BY に o.id が無く、明細のある注文と無い注文が同じグループに入るので、HAVING の SUM は根拠にならない
-        expect(analysis!.reasons.some((r) => r.kind === 'having')).toBe(false);
+        expect(analysis!.reasons.some((r) => r.kind === 'having' && r.label.includes('oi.quantity'))).toBe(
+          true,
+        );
       });
 
       it('文字列リテラル内の `b.` はテーブル参照として数えない', () => {

@@ -530,11 +530,15 @@ function reasonsForNullableTable(
   const identifiers = tableReferenceIdentifiers(nullableTable, query.tables);
   if (identifiers.length === 0) return [];
 
-  return dedupeReasons([
+  const rowReasons = [
     ...findSubsequentInnerJoinReasons(query.joins, query.tables, joinIndex, identifiers, effectiveInnerJoinIds),
     ...collectConditionReasons(query, 'where', identifiers),
-    ...(ignoreHavingReasons ? [] : collectConditionReasons(query, 'having', identifiers, groupsSeparate)),
-  ]);
+  ];
+  // 後続の結合か WHERE で未結合の行がもう除かれているなら、残るグループに未結合の行は無いので、HAVING も理由に並べる
+  const having = ignoreHavingReasons
+    ? []
+    : collectConditionReasons(query, 'having', identifiers, groupsSeparate || rowReasons.length > 0);
+  return dedupeReasons([...rowReasons, ...having]);
 }
 
 export function analyzeEffectiveInnerJoins(

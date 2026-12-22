@@ -1,4 +1,5 @@
 import { applyAliasResolution } from './alias-resolver';
+import { markOuterReferences } from './outer-reference-marks';
 import { proveCqEquivalence, type CqEquivalenceResult } from './cq-equivalence';
 import {
   isInnerLikeJoin,
@@ -380,7 +381,7 @@ export function normalizeExpr(text: string | undefined | null): string {
  * 「どちらのインスタンスを出力・絞り込みしているか」の違いが消え、別結果のクエリを同一と誤判定する。
  */
 function resolveForDiff(query: ParsedQuery): ParsedQuery {
-  const resolved = applyAliasResolution(query, true, { keepSelfJoinAliases: true });
+  const resolved = applyAliasResolution(markOuterReferences(query), true, { keepSelfJoinAliases: true });
   return {
     ...resolved,
     ctes: resolved.ctes?.map((cte) => ({
