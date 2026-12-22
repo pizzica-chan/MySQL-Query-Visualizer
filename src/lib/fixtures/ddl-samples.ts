@@ -317,6 +317,24 @@ export interface DdlErrorSample {
 }
 
 export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
+  // 1 つの ALTER TABLE で足す索引・CHECK 制約・外部キーは、列を変えたあとの名前で列を探す。
+  // 消す・変える変更は、書いた順によらず、足す変更より先に当てる（MySQL 8.4.13 で確かめた）
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i (a), RENAME COLUMN a TO x', code: '1072' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i (a), CHANGE a x INT', code: '1072' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i (a), DROP COLUMN a', code: '1072' },
+  { sql: 'CREATE TABLE y (id INT PRIMARY KEY); CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD FOREIGN KEY (a) REFERENCES y (id), DROP COLUMN a', code: '1072' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (a > b), DROP COLUMN a', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (a > 0), RENAME COLUMN a TO x', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD COLUMN g INT AS (a + 1), DROP COLUMN a', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD COLUMN d INT DEFAULT (a + 1), DROP COLUMN a', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i ((a + 1)), DROP COLUMN a', code: '1054' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (a > 0), ALTER CHECK k NOT ENFORCED', code: '3821' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (a > 0), DROP CONSTRAINT k', code: '3940' },
+  { sql: 'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD UNIQUE INDEX u (a), DROP CONSTRAINT u', code: '3940' },
+  { sql: 'CREATE TABLE y (id INT PRIMARY KEY); CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES y (id), DROP FOREIGN KEY f', code: '1091' },
+  { sql: 'CREATE TABLE z (a INT, b INT, INDEX i (a)); ALTER TABLE z ADD INDEX i (b), ADD COLUMN a INT', code: '1060' },
+  { sql: 'CREATE TABLE z (a INT, b INT, INDEX i (a)); ALTER TABLE z ADD INDEX i (b), ADD COLUMN x INT AFTER nope', code: '1054' },
+  { sql: 'CREATE TABLE z (a VARCHAR(10), b INT); ALTER TABLE z ADD INDEX i (a(5)), MODIFY a INT', code: '1089' },
   { sql: 'DROP DATABASE IF EXISTS ddl_other; CREATE DATABASE ddl_other; CREATE TABLE ddl_other.z (a INT); DROP DATABASE ddl_other; CREATE DATABASE ddl_other; ALTER TABLE ddl_other.z ADD b INT', code: '1146' },
   // 関数の名前と同じ名前の列でも、列として使っていれば誤りになる
   { sql: "CREATE TABLE z (year INT, b INT AS (year + YEAR('2020-01-01'))); ALTER TABLE z DROP COLUMN year", code: '3108' },
@@ -936,6 +954,16 @@ export const DDL_ERROR_SAMPLES: readonly DdlErrorSample[] = [
 
 /** DDL_ERROR_SAMPLES と同じ形で、MySQL がエラーにしない DDL（予測を出してはいけない） */
 export const DDL_NO_ERROR_SAMPLES: readonly string[] = [
+  // 1 つの ALTER TABLE で足す索引・CHECK 制約・外部キーは、列を変えたあとの名前で列を探す（MySQL 8.4.13 で確かめた）
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i (x), RENAME COLUMN a TO x',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i (c), ADD COLUMN c INT',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (c > 0), ADD COLUMN c INT',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD CONSTRAINT k CHECK (x > 0), RENAME COLUMN a TO x',
+  'CREATE TABLE y (id INT PRIMARY KEY); CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD FOREIGN KEY (x) REFERENCES y (id), RENAME COLUMN a TO x',
+  'CREATE TABLE z (a INT, b INT); ALTER TABLE z ADD INDEX i ((x + 1)), RENAME COLUMN a TO x',
+  'CREATE TABLE z (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a)); ALTER TABLE z ADD PRIMARY KEY (b), DROP PRIMARY KEY',
+  'CREATE TABLE z (a INT, b INT, CHECK (a > 0)); ALTER TABLE z ADD CHECK (b > 0), DROP CHECK z_chk_1',
+  'CREATE TABLE z (a INT, b INT, c INT); ALTER TABLE z RENAME COLUMN a TO x, ADD INDEX i (x), RENAME COLUMN b TO a, ADD INDEX j (a)',
   // 関数・型・時間の単位と同じ名前の列。式の中の関数の名前などを、列と取り違えない
   'CREATE TABLE z (d DATE, year INT AS (YEAR(d)) STORED)',
   "CREATE TABLE z (date DATE, c DATETIME CHECK (DATE(c) > '2000-01-01'))",

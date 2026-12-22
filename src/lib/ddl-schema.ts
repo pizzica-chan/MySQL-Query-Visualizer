@@ -245,7 +245,10 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         // MySQL が付ける名前の番号も、消す外部キーの番号の次から付ける（MySQL 8.4.13 で確かめた）
         const droppedForeignKeys = statement.actions.flatMap((a) => (a.kind === 'dropForeignKey' ? [a.name.name] : []));
         const sameNameAdded = statement.actions.find(
-          (a) => a.kind === 'addForeignKey' && droppedForeignKeys.some((name) => sameName(name, a.foreignKey.constraintName)),
+          (a) =>
+            a.kind === 'addForeignKey' &&
+            droppedForeignKeys.some((name) => sameName(name, a.foreignKey.constraintName)) &&
+            state.table.foreignKeys.some((f) => sameName(f.constraintName, a.foreignKey.constraintName)),
         );
         const keyLengthBefore = state.known ? keyLengthProblems(state.table).map((p) => p.message) : [];
         const rowSizeBefore = state.known ? rowSizeProblem(state.table)?.message : undefined;
@@ -265,7 +268,18 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           a.kind === 'dropCheck' || a.kind === 'dropForeignKey' ? [a.name.name] : [],
         );
         const original = (name: string) => temporaryNames.get(name) ?? name;
-        for (const [i, action] of actions.entries()) {
+        // 足す索引・CHECK 制約・外部キーは、ほかの変更をすべて当ててから足す（addsConstraint）
+        const order = [
+          ...actions.flatMap((action, i) => (addsConstraint(action) ? [] : [{ action, i, second: false }])),
+          ...actions.flatMap((action, i) =>
+            addsConstraint(action) ? [{ action, i, second: false }] : [{ action, i, second: true }],
+          ),
+        ];
+        for (const { action, i, second } of order) {
+          if (second) {
+            addInlineConstraints(state, action);
+            continue;
+          }
           // 同じ CHECK 制約を 2 回消してもエラーにならない（MySQL 8.4.13 で確かめた）ので、2 回目は飛ばす
           if (
             action.kind === 'dropCheck' &&
@@ -288,7 +302,7 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
           }
           const actionProblem = actionError(state, action, tables, droppedConstraints);
           error ??= actionProblem && [...temporaryNames].reduce((text, [temporary, name]) => text.split(temporary).join(name), actionProblem);
-          applyAlterAction(state, action, tables, droppedForeignKeys);
+          applyAlterAction(state, action, tables, droppedForeignKeys, false);
         }
         makePrimaryKeyNotNull(state, statement);
         pruneForeignKeyIndexes(state.table);
@@ -296,7 +310,12 @@ export function applyDdlStatements(statements: readonly DdlStatement[]): DdlSche
         // 列をすべて消すときは、ほかの誤りより先に ERROR 1090 になる（MySQL 8.4.13 で確かめた）
         if (state.known && state.table.columns.length === 0) error ??= structureError(state.table);
         error ??= positionError(state, statement, columnsBefore);
-        error ??= generatedDependencyError(state, columnsBefore);
+        error ??= generatedDependencyError(
+          state,
+          columnsBefore,
+          indexesBefore,
+          statement.actions.flatMap((a) => (a.kind === 'addColumn' ? [a.column.name] : [])),
+        );
         error ??= partitionReferencedError(state, statement, tables);
         error ??= foreignKeyIndexError(state, indexesBefore, tables);
         // 外部キーのために MySQL が作る索引も、索引の名前の重なりや無い列の誤りで数える（MySQL 8.4.13 で確かめた）
@@ -701,20 +720,41 @@ function positionError(state: DdlTableState, statement: DdlAlterTable, columnsBe
  * ALTER TABLE のあとも残る生成列・式の既定値・関数の索引の式が、消した列や名前を変えた列を使っている。MySQL は式を書き換えないのでエラーにする。
  * 同じ文で生成列も消すか、式を書き直せばエラーにならない（MySQL 8.4.13 で確かめた）
  */
-function generatedDependencyError(state: DdlTableState, columnsBefore: readonly DdlColumn[]): string | undefined {
+function generatedDependencyError(
+  state: DdlTableState,
+  columnsBefore: readonly DdlColumn[],
+  indexesBefore: readonly DdlIndex[] = state.table.indexes,
+  addedColumns: readonly string[] = [],
+): string | undefined {
   const gone = columnsBefore.filter((column) => columnIndex(state.table, column.name) < 0).map((column) => column.name);
   if (gone.length === 0) return undefined;
   const cannot = '消したり名前を変えたりすると MySQL はエラーにします';
+  // 同じ文で足した列と索引の式は、変えたあとの列の名前で列を探すので、無い列の誤り（ERROR 1054）になる（MySQL 8.4.13 で確かめた）
+  const unknown = (used: string, what: string) =>
+    `${what}が、表 ${tableName(state.table.table)} に無い列 ${used} を使っているので、MySQL はエラーにします（ERROR 1054）。`;
   for (const column of state.table.columns) {
+    const added = addedColumns.some((name) => sameName(name, column.name));
     const generated = column.generated && columnsInExpr(column.generated.expr, gone)[0];
-    if (generated) return `列 ${generated} は生成列 ${column.name} の式が使っているので、${cannot}（ERROR 3108）。`;
+    if (generated) {
+      return added
+        ? unknown(generated, `生成列 ${column.name} の式`)
+        : `列 ${generated} は生成列 ${column.name} の式が使っているので、${cannot}（ERROR 3108）。`;
+    }
     const byDefault = column.default?.kind === 'expr' && columnsInExpr(column.default.text, gone)[0];
-    if (byDefault) return `列 ${byDefault} は列 ${column.name} の既定値の式が使っているので、${cannot}（ERROR 3766）。`;
+    if (byDefault) {
+      return added
+        ? unknown(byDefault, `列 ${column.name} の既定値の式`)
+        : `列 ${byDefault} は列 ${column.name} の既定値の式が使っているので、${cannot}（ERROR 3766）。`;
+    }
   }
   for (const index of state.table.indexes) {
+    const added = indexesBefore.every((other) => !sameName(indexName(other), indexName(index)));
     for (const part of index.parts) {
       const used = part.expr !== undefined && columnsInExpr(part.expr, gone)[0];
-      if (used) return `列 ${used} は索引 ${indexName(index)} の式が使っているので、${cannot}（ERROR 3837）。`;
+      if (!used) continue;
+      return added
+        ? unknown(used, `索引 ${indexName(index)} の式`)
+        : `列 ${used} は索引 ${indexName(index)} の式が使っているので、${cannot}（ERROR 3837）。`;
     }
   }
   const partition = state.table.partition && readPartition(state.table.partition.text, gone);
@@ -2631,6 +2671,22 @@ function foreignKeyTypeError(
   return undefined;
 }
 
+/** ADD COLUMN・CHANGE・MODIFY の列に書いた PRIMARY KEY・UNIQUE・CHECK の、索引と制約を足す */
+function addInlineConstraints(state: DdlTableState, action: DdlAlterAction): void {
+  if (action.kind !== 'addColumn' && action.kind !== 'changeColumn' && action.kind !== 'modifyColumn') return;
+  for (const index of indexesFromColumn(action.column)) addIndex(state, index, action.sourceSpan);
+  for (const check of action.column.checks) addCheck(state, check, action.sourceSpan);
+}
+
+/**
+ * 1 つの ALTER TABLE の中で、あとから当てる変更か。MySQL は消す変更と、列・索引・制約を変える変更を、
+ * 書いた順によらず前の表の定義に当ててから、足す索引・CHECK 制約・外部キーを、変えたあとの列の名前で作る。
+ * 名前を書かなかった CHECK 制約には列に書いたものも含めて、書いた順に番号を付ける（どれも MySQL 8.4.13 で確かめた）
+ */
+function addsConstraint(action: DdlAlterAction): boolean {
+  return action.kind === 'addIndex' || action.kind === 'addCheck' || action.kind === 'addForeignKey';
+}
+
 /** 表の定義を変える変更か（ALGORITHM・ORDER BY などは、定義を変えない） */
 function changesDefinition(action: DdlAlterAction): boolean {
   return !['keys', 'tablespace', 'force', 'secondaryLoad', 'orderBy', 'validation', 'algorithm', 'lock'].includes(action.kind);
@@ -2641,6 +2697,7 @@ function applyAlterAction(
   action: DdlAlterAction,
   tables: readonly DdlTableState[],
   droppedForeignKeys: readonly string[] = [],
+  inline = true,
 ): void {
   const { table } = state;
   const span = action.sourceSpan;
@@ -2650,8 +2707,7 @@ function applyAlterAction(
       const column = inheritCharset(table, copyColumn(action.column));
       insertColumn(table.columns, column, action.position);
       mark(state, column, 'added', span);
-      for (const index of indexesFromColumn(action.column)) addIndex(state, index, span);
-      for (const check of column.checks) addCheck(state, check, span);
+      if (inline) addInlineConstraints(state, action);
       return;
     }
     case 'addIndex':
@@ -2765,9 +2821,7 @@ function applyAlterAction(
         renameReferencedColumn(tables, table.table, oldName, column.name, span);
       }
       dropOversizedPrefixes(state, column);
-      // CHANGE・MODIFY に書いた PRIMARY KEY・UNIQUE・CHECK は、索引と制約を足す
-      for (const index of indexesFromColumn(action.column)) addIndex(state, index, span);
-      for (const check of column.checks) addCheck(state, check, span);
+      if (inline) addInlineConstraints(state, action);
       return;
     }
     case 'renameColumn': {

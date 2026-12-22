@@ -172,6 +172,15 @@ ALTER TABLE f6 DROP FOREIGN KEY f6_ibfk_1;`);
     expect(state.table.checks.map((c) => c.name)).toEqual(['n1_chk_1', 'n1_chk_9', 'n1_chk_2']);
   });
 
+  it('ALTER TABLE では、名前を書かなかった CHECK 制約に、列に書いたものも含めて書いた順に番号を付ける', () => {
+    // 期待する名前は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
+    const state = onlyTable('CREATE TABLE n2 (a INT, b INT); ALTER TABLE n2 ADD CHECK (a > 0), ADD COLUMN c INT CHECK (c > 0)');
+    expect(state.table.checks.map((c) => [c.name, c.expr])).toEqual([
+      ['n2_chk_1', 'a > 0'],
+      ['n2_chk_2', 'c > 0'],
+    ]);
+  });
+
   it('表の照合順序を変えると文字セットも変わり、文字セットを変えると違う文字セットの照合順序は消える', () => {
     // 期待する定義は、同じ SQL を MySQL 8.4.13 で実行した SHOW CREATE TABLE と同じ
     const options = (sql: string) => onlyTable(sql).table.options.map((o) => [o.name, o.value]);
