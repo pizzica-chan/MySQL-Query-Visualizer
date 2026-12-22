@@ -1135,6 +1135,26 @@ describe('WITH と WINDOW 句', () => {
   });
 });
 
+describe('GROUP BY の無い HAVING', () => {
+  const sectionsOf = (sql: string) => {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    return buildQueryEffect(result.query, 'japanese');
+  };
+
+  it('集約が無くても、HAVING の条件を出す', () => {
+    const effect = sectionsOf('SELECT a FROM t HAVING a > 1');
+    expect(effect.sections.map((s) => s.title)).toContain('HAVING 条件（集約が無いので、1 行ずつ絞り込む）');
+    expect(effect.summary).not.toContain('全体集約');
+  });
+
+  it('HAVING だけに集約関数があるときも、全体を 1 グループとして説明する', () => {
+    const effect = sectionsOf('SELECT 1 FROM t HAVING COUNT(*) > 1');
+    expect(effect.summary).toContain('全体集約');
+    expect(lineTexts(effect.sections.find((s) => s.title === '集約'))[0]).toContain('全体を1グループとして計算');
+  });
+});
+
 describe('UNION 全体の ORDER BY / LIMIT', () => {
   it('括弧の無い最後のブランチに書いた LIMIT を、そのブランチだけの絞り込みとして説明しない', () => {
     const result = parseMySqlQuery('SELECT a FROM t UNION SELECT b FROM u UNION ALL SELECT c FROM v ORDER BY 1 LIMIT 3');

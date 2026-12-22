@@ -89,7 +89,7 @@ const COUNT_DISTINCT_PATTERN = /(?<![\w$.`\u0080-\uFFFF])COUNT\s*\(\s*DISTINCT\b
  * 行をグループにまとめる集約関数を含むか。OVER の付く呼び出しはウィンドウ関数で、行をまとめずに各行へ値を付けるので数えない。
  * 文字列リテラルの中の `SUM(` は関数ではないので、maskNonCode で隠してから探す
  */
-function hasGroupingAggregate(col: SelectColumn): boolean {
+function hasGroupingAggregate(col: Pick<SelectColumn, 'expression'>): boolean {
   const masked = maskNonCode(col.expression);
   for (const match of masked.matchAll(AGGREGATE_CALL_RE)) {
     const callEnd = readBalancedParenEnd(masked, match.index + match[0].length - 1);
@@ -97,6 +97,14 @@ function hasGroupingAggregate(col: SelectColumn): boolean {
     return true;
   }
   return false;
+}
+
+/** GROUP BY が無くても、SELECT の列か HAVING に集約関数があれば、全体を 1 グループにまとめる */
+function groupsWholeResult(query: ParsedQuery): boolean {
+  const aggregatesIn = (node: ConditionNode | undefined): boolean =>
+    node !== undefined &&
+    (node.children?.length ? node.children.some(aggregatesIn) : hasGroupingAggregate({ expression: node.label }));
+  return query.groupBy.length === 0 && (query.columns.some(hasGroupingAggregate) || aggregatesIn(query.having));
 }
 
 function columnLabel(col: SelectColumn): string {
@@ -216,7 +224,6 @@ function positionItemText(item: string, query: ParsedQuery): string {
 function describeAggregateLinesJapanese(query: ParsedQuery): EffectLine[] {
   if (query.statementType !== 'SELECT') return [];
 
-  const aggregateCols = query.columns.filter(hasGroupingAggregate);
   const countDistinctCols = query.columns.filter((c) => COUNT_DISTINCT_PATTERN.test(c.expression));
   const lines: EffectLine[] = [];
 
@@ -230,7 +237,7 @@ function describeAggregateLinesJapanese(query: ParsedQuery): EffectLine[] {
     if (query.groupByModifier) {
       lines.push({ text: `${query.groupByModifier} — 小計と総計の行も加わる` });
     }
-  } else if (aggregateCols.length > 0) {
+  } else if (groupsWholeResult(query)) {
     lines.push({ text: '集約関数のみ — 全体を1グループとして計算（結果は最大1行）' });
   }
 
@@ -608,6 +615,9 @@ function buildTablePresenceGroups(
   ];
 }
 
+/** NATURAL JOIN の結合条件。解析結果の condition は「NATURAL JOIN」で、何が等しい行を結ぶかが読み取れない */
+const NATURAL_CONDITION_LABEL = '同じ名前の列の値が等しい（NATURAL JOIN）';
+
 function describeJoinJapanese(
   join: JoinEdge,
   tables: TableRef[],
@@ -620,11 +630,11 @@ function describeJoinJapanese(
   // 結合の説明文は、実際の結合の種類（join.type）で選ぶ。表示用の名前（NATURAL LEFT JOIN）で引くと説明文に当たらず、
   // 行を残す側を書かない JOIN の説明になる（NATURAL LEFT JOIN と NATURAL RIGHT JOIN の説明から LEFT と RIGHT が消えていた）
   const joinType = join.type;
-  const condition = join.condition;
+  const condition = join.isNatural ? NATURAL_CONDITION_LABEL : join.condition;
 
   if (effectiveInner) {
     const preservedLabel = join.type === 'LEFT JOIN' ? left : right;
-    return formatEffectiveInnerJoinScopeLine(join, preservedLabel, effectiveInner.nullableTable, effectiveInner.reasons);
+    return formatEffectiveInnerJoinScopeLine({ ...join, condition }, preservedLabel, effectiveInner.nullableTable, effectiveInner.reasons);
   }
 
   // ON / USING の無い INNER JOIN（カンマ結合を含む）と STRAIGHT_JOIN も、MySQL では CROSS JOIN と同じく
@@ -1111,15 +1121,17 @@ function describeAggregation(query: ParsedQuery, mode: QueryEffectMode): QueryEf
   if (query.statementType !== 'SELECT') return [];
 
   const aggregateLines = describeAggregateLines(query, mode);
-  if (aggregateLines.length === 0 && query.groupBy.length === 0) return [];
+  if (query.groupBy.length === 0 && !groupsWholeResult(query)) {
+    // 集約の無い SQL の HAVING は、SELECT の列を使って 1 行ずつ絞り込む（MySQL 8.4 Reference Manual の SELECT:
+    // The MySQL extension permits HAVING to refer to columns in the SELECT list）
+    const title = mode === 'japanese' ? 'HAVING 条件（集約が無いので、1 行ずつ絞り込む）' : 'HAVING';
+    const rowHaving = describeFilterSection(query.having, title, mode);
+    return rowHaving ? [rowHaving] : [];
+  }
 
-  const sections: QueryEffectSection[] = [
-    {
-      kind: 'aggregate',
-      title: '集約',
-      lines: aggregateLines,
-    },
-  ];
+  // SQL の形の説明では、HAVING だけに集約関数があると、この節に書くものが無い
+  const sections: QueryEffectSection[] =
+    aggregateLines.length > 0 ? [{ kind: 'aggregate', title: '集約', lines: aggregateLines }] : [];
 
   const havingTitle =
     mode === 'japanese'
@@ -1230,8 +1242,7 @@ function buildSummary(query: ParsedQuery, meta: (typeof ACTION_LABELS)[ParsedQue
     query.statementType === 'SELECT' && query.groupBy.length > 0
       ? '（グループ集約後）'
       : query.statementType === 'SELECT' &&
-          query.groupBy.length === 0 &&
-          query.columns.some(hasGroupingAggregate)
+          groupsWholeResult(query)
         ? '（全体集約）'
         : '';
   const limit = formatLimitSummary(query);
