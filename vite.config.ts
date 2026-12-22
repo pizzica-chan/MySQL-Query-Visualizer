@@ -60,7 +60,8 @@ export default defineConfig({
   plugins: [react(), fixDistHtml()],
   build: {
     cssCodeSplit: false,
-    target: 'es2015',
+    // BigInt を使うので ES2020 にする。es2015 では BigInt の ** が Math.pow に書き換わり、実行時にエラーになる
+    target: 'es2020',
     rollupOptions: {
       output: {
         format: 'iife',
