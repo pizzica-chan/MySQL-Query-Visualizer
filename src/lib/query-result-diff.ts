@@ -594,7 +594,14 @@ function conditionDiffDetails(
   sigB: string,
 ): string[] {
   if (sigA === sigB) return [];
-  return [`A: ${conditionSummary(a)}`, `B: ${conditionSummary(b)}`];
+  const summaryA = conditionSummary(a);
+  const summaryB = conditionSummary(b);
+  const details = [`A: ${summaryA}`, `B: ${summaryB}`];
+  // サブクエリは要約で書くので、中身だけが違うと A と B が同じ文になる
+  const hasNested = (node: ConditionNode | undefined): boolean =>
+    node !== undefined && (node.nestedQuery !== undefined || (node.children ?? []).some(hasNested));
+  if (summaryA === summaryB && (hasNested(a) || hasNested(b))) details.unshift('条件の中のサブクエリの内容が異なります');
+  return details;
 }
 
 /**

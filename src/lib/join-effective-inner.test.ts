@@ -31,7 +31,7 @@ function analysisForJoin(query: ParsedQuery, joinId: string) {
 describe('join-effective-inner', () => {
   describe('analyzeEffectiveInnerJoins', () => {
     describe('後続 INNER JOIN', () => {
-      it('サンプル SQL で order_items LEFT JOIN を inner_join / where / having で検出する', () => {
+      it('サンプル SQL で order_items LEFT JOIN を inner_join / where で検出する', () => {
         const query = parseSql(SAMPLE_SQL);
         const oiJoin = leftJoinByCondition(query, 'oi.order_id');
         expect(oiJoin).toBeDefined();
@@ -42,9 +42,8 @@ describe('join-effective-inner', () => {
           true,
         );
         expect(analysis!.reasons.some((r) => r.kind === 'where' && r.label.includes('oi.quantity'))).toBe(true);
-        expect(analysis!.reasons.some((r) => r.kind === 'having' && r.label.includes('oi.quantity'))).toBe(
-          true,
-        );
+        // GROUP BY に o.id が無く、明細のある注文と無い注文が同じグループに入るので、HAVING の SUM は根拠にならない
+        expect(analysis!.reasons.some((r) => r.kind === 'having')).toBe(false);
       });
 
       it('文字列リテラル内の `b.` はテーブル参照として数えない', () => {
@@ -261,8 +260,30 @@ describe('join-effective-inner', () => {
         ['BIT_OR は未結合のグループで 0 を返す', 'GROUP BY a.id HAVING BIT_OR(b.flags) = 0'],
         ['GROUP BY が無いと全体が 1 つのグループになる', 'HAVING SUM(b.q) > 1'],
         ['WITH ROLLUP の小計の行は未結合の行も含む', 'GROUP BY a.id WITH ROLLUP HAVING SUM(b.q) > 1'],
+        ['ON の列で分けないと、未結合の行と結合できた行が同じグループに入る', 'GROUP BY a.country HAVING SUM(b.q) > 1'],
+        ['番号で分けた列も、ON の列でなければ同じ', 'GROUP BY 2 HAVING SUM(b.q) > 1'],
       ])('HAVING の集約を根拠にしない: %s', (_name, tail) => {
-        const query = parseSql(`SELECT a.id FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id ${tail}`);
+        const query = parseSql(`SELECT a.id, a.country FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id ${tail}`);
+        expect(analyzeEffectiveInnerJoins(query)).toEqual([]);
+      });
+
+      it.each([
+        ['ON の列で分ける', 'b.a_id = a.id', 'GROUP BY a.id'],
+        ['ON の列のほかの列でも分ける', 'b.a_id = a.id', 'GROUP BY a.country, `a`.`ID`'],
+        ['番号で ON の列を指す', 'b.a_id = a.id', 'GROUP BY 1'],
+        ['ON に相手の表の条件もある', 'b.a_id = a.id AND b.kind = 1 AND LOWER(b.name) = a.id', 'GROUP BY a.id'],
+      ])('HAVING の集約を根拠にする: %s', (_name, on, groupBy) => {
+        const query = parseSql(`SELECT a.id, a.country FROM table_a a LEFT JOIN table_b b ON ${on} ${groupBy} HAVING SUM(b.q) > 1`);
+        expect(analyzeEffectiveInnerJoins(query)).toHaveLength(1);
+      });
+
+      it.each([
+        ['ON の列の 1 つが GROUP BY に無い', 'b.a_id = a.id AND b.kind = a.kind'],
+        ['ON の列に表の名前が無い', 'a_id = a.id'],
+        ['ON にサブクエリがある', 'b.a_id = a.id AND b.k IN (SELECT t.k FROM t WHERE t.x = a.x)'],
+        ['ON にストアドファンクションがある', 'b.a_id = a.id AND my_func(a.id) = 1'],
+      ])('未結合の行だけのグループになると言えなければ、HAVING を根拠にしない: %s', (_name, on) => {
+        const query = parseSql(`SELECT a.id FROM table_a a LEFT JOIN table_b b ON ${on} GROUP BY a.id HAVING SUM(b.q) > 1`);
         expect(analyzeEffectiveInnerJoins(query)).toEqual([]);
       });
 
@@ -735,7 +756,7 @@ describe('表の参照の見つけ方（日本語の名前・引用符の要る�
 
   it('HAVING を除く正規化では、HAVING で実質 INNER JOIN になった結合を経由して前の結合を正規化しない', () => {
     const query = parseSql(
-      'SELECT a.id FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id LEFT JOIN table_c c ON c.b_id = b.id GROUP BY a.id HAVING SUM(c.v) > 0',
+      'SELECT a.id FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id LEFT JOIN table_c c ON c.b_id = b.id GROUP BY a.id, b.id HAVING SUM(c.v) > 0',
     );
     expect(normalizeEffectiveInnerJoins(query).joins.map((j) => j.type)).toEqual(['INNER JOIN', 'INNER JOIN']);
     expect(normalizeEffectiveInnerJoins(query, { ignoreHavingReasons: true }).joins.map((j) => j.type)).toEqual([

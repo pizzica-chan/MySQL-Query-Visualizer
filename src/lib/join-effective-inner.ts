@@ -382,31 +382,97 @@ function leafReasonText(leaf: NullRejectingLeaf): string {
   return leaf.negated ? `NOT (${leaf.node.label})` : leaf.node.label;
 }
 
+/** ON の式に列と一緒に書ける語。これ以外の語は、表の名前を付けていない列かもしれない */
+const CONDITION_WORDS = new Set(['and', 'or', 'not', 'is', 'null', 'in', 'between', 'like', 'escape', 'true', 'false', 'unknown', 'div', 'mod']);
+
+/** 列の名前（引用符を外して小文字にしたもの） */
+function normalizedName(name: string): string {
+  return name.replace(/`/g, '').toLowerCase();
+}
+
+/**
+ * 式が読む列を「表.列」の形で返す。表の名前を付けていない列や、サブクエリ、値の決まり方が分からない関数を含み、
+ * どの列で値が決まるかを言い切れないときは null
+ */
+function qualifiedColumnsOf(expr: ExprText): string[] | null {
+  const masked = maskLiteralsAndComments(expr.text);
+  const columns: string[] = [];
+  let rest = '';
+  let pos = 0;
+  for (const ref of expr.refs) {
+    const column = /^\s*\.\s*(`(?:[^`]|``)*`|[\w$\u0080-\uFFFF]+)/u.exec(masked.slice(ref.end));
+    if (!column) return null;
+    columns.push(`${ref.name.toLowerCase()}.${normalizedName(column[1]!)}`);
+    // `db.t.c` の db は、記録した参照では範囲の外に残るので、名前の前の「db.」も除く
+    rest += `${masked.slice(pos, ref.start).replace(/(?:`(?:[^`]|``)*`|[\w$\u0080-\uFFFF]+)\s*\.\s*$/u, '')} `;
+    pos = ref.end + column[0].length;
+  }
+  rest += masked.slice(pos);
+  if (rest.includes('`') || rest.includes('@')) return null;
+  for (const match of rest.matchAll(/([\w$\u0080-\uFFFF]+)\s*(\()?/gu)) {
+    const word = match[1]!.toLowerCase();
+    if (/^\d/.test(word) || CONDITION_WORDS.has(word)) continue;
+    if (!match[2] || !NULL_PROPAGATING_FUNCTIONS.has(word)) return null;
+  }
+  return columns;
+}
+
+/** GROUP BY に書いた「表.列」。GROUP BY 1 のような番号は、SELECT のその番号の列で読む */
+function groupedColumns(query: ParsedQuery): Set<string> {
+  const grouped = new Set<string>();
+  for (const { text: written } of query.groupBy) {
+    const text = /^\d+$/.test(written.trim()) ? (query.columns[Number(written) - 1]?.expression ?? '') : written;
+    const column = /^\s*(?:(?:`(?:[^`]|``)*`|[\w$\u0080-\uFFFF]+)\s*\.\s*)?(`(?:[^`]|``)*`|[\w$\u0080-\uFFFF]+)\s*\.\s*(`(?:[^`]|``)*`|[\w$\u0080-\uFFFF]+)\s*$/u.exec(text);
+    if (column) grouped.add(`${normalizedName(column[1]!)}.${normalizedName(column[2]!)}`);
+  }
+  return grouped;
+}
+
+/**
+ * 同じグループの行は、相手が見つかった行だけか、見つからなかった行だけになるか。
+ * ON が読む列のうち、NULL で埋まらない側の列がすべて GROUP BY にあれば、同じグループの行は、相手が見つかるかどうかも同じになる。
+ * `ON o.user_id = u.id GROUP BY u.id` はなる。`GROUP BY u.country` は、注文のある人と無い人が同じグループに入るので、ならない
+ */
+function groupsSeparateUnmatchedRows(query: ParsedQuery, join: JoinEdge, nullableTables: TableRef[]): boolean {
+  if (query.groupBy.length === 0 || query.groupByModifier) return false;
+  const nullable = new Set(
+    nullableTables.flatMap((table) => tableReferenceIdentifiers(table, query.tables)).map((id) => id.toLowerCase()),
+  );
+  const grouped = groupedColumns(query);
+  const check = (node: ConditionNode): boolean => {
+    if (node.nestedQuery) return false;
+    if (node.children?.length) return node.children.every(check);
+    const columns = qualifiedColumnsOf(nodeExpr(node, 'label')!);
+    return columns !== null && columns.every((column) => nullable.has(column.slice(0, column.lastIndexOf('.'))) || grouped.has(column));
+  };
+  const root = join.layoutConditionRoot ?? join.conditionRoot;
+  return root !== undefined && check(root);
+}
+
 /**
  * HAVING の葉が、未結合の行のグループを除く根拠になるか。
  *
  * 集約はグループの行をまとめた値なので、次のときは根拠にしない。
  * - NULL だけのグループでも NULL を返さない集約を含む（`HAVING COUNT(o.id) = 0` は未結合の行だけを残す）
- * - GROUP BY が無い、または WITH ROLLUP が付く。未結合の行と結合できた行が同じグループ（小計の行を含む）に入る
- *
- * `GROUP BY u.id HAVING SUM(o.x) > 0` は、u.id が一意なら未結合の u の行だけのグループができ、
- * SUM が NULL になり、HAVING で除かれる。GROUP BY の列が一意かは SQL だけでは分からないので、ここは一意とみなしている
+ * - 未結合の行と結合できた行が、同じグループ（WITH ROLLUP の小計の行を含む）に入ることがある。
+ *   未結合の行も COUNT(*) などの集計に入ったまま残る
  */
-function isGroupLevelNullRejecting(leaf: NullRejectingLeaf, query: ParsedQuery): boolean {
+function isGroupLevelNullRejecting(leaf: NullRejectingLeaf, groupsSeparate: boolean): boolean {
   const text = maskExprLiterals(leaf.node.label);
   if (!AGGREGATE_CALL_RE.test(text)) return true;
   if (NON_NULL_AGGREGATE_CALL_RE.test(text)) return false;
-  return query.groupBy.length > 0 && !query.groupByModifier;
+  return groupsSeparate;
 }
 
 function collectConditionReasons(
   query: ParsedQuery,
   kind: 'where' | 'having',
   identifiers: string[],
+  groupsSeparate = false,
 ): EffectiveInnerReason[] {
   const prefix = kind === 'where' ? 'WHERE' : 'HAVING';
   const leaves = collectNullRejectingLeaves(kind === 'where' ? query.where : query.having, identifiers);
-  const usable = kind === 'having' ? leaves.filter((leaf) => isGroupLevelNullRejecting(leaf, query)) : leaves;
+  const usable = kind === 'having' ? leaves.filter((leaf) => isGroupLevelNullRejecting(leaf, groupsSeparate)) : leaves;
   return usable.map((leaf) => ({
     kind,
     label: `${prefix}: ${leafReasonText(leaf)}`,
@@ -459,6 +525,7 @@ function reasonsForNullableTable(
   nullableTable: TableRef,
   effectiveInnerJoinIds: ReadonlySet<string>,
   ignoreHavingReasons: boolean,
+  groupsSeparate: boolean,
 ): EffectiveInnerReason[] {
   const identifiers = tableReferenceIdentifiers(nullableTable, query.tables);
   if (identifiers.length === 0) return [];
@@ -466,7 +533,7 @@ function reasonsForNullableTable(
   return dedupeReasons([
     ...findSubsequentInnerJoinReasons(query.joins, query.tables, joinIndex, identifiers, effectiveInnerJoinIds),
     ...collectConditionReasons(query, 'where', identifiers),
-    ...(ignoreHavingReasons ? [] : collectConditionReasons(query, 'having', identifiers)),
+    ...(ignoreHavingReasons ? [] : collectConditionReasons(query, 'having', identifiers, groupsSeparate)),
   ]);
 }
 
@@ -487,6 +554,7 @@ export function analyzeEffectiveInnerJoins(
 
     const reasons: EffectiveInnerReason[] = [];
     const nullableTableIds: string[] = [];
+    const groupsSeparate = groupsSeparateUnmatchedRows(query, join, sideTables);
 
     for (const nullableTable of sideTables) {
       const tableReasons = reasonsForNullableTable(
@@ -495,6 +563,7 @@ export function analyzeEffectiveInnerJoins(
         nullableTable,
         effectiveInnerJoinIds,
         options?.ignoreHavingReasons ?? false,
+        groupsSeparate,
       );
       if (tableReasons.length === 0) continue;
       nullableTableIds.push(nullableTable.id);

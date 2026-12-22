@@ -470,4 +470,46 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
     'SELECT COALESCE(t.a IN (1, 2), 3) AS v FROM t',
     'SELECT COALESCE(t.a IN (1), 2, 3) AS v FROM t',
   ),
+
+  // --- 外側と同じ表を読む相関サブクエリ（どちらの別名も実テーブル名にして、外側と内側の違いを見落としていた） ---
+  different(
+    '相関サブクエリで、外側と内側の同じ表の大小が逆',
+    'SELECT x.id FROM t x WHERE NOT EXISTS (SELECT 1 FROM t s WHERE s.k = x.k AND s.d > x.d)',
+    'SELECT x.id FROM t x WHERE NOT EXISTS (SELECT 1 FROM t s WHERE s.k = x.k AND x.d > s.d)',
+  ),
+  different(
+    '別名の無い外側の表',
+    'SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE s.a < t.a)',
+    'SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM t s WHERE t.a < s.a)',
+  ),
+  different(
+    '別名の無い内側の表',
+    'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.a < x.a)',
+    'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE x.a < t.a)',
+  ),
+  different(
+    'データベース名付きの同じ表',
+    'SELECT db.t.id FROM db.t WHERE EXISTS (SELECT 1 FROM db.t s WHERE s.a < db.t.a)',
+    'SELECT db.t.id FROM db.t WHERE EXISTS (SELECT 1 FROM db.t s WHERE db.t.a < s.a)',
+  ),
+  different(
+    'SELECT の列のサブクエリが読む、外側と内側の同じ表',
+    'SELECT x.id, (SELECT COUNT(*) FROM t s WHERE s.a < x.a) AS n FROM t x',
+    'SELECT x.id, (SELECT COUNT(*) FROM t s WHERE x.a < s.a) AS n FROM t x',
+  ),
+  different(
+    '3 段の入れ子の、1 つ外側と 2 つ外側の同じ表',
+    'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t z WHERE EXISTS (SELECT 1 FROM t s WHERE s.a < x.a))',
+    'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t z WHERE EXISTS (SELECT 1 FROM t s WHERE s.a < z.a))',
+  ),
+  different(
+    '派生テーブルの別名と同じ名前の表',
+    'SELECT x.id FROM (SELECT 1 AS a) o JOIN o x ON x.a < o.a',
+    'SELECT x.id FROM (SELECT 1 AS a) o JOIN o x ON o.a < x.a',
+  ),
+  same(
+    '外側と同じ表を読む相関サブクエリの、別名だけの変更',
+    'SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t s WHERE s.a < x.a)',
+    'SELECT y.id FROM t y WHERE EXISTS (SELECT 1 FROM t r WHERE r.a < y.a)',
+  ),
 ];
