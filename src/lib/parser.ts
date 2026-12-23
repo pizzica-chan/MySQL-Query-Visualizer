@@ -2621,6 +2621,13 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       },
     };
   } catch (err) {
+    // 式や括弧の入れ子をたどる途中でスタックが足りなくなった（AND や OR を何千もつないだ SQL など）
+    if (err instanceof RangeError) {
+      return {
+        success: false,
+        error: { message: 'つないだ条件か入れ子が多すぎて、解析できませんでした。条件の一部を外すか、同じ列を比べる OR を IN (…) にまとめると、解析できることがあります' },
+      };
+    }
     if (err instanceof UnsupportedRewrite && err.rewrite.kind === 'columns') {
       const span = { start: toInputOffset(err.rewrite.list.start), end: toInputOffset(err.rewrite.list.end) };
       const at = lineColumnAt(sql, span.start);

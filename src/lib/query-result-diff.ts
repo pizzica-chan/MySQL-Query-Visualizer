@@ -792,6 +792,12 @@ function setClauseSignature(set: SetClause): string {
   ].join('|');
 }
 
+/** 式に書いた語と、バッククォートで囲んだ名前（小文字）。文字列とコメントの中は入れない */
+function namesIn(expression: string): string[] {
+  const pattern = /'(?:[^'\\]|\\[^]|'')*'|"(?:[^"\\]|\\[^]|"")*"|\/\*[^]*?\*\/|`((?:[^`]|``)*)`|([\w$\u0080-\uffff]+)/g;
+  return [...expression.matchAll(pattern)].flatMap(([, quoted, word]) => quoted?.replaceAll('``', '`') ?? word ?? []).map((name) => name.toLowerCase());
+}
+
 /**
  * SET 句全体のシグネチャ。
  * 単一テーブルの UPDATE では、MySQL は代入を左から順に評価する（`SET x = x + 1, y = x` の y は更新後の x）。
@@ -802,17 +808,19 @@ function setClausesSignature(sets: SetClause[]): string {
   const signatures = sets.map(setClauseSignature);
   // 列名だけで照らす。複数テーブルの UPDATE では `SET a.x = b.x, b.x = 1` のように
   // 同じ列名を別のテーブルで代入するので、自分と同じ列名を除くと順序の依存を見落とす
-  const orderMatters = sets.some((set, index) => {
-    const value = maskNonCode(set.value ?? '').toLowerCase();
-    return sets.some((other, otherIndex) => {
-      const column = normalizeExpr(other.column);
-      return (
-        otherIndex !== index &&
-        column !== '' &&
-        new RegExp(`(?<![\\w$])${escapeRegExp(column)}(?![\\w$])`).test(value)
-      );
-    });
+  const assignedBy = new Map<string, Set<number>>();
+  sets.forEach((set, index) => {
+    const column = normalizeExpr(set.column);
+    if (column === '') return;
+    if (!assignedBy.has(column)) assignedBy.set(column, new Set());
+    assignedBy.get(column)!.add(index);
   });
+  const orderMatters = sets.some((set, index) =>
+    namesIn(set.value ?? '').some((name) => {
+      const assigned = assignedBy.get(name);
+      return assigned !== undefined && (assigned.size > 1 || !assigned.has(index));
+    }),
+  );
   return (orderMatters ? signatures : [...signatures].sort()).join('\0');
 }
 

@@ -1135,11 +1135,30 @@ function joinGroupEdits(groups: readonly JoinGroup[]): SqlEdit[] {
   );
 }
 
-/** 後ろから書き換える。同じ位置では、差し込む文字列を、置き換える所の前に並び順のまま置く */
+/**
+ * 重ならない書き換えをまとめて入れる。同じ位置では、差し込む文字列を、置き換える所の前に並び順のまま置く。
+ * 1 つずつ入れると、書き換えのたびに SQL 全体を作り直すので、<=> が何千もある SQL で数秒かかる
+ */
 function applyEdits(state: ProcessState, edits: readonly SqlEdit[]): void {
+  if (edits.length === 0) return;
   const ordered = edits.map((edit, index) => ({ ...edit, index }));
-  ordered.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
-  for (const { start, end, text } of ordered) spliceProcessed(state, start, end, text);
+  ordered.sort((a, b) => a.start - b.start || a.end - b.end || a.index - b.index);
+  const sql: string[] = [];
+  const offsets: number[] = [];
+  const copy = (start: number, end: number) => {
+    sql.push(state.sql.slice(start, end));
+    for (let i = start; i < end; i += 1) offsets.push(state.processedToOriginal[i]!);
+  };
+  let pos = 0;
+  for (const { start, end, text } of ordered) {
+    copy(pos, start);
+    sql.push(text);
+    for (const offset of originalOffsetsForInsertion(state, start, end, text.length)) offsets.push(offset);
+    pos = end;
+  }
+  copy(pos, state.sql.length);
+  state.sql = sql.join('');
+  state.processedToOriginal = offsets;
 }
 
 export function preprocessSqlForParser(
@@ -1225,15 +1244,16 @@ function remapSqlFragment(map: number[], fragment: SqlFragment): SqlFragment {
 function remapConditionNode(
   map: number[],
   node: ConditionNode | undefined,
-  originalSql?: string,
+  originalSql: string | undefined,
+  remapped: Map<ParsedQuery, ParsedQuery>,
 ): ConditionNode | undefined {
   if (!node) return undefined;
   const sourceSpan = remapSourceSpan(map, node.sourceSpan);
   const children = node.children
-    ?.map((child) => remapConditionNode(map, child, originalSql))
+    ?.map((child) => remapConditionNode(map, child, originalSql, remapped))
     .filter((child): child is ConditionNode => Boolean(child));
   const nestedQuery = node.nestedQuery
-    ? remapParsedQuerySpans(map, node.nestedQuery, originalSql)
+    ? remapParsedQuerySpans(map, node.nestedQuery, originalSql, remapped)
     : undefined;
   return {
     ...node,
@@ -1315,12 +1335,19 @@ function extendColumnSpanWithAlias(
   return { start: span.start, end: aliasEnd };
 }
 
+/**
+ * 解析結果の範囲を、前処理前の SQL の座標に戻す。同じ問い合わせを指す所は、戻したあとも同じものを指すようにする。
+ * 別々に写すと、CTE が前の CTE を順に読む SQL で、写す数が CTE の数の 2 乗になる
+ */
 export function remapParsedQuerySpans(
   map: number[],
   query: ParsedQuery,
   originalSql?: string,
+  remapped = new Map<ParsedQuery, ParsedQuery>(),
 ): ParsedQuery {
-  return {
+  const known = remapped.get(query);
+  if (known) return known;
+  const result: ParsedQuery = {
     ...query,
     sourceSpan: remapSourceSpan(map, query.sourceSpan),
     // straightJoinHintSpan は前処理時点で元 SQL 座標
@@ -1329,14 +1356,14 @@ export function remapParsedQuerySpans(
       ...table,
       sourceSpan: remapSourceSpan(map, table.sourceSpan),
       derivedQuery: table.derivedQuery
-        ? remapParsedQuerySpans(map, table.derivedQuery, originalSql)
+        ? remapParsedQuerySpans(map, table.derivedQuery, originalSql, remapped)
         : undefined,
     })),
     joins: query.joins.map((join) => ({
       ...join,
       sourceSpan: remapSourceSpan(map, join.sourceSpan),
-      conditionRoot: remapConditionNode(map, join.conditionRoot, originalSql),
-      layoutConditionRoot: remapConditionNode(map, join.layoutConditionRoot, originalSql),
+      conditionRoot: remapConditionNode(map, join.conditionRoot, originalSql, remapped),
+      layoutConditionRoot: remapConditionNode(map, join.layoutConditionRoot, originalSql, remapped),
     })),
     columns: query.columns.map((col) => {
       let sourceSpan = remapSourceSpan(map, col.sourceSpan);
@@ -1345,8 +1372,8 @@ export function remapParsedQuerySpans(
       }
       return { ...col, sourceSpan };
     }),
-    where: remapConditionNode(map, query.where, originalSql),
-    having: remapConditionNode(map, query.having, originalSql),
+    where: remapConditionNode(map, query.where, originalSql, remapped),
+    having: remapConditionNode(map, query.having, originalSql, remapped),
     groupBy: query.groupBy.map((g) => remapSqlFragment(map, g)),
     orderBy: query.orderBy.map((o) => remapSqlFragment(map, o)),
     limitSpan: remapSourceSpan(map, query.limitSpan),
@@ -1354,15 +1381,15 @@ export function remapParsedQuerySpans(
     ctes: query.ctes?.map((cte) => ({
       ...cte,
       sourceSpan: remapSourceSpan(map, cte.sourceSpan),
-      query: remapParsedQuerySpans(map, cte.query, originalSql),
+      query: remapParsedQuerySpans(map, cte.query, originalSql, remapped),
     })),
     unionBranches: query.unionBranches?.map((branch) => ({
       ...branch,
       sourceSpan: remapSourceSpan(map, branch.sourceSpan),
-      query: remapParsedQuerySpans(map, branch.query, originalSql),
+      query: remapParsedQuerySpans(map, branch.query, originalSql, remapped),
     })),
     embeddedSubqueries: query.embeddedSubqueries?.map((sub) =>
-      remapParsedQuerySpans(map, sub, originalSql),
+      remapParsedQuerySpans(map, sub, originalSql, remapped),
     ),
     unionTail: query.unionTail
       ? {
@@ -1373,6 +1400,8 @@ export function remapParsedQuerySpans(
         }
       : undefined,
   };
+  remapped.set(query, result);
+  return result;
 }
 
 /**

@@ -112,4 +112,18 @@ describe('SQL パーサーが読めない書き方の書き換え', () => {
     expect(count('b.x <=> 1 AND BINARY b.y = 1')).toBe(1);
     expect(count('b.x SOUNDS LIKE a.x')).toBe(1);
   });
+
+  it('CTE を順に読む SQL で、同じ CTE の中身を何度も写さない', () => {
+    const ctes = Array.from({ length: 40 }, (_, i) => `c${i} AS (SELECT a FROM ${i === 0 ? 't' : `c${i - 1}`})`);
+    const query = parse(`WITH ${ctes.join(', ')} SELECT * FROM c39`);
+    const seen = new Set<ParsedQuery>();
+    const visit = (current: ParsedQuery) => {
+      if (seen.has(current)) return;
+      seen.add(current);
+      current.tables.forEach((table) => table.derivedQuery && visit(table.derivedQuery));
+      current.ctes?.forEach((cte) => visit(cte.query));
+    };
+    visit(query);
+    expect(seen.size).toBe(41);
+  });
 });

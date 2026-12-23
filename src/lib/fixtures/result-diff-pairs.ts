@@ -27,6 +27,11 @@ const different = (name: string, a: string, b: string): ResultDiffPair => ({ nam
 const same = (name: string, a: string, b: string): ResultDiffPair => ({ name, a, b, expect: 'same' });
 
 export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
+  different(
+    'SET の右辺で、バッククォートの要る名前の列を読むときの代入の順',
+    'UPDATE t SET `a b` = 1, c = `a b`',
+    'UPDATE t SET c = `a b`, `a b` = 1',
+  ),
   // --- 括弧でまとめた JOIN ---
   different(
     '括弧を外すと、c の無い a の行が除かれる',
