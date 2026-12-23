@@ -23,26 +23,33 @@ type AstNode = Record<string, unknown> & {
 const LOGICAL_LEVELS: string[][] = [['OR', '||'], ['XOR'], ['AND', '&&']];
 const LOGICAL_OPERATORS = new Set(LOGICAL_LEVELS.flat());
 
+/** 計算の演算子。優先順位の低い順（14.4.1）。SQL パーサーは `a | b + c` を `(a | b) + c`、`a * b ^ c` を `(a * b) ^ c` と読む */
+const ARITHMETIC_LEVELS: string[][] = [['|'], ['&'], ['<<', '>>'], ['+', '-'], ['*', '/', '%', 'DIV', 'MOD'], ['^']];
+const ARITHMETIC_OPERATORS = new Set(ARITHMETIC_LEVELS.flat());
+
 function isNode(value: unknown): value is AstNode {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function logicalOperator(node: unknown): string | null {
+function operatorIn(node: unknown, operators: ReadonlySet<string>): string | null {
   if (!isNode(node) || node.type !== 'binary_expr' || typeof node.operator !== 'string') return null;
   const op = node.operator.toUpperCase();
-  return LOGICAL_OPERATORS.has(op) ? op : null;
+  return operators.has(op) ? op : null;
 }
 
-/** 括弧の無い論理演算の並びを、オペランドと演算子が交互に並ぶ列にする */
-function flatten(node: AstNode, items: Array<AstNode | string>, isRoot: boolean): void {
-  const op = logicalOperator(node);
-  if (op === null || (!isRoot && node.parentheses)) {
+function logicalOperator(node: unknown): string | null {
+  return operatorIn(node, LOGICAL_OPERATORS);
+}
+
+/** 括弧の無い論理演算か計算の並びを、オペランドと演算子が交互に並ぶ列にする */
+function flatten(node: AstNode, operators: ReadonlySet<string>, items: Array<AstNode | string>, isRoot: boolean): void {
+  if (operatorIn(node, operators) === null || (!isRoot && node.parentheses)) {
     items.push(node);
     return;
   }
-  flatten(node.left as AstNode, items, false);
+  flatten(node.left as AstNode, operators, items, false);
   items.push(node.operator as string);
-  flatten(node.right as AstNode, items, false);
+  flatten(node.right as AstNode, operators, items, false);
 }
 
 function joinLoc(left: AstNode, right: AstNode): AstNode['loc'] {
@@ -50,8 +57,8 @@ function joinLoc(left: AstNode, right: AstNode): AstNode['loc'] {
   return { start: left.loc.start, end: right.loc.end };
 }
 
-function build(items: Array<AstNode | string>): AstNode {
-  for (const level of LOGICAL_LEVELS) {
+function build(items: Array<AstNode | string>, levels: string[][]): AstNode {
+  for (const level of levels) {
     const splitAt: number[] = [];
     for (let i = 1; i < items.length; i += 2) {
       if (level.includes((items[i] as string).toUpperCase())) splitAt.push(i);
@@ -61,7 +68,7 @@ function build(items: Array<AstNode | string>): AstNode {
     let result: AstNode | null = null;
     let pendingOperator = '';
     for (const index of [...splitAt, items.length]) {
-      const segment = build(items.slice(start, index));
+      const segment = build(items.slice(start, index), levels);
       result = result
         ? { type: 'binary_expr', operator: pendingOperator, left: result, right: segment, loc: joinLoc(result, segment) }
         : segment;
@@ -106,8 +113,8 @@ export function splitMergedArguments(root: unknown): void {
   visit(root);
 }
 
-/** node の中の論理演算の並びを、MySQL の優先順位どおりに組み直す（node をその場で書き換える） */
-export function fixLogicalOperatorPrecedence(root: unknown): void {
+/** node の中の論理演算と計算の並びを、MySQL の優先順位どおりに組み直す（node をその場で書き換える） */
+export function fixOperatorPrecedence(root: unknown): void {
   const seen = new WeakSet<object>();
   const visit = (value: unknown): void => {
     if (!value || typeof value !== 'object' || seen.has(value)) return;
@@ -117,11 +124,12 @@ export function fixLogicalOperatorPrecedence(root: unknown): void {
       return;
     }
     const node = value as AstNode;
-    if (logicalOperator(node) !== null) {
+    for (const [operators, levels] of [[LOGICAL_OPERATORS, LOGICAL_LEVELS], [ARITHMETIC_OPERATORS, ARITHMETIC_LEVELS]] as const) {
+      if (operatorIn(node, operators) === null) continue;
       const items: Array<AstNode | string> = [];
-      flatten(node, items, true);
+      flatten(node, operators, items, true);
       if (items.length > 3) {
-        const rebuilt = build(items);
+        const rebuilt = build(items, levels);
         // 並び全体の範囲と括弧の印は、元の根の値を残す
         node.operator = rebuilt.operator;
         node.left = rebuilt.left;
@@ -201,7 +209,78 @@ export function fixNotCallPrecedence(root: unknown, openParenOffset: (notOffset:
   visit(root);
 }
 
-const COMPARISON_OR_ARITHMETIC =/^(?:=|<=>|<>|!=|<|<=|>|>=|\+|-|\*|\/|%|DIV|MOD|LIKE|NOT LIKE|REGEXP|NOT REGEXP|RLIKE|IS|IS NOT|IN|NOT IN)$/i;
+/** 二項演算の、演算子の結び付く強さ。大きいほど強く結び付く。表に無い演算子は調べない */
+const BINDING_STRENGTH = new Map<string, number>([
+  ...LOGICAL_LEVELS.flatMap((level, i) => level.map((op) => [op, i + 1] as const)),
+  ...['=', '<=>', '<>', '!=', '<', '<=', '>', '>=', 'IS', 'IS NOT'].map((op) => [op, 5] as const),
+  ...['LIKE', 'REGEXP', 'RLIKE', 'IN', 'BETWEEN'].flatMap((op) => [[op, 6], [`NOT ${op}`, 6]] as const),
+  ...['SOUNDS LIKE', 'MEMBER OF'].map((op) => [op, 6] as const),
+  ...ARITHMETIC_LEVELS.flatMap((level, i) => level.map((op) => [op, i + 7] as const)),
+]);
+const NOT_STRENGTH = 4;
+const PREDICATE_STRENGTH = 6;
+
+/** 括弧の無い二項演算の結び付く強さ。括弧で囲んだ式と、二項演算でない式は null */
+function bindingStrength(node: unknown): number | null {
+  if (!isNode(node) || node.parentheses) return null;
+  if (node.type === 'unary_expr' && String(node.operator).toUpperCase() === 'NOT') return NOT_STRENGTH;
+  if (node.type !== 'binary_expr') return null;
+  return BINDING_STRENGTH.get(String(node.operator).toUpperCase()) ?? null;
+}
+
+/** MySQL の優先順位では、括弧が無ければその位置に来ない式を探す。見つけたら true を返した時点で終える */
+function findMisbound(root: unknown, report: (operand: AstNode) => boolean): void {
+  const seen = new WeakSet<object>();
+  let stopped = false;
+  /** least より弱く結び付く式が、括弧なしで来ているか */
+  const checkOperand = (operand: unknown, least: number): void => {
+    const strength = bindingStrength(operand);
+    if (!stopped && strength !== null && strength < least) stopped = report(operand as AstNode);
+  };
+  const visit = (value: unknown): void => {
+    if (stopped || !value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    const node = value as AstNode;
+    if (node.type === 'unary_expr' && String(node.operator).toUpperCase() === 'NOT') checkOperand(node.expr, NOT_STRENGTH);
+    const own = node.type === 'binary_expr' ? (BINDING_STRENGTH.get(String(node.operator).toUpperCase()) ?? null) : null;
+    if (own !== null && own > NOT_STRENGTH) {
+      // 述語（LIKE・IN・BETWEEN など）は続けて書けないので、左にも述語より強い式だけが来る
+      checkOperand(node.left, own === PREDICATE_STRENGTH ? own + 1 : own);
+      const isBetween = /BETWEEN$/i.test(String(node.operator));
+      const [first, last] = isBetween ? ((node.right as AstNode).value as unknown[]) : [node.right, null];
+      checkOperand(first, own + 1);
+      if (isBetween) checkOperand(last, own);
+    }
+    for (const child of Object.values(node)) visit(child);
+  };
+  visit(root);
+}
+
+/**
+ * SQL パーサーが演算子を MySQL と違う順に結び付けたか。`BINARY -1` を列 BINARY から 1 を引く式として読んだときも true
+ */
+export function hasMisreadOperator(root: unknown): boolean {
+  let found = false;
+  findMisbound(root, () => (found = true));
+  return found || hasColumnNamed(root, 'BINARY');
+}
+
+/** 表の名前を付けない列 name があるか。予約語なら、バッククォートで囲まないと列の名前にならない */
+function hasColumnNamed(root: unknown, name: string): boolean {
+  const seen = new WeakSet<object>();
+  const visit = (value: unknown): boolean => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return false;
+    seen.add(value);
+    const node = value as AstNode & { column?: unknown };
+    if (node.type === 'column_ref' && typeof node.column === 'string' && node.column.toUpperCase() === name) return true;
+    return Object.values(value).some(visit);
+  };
+  return visit(root);
+}
 
 /**
  * `||` `&&` `XOR` を、比較や算術より強く結び付けた木を見つける。MySQL ではこれらは比較より弱いので、
@@ -209,27 +288,7 @@ const COMPARISON_OR_ARITHMETIC =/^(?:=|<=>|<>|!=|<|<=|>|>=|\+|-|\*|\/|%|DIV|MOD|
  * 組み直しでは直せない（比較との境目から誤っている）ので、呼び出し側でエラーにする
  */
 export function findMisboundLogicalOperator(root: unknown): string | null {
-  const seen = new WeakSet<object>();
   let found: string | null = null;
-  const visit = (value: unknown): void => {
-    if (found || !value || typeof value !== 'object' || seen.has(value)) return;
-    seen.add(value);
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    const node = value as AstNode;
-    if (node.type === 'binary_expr' && typeof node.operator === 'string' && COMPARISON_OR_ARITHMETIC.test(node.operator)) {
-      for (const side of [node.left, node.right]) {
-        const op = logicalOperator(side);
-        if (op !== null && !(side as AstNode).parentheses) {
-          found = op;
-          return;
-        }
-      }
-    }
-    for (const child of Object.values(node)) visit(child);
-  };
-  visit(root);
+  findMisbound(root, (operand) => (found = logicalOperator(operand)) !== null);
   return found;
 }

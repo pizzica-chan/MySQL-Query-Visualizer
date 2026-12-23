@@ -78,7 +78,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 ## 変更時に踏みやすい落とし穴
 
-- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、前後の比較を括弧で囲んでから読み直す（下の `expression-rewrites.ts`）。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直す。比較や計算の右側の `NOT (x)` は、sql_mode に HIGH_NOT_PRECEDENCE を入れると書けるので、パーサーの読みどおり NOT を先に求める。
+- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。計算の順（`a | b + c`・`a * b ^ c`）も違うので、一緒に組み直す。演算子の結び付きの誤りは `hasMisreadOperator` が見つけ、式を書き換えて読み直す。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、前後の比較を括弧で囲んでから読み直す（下の `expression-rewrites.ts`）。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直す。比較や計算の右側の `NOT (x)` は、sql_mode に HIGH_NOT_PRECEDENCE を入れると書けるので、パーサーの読みどおり NOT を先に求める。
 
 - **SQL パーサーが読めない書き方は、query-grammar.ts に書き換え（`ExpressionRewrite`）を足して読む**。`a <=> b` は仮の関数 `__op_0__(a, b)` にして読ませ、`restoreRewrites`（expression-rewrites.ts）で AST を二項演算に戻す。書き換えは、そのままでは読めないときだけ使う。正規表現で SQL を書き換えると、演算子の範囲や結び付きの順を取り違えるので、`query-grammar.ts` が読んだ範囲を使う。足したら、`expression-rewrites.test.ts` に条件の木と範囲のテストを書く。
 

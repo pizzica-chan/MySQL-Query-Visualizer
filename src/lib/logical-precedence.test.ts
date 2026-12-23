@@ -18,6 +18,21 @@ function whereOf(sql: string): string {
   return show(result.query.where ?? result.query.having);
 }
 
+describe('計算の優先順位（MySQL 8.4 リファレンス 14.4.1）', () => {
+  // [式, いちばん外側の演算子の左, 右]
+  it.each([
+    ['a | b + c', 'a', 'b + c'],
+    ['a & b << c', 'a', 'b << c'],
+    ['a * b ^ c', 'a', 'b ^ c'],
+    ['a - b - c', 'a - b', 'c'],
+    ['a + b * c | d & e', 'a + b * c', 'd & e'],
+  ])('%s', (expression, left, right) => {
+    const result = parseMySqlQuery(`SELECT 1 FROM t WHERE ${expression}`);
+    if (!result.success) throw new Error(result.error.message);
+    expect([result.query.where!.left, result.query.where!.right]).toEqual([left, right]);
+  });
+});
+
 describe('AND と OR の優先順位（MySQL 8.4 リファレンス 14.4.1）', () => {
   it.each([
     ['t.a = 1 OR t.b = 2 AND t.c = 3', 'OR(t.a = 1, AND(t.b = 2, t.c = 3))'],

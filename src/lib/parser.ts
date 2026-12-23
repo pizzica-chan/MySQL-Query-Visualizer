@@ -23,7 +23,8 @@ import { checkQueryGrammar, type ExpressionRewrite, type JoinGroup, type QueryGr
 import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
 import {
   findMisboundLogicalOperator,
-  fixLogicalOperatorPrecedence,
+  hasMisreadOperator,
+  fixOperatorPrecedence,
   splitMergedArguments,
   fixNotCallPrecedence,
 } from './logical-precedence';
@@ -1359,8 +1360,8 @@ function readAst(sql: string, rewrites: readonly ExpressionRewrite[] = []): any 
   splitMergedArguments(ast);
   const unsupported = restoreRewrites(ast, rewrites);
   if (unsupported) throw new UnsupportedRewrite(unsupported);
-  // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、MySQL の優先順位で組み直す
-  fixLogicalOperatorPrecedence(ast);
+  // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付け、計算の順も一部違うので、MySQL の優先順位で組み直す
+  fixOperatorPrecedence(ast);
   // パーサーは NOT (x) = b を (NOT x) = b と読むので、MySQL と同じ NOT ((x) = b) に組み直す
   const masked = maskNonCode(sql);
   fixNotCallPrecedence(ast, (notOffset) => {
@@ -1386,13 +1387,21 @@ function preprocessAndRead(
     return { prepared, ast: readAst(prepared.sql, used) };
   };
   if (rewrites.length === 0) return read([]);
+  let misread: { prepared: PreprocessResult; ast: any } | null = null;
   try {
     const result = read([]);
-    if (!findMisboundLogicalOperator(result.ast)) return result;
+    if (!hasMisreadOperator(result.ast)) return result;
+    misread = result;
   } catch {
     // 書き換えて読み直す
   }
-  return read(rewrites);
+  try {
+    return read(rewrites);
+  } catch (error) {
+    // 論理演算の順が合っていれば、条件の木は正しい。書き換えると読めないときは、そのまま使う
+    if (misread && !findMisboundLogicalOperator(misread.ast)) return read([]);
+    throw error;
+  }
 }
 
 function shiftJoinGroup(group: JoinGroup, offset: number): JoinGroup {

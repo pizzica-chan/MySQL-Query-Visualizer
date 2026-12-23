@@ -38,6 +38,16 @@ describe('SQL パーサーが読めない書き方の書き換え', () => {
     [`a = 'it''s' "a ""q"" 'x'"`, `a = 'it''sa "q" ''x'''`],
     ["a > {d '2020-01-01'}", "a > DATE '2020-01-01'"],
     ['a = (SELECT (b) FROM o)', 'a = (SELECT 1列 FROM o)'],
+    ['a = 1 AND NOT b || c', '[[a = 1 AND [NOT b]] OR c]'],
+    ['NOT a || b', '[[NOT a] OR b]'],
+    ['a BETWEEN 1 AND 2 || b', '[a BETWEEN 1 AND 2 OR b]'],
+    ['a | 1 || b << 1 = 2', '[a | 1 OR b << 1 = 2]'],
+    ["a LIKE 'x' IS NOT NULL", "(a LIKE 'x') IS NOT NULL"],
+    ['BINARY -1 = a', 'BINARY -1 = a'],
+    ['b = --a', 'b = - (- a)'],
+    ['CASE (a + 1) WHEN 1 THEN b END = 1', 'CASE (a + 1) WHEN 1 THEN b END = 1'],
+    ['CASE a OR b WHEN 1 AND c THEN a || b ELSE a AND b END = 1', 'CASE a OR b WHEN (1 AND c) THEN (a || b) ELSE (a AND b) END = 1'],
+    ['CAST(a AND b AS SIGNED) = 1', 'CAST((a AND b) AS SIGNED) = 1'],
   ])('WHERE %s', (condition, expected) => {
     expect(tree(parse(`SELECT 1 FROM t WHERE ${condition}`).where)).toBe(expected);
   });

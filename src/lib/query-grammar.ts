@@ -1739,7 +1739,10 @@ class Checker {
     if (this.parameter()) return ONE_COLUMN;
     if (text === '+' || text === '-' || text === '~' || text === '!') {
       this.pos += 1;
+      const operand = this.pos;
       this.scalarOf(() => this.simpleExpression());
+      // SQL パーサーは続けて書いた符号（--1。後ろに空白が無ければコメントではない）を読めない
+      if (text === '-' && this.peek(operand - this.pos)?.text === '-') this.group(operand);
       return ONE_COLUMN;
     }
     if (text === '(') {
@@ -1908,14 +1911,22 @@ class Checker {
 
   private caseExpression(): void {
     this.expectWord('CASE');
-    if (!this.isWord('WHEN')) this.scalar();
+    // SQL パーサーが括弧の無い論理演算を読めるのは、CASE WHEN の後ろの条件だけ
+    const searched = this.isWord('WHEN');
+    if (!searched) {
+      const operand = this.pos;
+      this.scalar();
+      // SQL パーサーは、CASE の直後の括弧（CASE (a + 1) WHEN …）も読めないので、括弧で囲まずに仮の関数の引数にする
+      this.rewrites.push({ kind: 'opaque', start: this.tokens[operand]!.start, end: this.tokens[this.pos - 1]!.end });
+    }
     do {
       this.expectWord('WHEN');
-      this.scalar();
+      if (searched) this.scalar();
+      else this.groupedScalar();
       this.expectWord('THEN');
-      this.scalar();
+      this.groupedScalar();
     } while (this.isWord('WHEN'));
-    if (this.acceptWord('ELSE')) this.scalar();
+    if (this.acceptWord('ELSE')) this.groupedScalar();
     this.expectWord('END');
   }
 
@@ -2259,7 +2270,7 @@ class Checker {
 
   private cast(): void {
     this.expectPunct('(');
-    this.scalar();
+    this.groupedScalar();
     if (this.acceptWord('AT')) {
       if (!this.acceptWord('LOCAL')) {
         this.expectWord('TIME');
