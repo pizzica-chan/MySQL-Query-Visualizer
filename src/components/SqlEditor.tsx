@@ -53,7 +53,7 @@ const STATUS_LABELS: Record<EditorStatus, string> = {
   empty: '未入力',
   pending: '解析中…',
   ok: '解析済み',
-  error: '構文エラー',
+  error: '解析エラー',
 };
 
 function lineIndexAt(text: string, offset: number): number {

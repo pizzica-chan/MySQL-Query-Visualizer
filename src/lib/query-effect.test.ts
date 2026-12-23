@@ -16,6 +16,7 @@ import {
   collectLeafTexts,
 } from './query-effect';
 import { applyAliasResolution } from './alias-resolver';
+import { collectSubqueriesExcludingUnionBranches, hasUnion } from './query-utils';
 import type { ParsedQuery } from './types';
 
 function lineTexts(section?: QueryEffectSection): string[] {
@@ -1410,8 +1411,47 @@ describe('行ロックの指定', () => {
     expect(sql.slice(line!.sourceSpan!.start, line!.sourceSpan!.end)).toMatch(/^PARTITION \(p0(, p1)?\)$/);
   });
 
-  it('集合演算の文の行ロックは、これまでどおり SQL パーサーに任せる', () => {
-    expect(() => effectTexts('SELECT u.id FROM users u UNION SELECT o.id FROM orders o FOR UPDATE')).not.toThrow();
+  /** 解析結果の中の行ロックの指定を、書いた SELECT の最初の表の名前ごとに集める */
+  const lockOwners = (sql: string): string[] => {
+    const parsed = parseMySqlQuery(sql);
+    if (!parsed.success) throw new Error(parsed.error.message);
+    const branches = hasUnion(parsed.query) ? parsed.query.unionBranches!.map((b) => b.query) : [parsed.query];
+    return [...branches, ...collectSubqueriesExcludingUnionBranches(parsed.query)].flatMap((query) =>
+      (query.lockingClauses ?? []).map((clause) => {
+        expect(sql.slice(clause.sourceSpan!.start, clause.sourceSpan!.end)).toBe(clause.text);
+        return `${query.tables[0]!.table}: ${clause.text}`;
+      }),
+    );
+  };
+
+  it.each([
+    ['SELECT id FROM a UNION SELECT id FROM b FOR UPDATE', ['b: FOR UPDATE']],
+    ['SELECT id FROM a UNION SELECT id FROM b ORDER BY id LIMIT 3 LOCK IN SHARE MODE', ['b: LOCK IN SHARE MODE']],
+    ['(SELECT id FROM a) UNION (SELECT id FROM b) FOR SHARE', ['b: FOR SHARE']],
+    ['(SELECT id FROM a FOR SHARE) UNION (SELECT id FROM b) FOR UPDATE', ['a: FOR SHARE', 'b: FOR UPDATE']],
+    ['(SELECT id FROM a WHERE id IN (SELECT id FROM b)) FOR SHARE', ['a: FOR SHARE']],
+    ['SELECT * FROM (SELECT * FROM a FOR UPDATE OF a NOWAIT) d', ['a: FOR UPDATE OF a NOWAIT']],
+    ['SELECT * FROM a WHERE id IN (SELECT id FROM b UNION SELECT id FROM c) FOR SHARE', ['a: FOR SHARE']],
+    ['SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id FOR SHARE) FOR UPDATE', ['a: FOR UPDATE', 'b: FOR SHARE']],
+    ['SELECT * FROM a JOIN b ON b.id = a.id FOR UPDATE OF a FOR SHARE OF b', ['a: FOR UPDATE OF a', 'a: FOR SHARE OF b']],
+    ['WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM a JOIN t ON t.n = a.id FOR UPDATE OF a SKIP LOCKED', ['a: FOR UPDATE OF a SKIP LOCKED']],
+    ['UPDATE a SET x = (SELECT MAX(id) FROM b FOR SHARE)', ['b: FOR SHARE']],
+  ])('行ロックの指定はロックする表を読む SELECT に持たせる: %s', (sql, expected) => {
+    expect(lockOwners(sql)).toEqual(expected);
+  });
+
+  it('外側の指定がサブクエリの中の表をロックしないことと、サブクエリの中の指定を書く', () => {
+    const note = 'サブクエリの中で読む表の行は、この指定ではロックしない';
+    expect(effectTexts('SELECT * FROM a WHERE id IN (SELECT id FROM b) FOR UPDATE')).toContain(note);
+    expect(effectTexts('SELECT * FROM a FOR UPDATE')).not.toContain(note);
+    const nested = effectTexts('SELECT * FROM a WHERE id IN (SELECT id FROM b FOR SHARE SKIP LOCKED) FOR UPDATE');
+    expect(nested).not.toContain(note);
+    expect(nested).toContain(
+      'サブクエリの中の共有ロック（FOR SHARE SKIP LOCKED） — 読んだ行は、トランザクションが終わるまでほかのセッションが変更できない',
+    );
+    // WITH の問い合わせは 2 回参照しても 1 行にまとめる
+    const cte = effectTexts('WITH r AS (SELECT * FROM a FOR SHARE) SELECT * FROM r x JOIN r y ON y.id = x.id');
+    expect(cte.filter((text) => text.startsWith('サブクエリの中の共有ロック'))).toHaveLength(1);
   });
 });
 

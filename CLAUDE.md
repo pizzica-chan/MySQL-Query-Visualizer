@@ -43,10 +43,10 @@ src/lib/fixtures/ 全テストが共有する SQL ケース集と不変条件ア
 ```
 入力 SQL
   → sql-preprocess: node-sql-parser が扱えない MySQL 構文を書き換え、
-                    取り除いた修飾子と句（文の最後の FOR UPDATE / FOR SHARE、PARTITION (…)、IGNORE など）を位置付きで記録し、
+                    取り除いた修飾子と句（FOR UPDATE などの行ロックの指定、PARTITION (…)、IGNORE など）を位置付きで記録し、
                     同時に processedToOriginal（位置対応表）を作る
   → node-sql-parser で AST 化
-  → parser.ts で ParsedQuery へ変換（記録した行ロックと IGNORE を最上位の文に持たせる）
+  → parser.ts で ParsedQuery へ変換（記録した行ロックの指定は書いた SELECT に、IGNORE は最上位の文に持たせる）
   → remapParsedQuerySpans で全 sourceSpan を元 SQL の座標へ戻し、trimParsedQuerySpanEnds で範囲の後ろの空白とコメントを除き、
     attachTableModifiers で、記録した PARTITION (…) をその表に持たせる
 ```

@@ -1,6 +1,6 @@
-import type { ConditionNode, JoinEdge, ParsedQuery, SelectColumn, SetClause, SourceSpan, TableRef } from './types';
+import type { ConditionNode, JoinEdge, ParsedQuery, SelectColumn, SetClause, SourceSpan, SqlFragment, TableRef } from './types';
 import { formatJoinDisplayType } from './parser';
-import { getUpdateTargetTables } from './query-utils';
+import { collectSubqueriesExcludingUnionBranches, getUpdateTargetTables, hasUnion } from './query-utils';
 import {
   effectiveInnerAnalysisByJoinId,
   formatEffectiveInnerJoinScopeLine,
@@ -11,7 +11,6 @@ import {
 } from './join-effective-inner';
 import { joinConditionDisplayText } from './join-condition';
 import { resolveJoinLayoutSources } from './join-graph-layout';
-import { hasUnion } from './query-utils';
 import { displayIdentifier, maskNonCode, readBalancedParenEnd } from './sql-lex';
 
 export type EffectAction = 'select' | 'update' | 'delete';
@@ -1154,40 +1153,54 @@ function describeChanges(query: ParsedQuery): QueryEffectSection | null {
   return null;
 }
 
-/**
- * 行ロックの指定（FOR UPDATE など）。読んだ行をロックするのは、結果の行とは別の、この SQL の作用。
- * 出典: MySQL 8.4 Reference Manual「Locking Reads」
- */
-function describeLockingLines(query: ParsedQuery, mode: QueryEffectMode): EffectLine[] {
-  const clause = query.lockingClause;
-  if (!clause) return [];
-  const sourceSpan = query.lockingClauseSpan;
-  if (mode === 'sql') return [{ text: clause, sourceSpan }];
-
-  const shared = /\b(?:SHARE)\b/i.test(clause);
+/** 行ロックの指定 1 つの説明。nested は、サブクエリの中に書いた指定か */
+function lockingClauseLines({ text: clause, sourceSpan }: SqlFragment, nested: boolean): EffectLine[] {
+  const where = nested ? 'サブクエリの中の' : '';
+  const shared = /^(?:FOR\s+SHARE|LOCK)\b/i.test(clause);
   const lines: EffectLine[] = [
     {
       text: shared
-        ? `共有ロック（${clause}） — 読んだ行は、トランザクションが終わるまでほかのセッションが変更できない`
-        : `行ロック（${clause}） — 選んだ行は、トランザクションが終わるまでほかのセッションがロックも更新もできない`,
+        ? `${where}共有ロック（${clause}） — 読んだ行は、トランザクションが終わるまでほかのセッションが変更できない`
+        : `${where}行ロック（${clause}） — 選んだ行は、トランザクションが終わるまでほかのセッションがロックも更新もできない`,
       sourceSpan,
     },
   ];
-  const of = /\bOF\s+(.+?)(?=\s+(?:NOWAIT|WAIT|SKIP)\b|$)/i.exec(clause)?.[1];
   // MySQL の OF の後ろは表の名前（`FOR UPDATE OF tbl_name`）。Oracle の FOR UPDATE OF は列の名前を書くので、文が違う
+  const of = /^FOR\s+\w+\s+OF\s*(.+?)(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?$/i.exec(clause)?.[1];
   if (of) lines.push({ text: `OF ${of} — 指定した表の行だけをロックする`, sourceSpan });
-  if (/\bSKIP\s+LOCKED\b/i.test(clause)) {
+  if (/\sSKIP\s+LOCKED$/i.test(clause)) {
     lines.push({ text: 'SKIP LOCKED — ほかのトランザクションがロックしている行は、結果に入れずに飛ばす', sourceSpan });
   }
-  if (/\bNOWAIT\b/i.test(clause)) {
+  if (/\sNOWAIT$/i.test(clause)) {
     lines.push({ text: 'NOWAIT — ロックできない行があれば、待たずにエラーにする', sourceSpan });
   }
-  const wait = /\bWAIT\s+(\d+)(?:\s+(SECONDS|MILLISECONDS|MICROSECONDS))?/i.exec(clause);
-  if (wait) {
-    const unit = { MILLISECONDS: 'ミリ秒', MICROSECONDS: 'マイクロ秒' }[wait[2]?.toUpperCase() ?? ''] ?? '秒';
-    lines.push({ text: `WAIT ${wait[1]} — ロックできるまで、最大 ${wait[1]} ${unit}待つ`, sourceSpan });
-  }
   return lines;
+}
+
+/**
+ * 行ロックの指定（FOR UPDATE など）。読んだ行をロックするのは、結果の行とは別の、この SQL の作用。
+ * 外側の指定はサブクエリの中の表をロックしないので、サブクエリの中に書いた指定も分けて出す
+ * （MySQL 8.4 Reference Manual「Locking Reads」: A locking read clause in an outer statement does not lock the rows of a
+ * table in a nested subquery unless a locking read clause is also specified in the subquery。
+ * 派生テーブルと WITH の中の表もロックしないことを、MySQL 8.4 の performance_schema.data_locks で確かめた）
+ */
+function describeLockingLines(query: ParsedQuery, mode: QueryEffectMode): EffectLine[] {
+  const own = query.lockingClauses ?? [];
+  const nestedQueries = collectSubqueriesExcludingUnionBranches(query).flatMap((sub) =>
+    hasUnion(sub) ? sub.unionBranches!.map((branch) => branch.query) : [sub],
+  );
+  const nested = nestedQueries
+    .flatMap((sub) => sub.lockingClauses ?? [])
+    // WITH の中の指定は、参照するたびに同じものを持つので、1 つにまとめる
+    .filter((clause, index, all) => all.findIndex((c) => c.sourceSpan?.start === clause.sourceSpan?.start) === index);
+  if (mode === 'sql') {
+    return [...own, ...nested].map(({ text, sourceSpan }) => ({ text, sourceSpan }));
+  }
+  const lines = own.flatMap((clause) => lockingClauseLines(clause, false));
+  if (own.length > 0 && nestedQueries.some((sub) => !sub.lockingClauses && sub.tables.some((t) => !t.isDerived))) {
+    lines.push({ text: 'サブクエリの中で読む表の行は、この指定ではロックしない', sourceSpan: own[0]!.sourceSpan });
+  }
+  return [...lines, ...nested.flatMap((clause) => lockingClauseLines(clause, true))];
 }
 
 /**

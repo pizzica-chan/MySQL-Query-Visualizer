@@ -1177,18 +1177,30 @@ HAVING SUM(oi.qty) > 5`,
     errorContains: '括弧でまとめた JOIN',
   },
   {
-    name: 'UNION の右側だけを括弧で囲むとブランチが消えるので、未対応と伝える',
+    name: 'WITH の付いた UNION で、LIMIT のあるブランチを括弧で囲むとブランチが消えるので、未対応と伝える',
     category: 'error',
-    sql: 'SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 2)',
+    sql: 'WITH c AS (SELECT 1 AS a) SELECT a FROM c UNION (SELECT a FROM u ORDER BY a LIMIT 2)',
     expectSuccess: false,
     errorContains: 'UNION の一部のブランチを解析できませんでした',
   },
   {
-    name: '派生テーブルの中の UNION で右側だけを括弧で囲んでも、未対応と伝える',
-    category: 'error',
+    name: 'UNION の右側だけを括弧で囲んでも、ORDER BY と LIMIT をそのブランチのものとして読む',
+    category: 'regression',
+    sql: 'SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 2) ORDER BY a DESC LIMIT 3',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.unionBranches?.map((b) => `${b.query.tables[0]?.table} ${b.query.limit}`).join() !== 't undefined,u 2') throw new Error('branches');
+      if (q.unionTail?.limit !== '3') throw new Error('tail');
+    },
+  },
+  {
+    name: '派生テーブルの中の UNION で右側だけを括弧で囲む',
+    category: 'regression',
     sql: 'SELECT d.a FROM (SELECT a FROM t UNION (SELECT a FROM u)) d',
-    expectSuccess: false,
-    errorContains: 'UNION の一部のブランチを解析できませんでした',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.tables[0]?.derivedQuery?.unionBranches?.[1]?.query.tables[0]?.table !== 'u') throw new Error('branches');
+    },
   },
   {
     name: 'CTE の列名リストを持つ',
@@ -1604,7 +1616,7 @@ WHERE t.a = 1 OR t.b = 2 AND (t.c = 3 OR t.d = 4)`,
   {
     name: '括弧の中で集合演算をまとめる書き方は、未対応と伝える',
     category: 'error',
-    sql: '(SELECT x FROM t1 UNION SELECT x FROM t2) EXCEPT SELECT x FROM t3',
+    sql: '(SELECT x FROM t1 UNION SELECT x FROM t2) INTERSECT SELECT x FROM t3',
     expectSuccess: false,
     errorContains: '括弧の中で集合演算をまとめる書き方',
   },

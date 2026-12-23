@@ -140,6 +140,8 @@ interface TableUse {
   kind: 'base' | 'cte' | 'derived';
   start: number;
   end: number;
+  /** 行ロックの指定（FOR UPDATE など）で、すでにロックすると決めたか */
+  locked?: boolean;
 }
 
 interface Cte {
@@ -169,6 +171,11 @@ interface Block {
 
 function newBlock(correlated: boolean): Block {
   return { clause: 'select', correlated, tables: [], items: [], windows: new Set(), windowUses: [], aggregates: [], groupFunctions: 0 };
+}
+
+/** 表の名前の大文字小文字は、区別しない環境（Windows と macOS）に合わせて比べる */
+function sameName(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
 }
 
 /** 列の数が必ず違うか。* のある側は、分かっている数より多いときだけ違うと分かる */
@@ -278,6 +285,8 @@ class Checker {
   private readonly parenthesizedQueries = new Map<number, { end: number; shape: QueryShape; problems: Problem[] } | null>();
 
   private problems: Problem[] = [];
+  /** 最後に読み終えた SELECT。後ろに続く行ロックの指定は、この SELECT のもの */
+  private lastBlock: Block | null = null;
   private block = newBlock(false);
   /** いま読んでいる所で使える WITH の名前 */
   private ctes: Cte[] = [];
@@ -369,7 +378,7 @@ class Checker {
   /** 「.」の後ろの名前。予約語も、数字だけの名前も書ける（11.2 Schema Object Names、11.3 Keywords and Reserved Words） */
   private identAfterDot(): void {
     const token = this.peek();
-    if (!token || !(token.kind === 'word' || token.kind === 'quoted' || token.kind === 'number' || token.doubleQuoted)) this.fail();
+    if (!token || !(token.kind === 'word' || token.kind === 'quoted' || (token.kind === 'number' && /^\d/.test(token.text)) || token.doubleQuoted)) this.fail();
     this.pos += 1;
   }
 
@@ -628,6 +637,8 @@ class Checker {
     const outer = this.block;
     const blocks: Block[] = [];
     let shape = this.queryExpressionBody(top, blocks);
+    // 行ロックの指定は最後のブランチのもの。ORDER BY の中のサブクエリを読むと lastBlock が変わるので、先に取っておく
+    const { lastBlock } = this;
     // 集合演算と括弧の後ろの ORDER BY は、どの SELECT のものでもない
     this.block = blocks.length === 1 ? blocks[0]! : newBlock(this.correlated);
     this.block.clause = 'order';
@@ -640,7 +651,8 @@ class Checker {
       shape = { ...shape, limited: true };
     }
     if (top) this.optionalInto();
-    while (this.lockingClause());
+    while (this.lockingClause(lastBlock));
+    this.lastBlock = lastBlock;
     if (top) this.optionalInto();
     blocks.forEach((block) => this.checkWindows(block));
     this.block = outer;
@@ -662,7 +674,7 @@ class Checker {
     while (this.acceptOneOf(SET_OPERATORS)) {
       if (this.seenInto) this.fail('INTO は集合演算の最後の SELECT にだけ書けます');
       const operator = this.peek(-1)!.upper;
-      if (!this.acceptWord('ALL')) this.acceptWord('DISTINCT');
+      if (!this.acceptWord('ALL')) this.acceptDistinct();
       const start = this.pos;
       const next = this.queryPrimary(top, blocks);
       if (differs(shape, next)) {
@@ -688,6 +700,7 @@ class Checker {
 
   private queryPrimary(top: boolean, blocks: Block[]): QueryShape {
     if (this.isPunct('(')) return this.tryParenthesizedQuery() ?? this.fail();
+    this.lastBlock = null;
     if (this.acceptWord('VALUES')) {
       let n: number | undefined;
       this.commaSeparated(() => {
@@ -710,7 +723,9 @@ class Checker {
     const block = newBlock(this.correlated);
     this.block = block;
     blocks.push(block);
-    return this.selectSpecification(top, block);
+    const shape = this.selectSpecification(top, block);
+    this.lastBlock = block;
+    return shape;
   }
 
   private selectSpecification(top: boolean, block: Block): QueryShape {
@@ -800,18 +815,59 @@ class Checker {
     });
   }
 
-  private lockingClause(): boolean {
+  /** DISTINCT か、同じ意味の DISTINCTROW */
+  private acceptDistinct(): boolean {
+    return this.acceptWord('DISTINCT') || this.acceptWord('DISTINCTROW');
+  }
+
+  /** 行ロックの指定 1 つ。block は、この指定がロックする表を読む SELECT（VALUES と TABLE なら null） */
+  private lockingClause(block: Block | null): boolean {
+    const start = this.pos;
     if (this.acceptWord('LOCK')) {
       this.expectWord('IN');
       this.expectWord('SHARE');
       this.expectWord('MODE');
+      this.lockAllTables(block, start);
       return true;
     }
     if (!this.acceptWord('FOR')) return false;
     if (!this.acceptWord('UPDATE')) this.expectWord('SHARE');
-    if (this.acceptWord('OF')) this.commaSeparated(() => this.tableNameWithWildcard());
+    if (this.acceptWord('OF')) this.commaSeparated(() => this.lockNamedTable(block));
+    else this.lockAllTables(block, start);
     if (!this.acceptWord('NOWAIT') && this.acceptWord('SKIP')) this.expectWord('LOCKED');
     return true;
+  }
+
+  /** OF の無い行ロックの指定は SELECT のすべての表をロックする。サブクエリの中の表はロックしない */
+  private lockAllTables(block: Block | null, start: number): void {
+    const tables = block?.tables.filter((table) => table.kind === 'base') ?? [];
+    const repeated = tables.find((table) => table.locked);
+    if (repeated) this.lockedTwice(start, repeated.name);
+    tables.forEach((table) => (table.locked = true));
+  }
+
+  private lockNamedTable(block: Block | null): void {
+    const start = this.pos;
+    this.tableNameWithWildcard();
+    if (!block) return;
+    const last = this.isPunct('*', -1) ? this.pos - 3 : this.pos - 1;
+    const name = this.tokens[last]!.value;
+    const schema = last > start ? this.tokens[start]!.value : undefined;
+    const table = block.tables.find((candidate) => sameName(candidate.name, name));
+    if (!table || (schema !== undefined && table.schema !== undefined && !sameName(schema, table.schema))) {
+      const aliased = block.tables.find((candidate) => candidate.aliased && sameName(candidate.table, name));
+      const hint = aliased ? `（別名を付けた表は、別名「${aliased.name}」で書きます）` : '';
+      this.problem(start, `行ロックの OF に書いた「${name}」が、この SELECT の表にありません${hint}。MySQL はエラーにします（ERROR 3568）`);
+    } else if (table.kind === 'derived') {
+      this.problem(start, `「${name}」は FROM のサブクエリなので、行ロックの OF には書けません。ロックの指定はサブクエリの中に書いてください。MySQL はエラーにします（ERROR 3569）`);
+    } else {
+      if (table.locked) this.lockedTwice(start, name);
+      table.locked = true;
+    }
+  }
+
+  private lockedTwice(start: number, name: string): void {
+    this.problem(start, `表「${name}」に、行ロックの指定を 2 回書いています。MySQL はエラーにします（ERROR 3569）`);
   }
 
   private selectItem(block: Block, names: ColumnName[]): void {
@@ -1584,7 +1640,7 @@ class Checker {
     const start = this.pos - 1;
     const distinctAllowed = SINGLE_ARGUMENT_AGGREGATES.get(name);
     if (distinctAllowed !== undefined) {
-      const distinct = this.isWord('DISTINCT', 1);
+      const distinct = this.isWord('DISTINCT', 1) || this.isWord('DISTINCTROW', 1);
       this.aggregate(name, distinct && name !== 'MIN' && name !== 'MAX' ? `${name}(DISTINCT …)` : null, () => {
         if (distinct) {
           if (!distinctAllowed) this.fail(`${name} の中には DISTINCT を書けません`);
@@ -1784,9 +1840,9 @@ class Checker {
   }
 
   private count(): void {
-    const distinct = this.isWord('DISTINCT', 1);
+    const distinct = this.isWord('DISTINCT', 1) || this.isWord('DISTINCTROW', 1);
     this.aggregate('COUNT', distinct ? 'COUNT(DISTINCT …)' : null, () => {
-      if (this.acceptWord('DISTINCT')) {
+      if (this.acceptDistinct()) {
         this.commaSeparated(() => this.scalar());
         return;
       }
@@ -1799,7 +1855,7 @@ class Checker {
 
   private groupConcat(): void {
     this.aggregate('GROUP_CONCAT', 'GROUP_CONCAT', () => {
-      this.acceptWord('DISTINCT');
+      this.acceptDistinct();
       this.commaSeparated(() => this.scalar());
       if (this.acceptWord('ORDER')) {
         this.expectWord('BY');

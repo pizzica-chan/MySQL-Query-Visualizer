@@ -25,6 +25,11 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'FOR SHARE SKIP LOCKED', sql: 'SELECT a FROM t1 WHERE id = 1 FOR SHARE SKIP LOCKED' },
   { name: 'LOCK IN SHARE MODE', sql: 'SELECT a FROM t1 WHERE id = 1 LOCK IN SHARE MODE' },
   { name: 'FOR UPDATE OF 表', sql: 'SELECT t1.a FROM t1 JOIN o ON o.a = t1.a FOR UPDATE OF t1' },
+  { name: '表ごとの行ロックの指定', sql: 'SELECT t1.a FROM t1 JOIN o ON o.a = t1.a FOR UPDATE OF t1 FOR SHARE OF o NOWAIT' },
+  { name: 'サブクエリの中の FOR SHARE', sql: 'SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM o WHERE o.a = t1.a FOR SHARE OF o)' },
+  { name: '派生テーブルの中の FOR UPDATE', sql: 'SELECT x.a FROM (SELECT a FROM t1 FOR UPDATE SKIP LOCKED) x' },
+  { name: '集合演算の後ろの FOR SHARE', sql: 'SELECT a FROM t1 UNION SELECT a FROM o FOR SHARE' },
+  { name: '括弧で囲んだ集合演算の後ろの FOR UPDATE', sql: '(SELECT a FROM t1 FOR SHARE) UNION (SELECT a FROM o) ORDER BY a LIMIT 3 FOR UPDATE' },
   // 15.2.13.2 JOIN Clause
   { name: 'USING の結合', sql: 'SELECT * FROM t1 JOIN o USING (a)' },
   { name: 'LEFT OUTER JOIN', sql: 'SELECT * FROM t1 LEFT OUTER JOIN o ON o.a = t1.a' },
@@ -47,6 +52,8 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'FROM の VALUES', sql: 'SELECT * FROM (VALUES ROW(1, 2), ROW(3, 4)) AS v (x, y)' },
   // 15.2.18 UNION・INTERSECT・EXCEPT
   { name: 'UNION DISTINCT', sql: 'SELECT a FROM t1 UNION DISTINCT SELECT a FROM o' },
+  { name: 'UNION DISTINCTROW', sql: 'SELECT a FROM t1 UNION DISTINCTROW SELECT a FROM o' },
+  { name: '集約関数の DISTINCTROW と ALL', sql: 'SELECT COUNT(DISTINCTROW a, b), SUM(DISTINCTROW a), GROUP_CONCAT(DISTINCTROW a), AVG(ALL b), COUNT(ALL a) FROM t1' },
   { name: 'INTERSECT ALL', sql: 'SELECT a FROM t1 INTERSECT ALL SELECT a FROM o' },
   { name: 'EXCEPT ALL', sql: 'SELECT a FROM t1 EXCEPT ALL SELECT a FROM o' },
   { name: 'UNION と TABLE', sql: 'SELECT a, b, c, k, v, id FROM t1 UNION TABLE o' },

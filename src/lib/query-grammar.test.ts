@@ -129,7 +129,7 @@ describe('SQL パーサーの結果と MySQL の構文の突き合わせ', () =>
     // LIMIT には、ストアドプログラムの引数とローカル変数の名前も書ける
     'SELECT a FROM t LIMIT d, 5',
     "SELECT 1 MEMBER(c -> '$.ids') FROM t",
-    'SELECT * FROM (((SELECT 1) UNION (SELECT 2)) ORDER BY 1 LIMIT 3) d',
+    'SELECT * FROM t WHERE a = ((SELECT 1 LIMIT 1) UNION (SELECT 2) LIMIT 1)',
     'SELECT a FROM t WHERE a IN ((SELECT a FROM o UNION ALL (SELECT a FROM t2 UNION SELECT a FROM t3)))',
   ])('SQL パーサーが読めなくても、MySQL で書ける %s は、対応していないと書く', (sql) => {
     const result = parseMySqlQuery(sql);

@@ -13,7 +13,7 @@ export const QUERY_GRAMMAR_VALID: readonly string[] = [
   'SELECT f(a AS b) FROM t1',
   'SELECT 1 FROM DUAL WHERE 1',
   'SELECT (1)',
-  'SELECT 1 FROM t1 FOR UPDATE FOR SHARE',
+  'SELECT 1 FROM t1, o FOR UPDATE OF t1 FOR SHARE OF o',
   'SELECT 1 FROM t1 LIMIT 1 FOR UPDATE INTO @x',
   'SELECT a INTO @x FROM t1 LIMIT 1',
   'SELECT 1 WHERE 1',
@@ -345,6 +345,7 @@ export const QUERY_GRAMMAR_INVALID: readonly string[] = [
   "SELECT '!' FROM t1 WHERE a = 1 AND",
   "SELECT a FROM t1 WHERE 'x' IN (SELECT a FROM o) AND a = = 1",
   'SELECT ALL DISTINCT a FROM t1',
+  'SELECT a FROM t1 WHERE b..5',
 ];
 
 /**
@@ -546,6 +547,22 @@ export const QUERY_PROBLEMS: ReadonlyArray<{ sql: string; code: string }> = [
   { sql: 'SELECT a FROM t1 ORDER BY 1 DESC, 2', code: '1054' },
   { sql: 'SELECT a, b FROM t1 GROUP BY 1, 2, 3', code: '1054' },
   { sql: 'SELECT 1 FROM t1 a, t1 b, t1 c, o a', code: '1066' },
+  // 行ロックの指定
+  { sql: 'SELECT * FROM t1 FOR UPDATE OF o', code: '3568' },
+  { sql: 'SELECT * FROM t1 x FOR UPDATE OF t1', code: '3568' },
+  { sql: 'SELECT 1 FOR UPDATE OF t1', code: '3568' },
+  { sql: 'SELECT a FROM t1 UNION SELECT a FROM o FOR UPDATE OF t1', code: '3568' },
+  { sql: '(SELECT a FROM t1) UNION (SELECT a FROM o) FOR SHARE OF t1', code: '3568' },
+  { sql: 'SELECT a FROM t1 WHERE a = (SELECT MAX(o.a) FROM o FOR UPDATE OF t1)', code: '3568' },
+  { sql: 'SELECT * FROM t1, LATERAL (SELECT a FROM o FOR UPDATE OF t1) d', code: '3568' },
+  { sql: 'SELECT * FROM t1 FOR UPDATE OF t1, o', code: '3568' },
+  { sql: 'SELECT * FROM t1 FOR UPDATE FOR SHARE', code: '3569' },
+  { sql: 'SELECT * FROM t1 LOCK IN SHARE MODE FOR UPDATE', code: '3569' },
+  { sql: 'SELECT * FROM t1 FOR UPDATE OF t1 FOR SHARE', code: '3569' },
+  { sql: 'SELECT * FROM t1 JOIN o FOR UPDATE OF t1, o FOR SHARE OF o', code: '3569' },
+  { sql: '(SELECT * FROM t1 FOR SHARE) FOR UPDATE', code: '3569' },
+  { sql: '(SELECT a FROM t1) UNION (SELECT a FROM o FOR SHARE) FOR UPDATE', code: '3569' },
+  { sql: 'SELECT * FROM (SELECT a FROM t1) d FOR UPDATE OF d', code: '3569' },
 ];
 
 /** QUERY_PROBLEMS に似ているが、MySQL で実行できる SQL */
@@ -653,6 +670,18 @@ export const QUERY_NO_PROBLEMS: readonly string[] = [
   'UPDATE t1 SET a = 1 WHERE EXISTS (SELECT 1 FROM o, LATERAL (SELECT a FROM t1) d)',
   'UPDATE t1 SET a = (WITH c AS (SELECT a FROM t1) SELECT MAX(a) FROM c)',
   'SELECT a FROM t1 ORDER BY 01',
+  'SELECT * FROM t1 x JOIN o FOR UPDATE OF x FOR SHARE OF o SKIP LOCKED',
+  'SELECT * FROM t1 FOR UPDATE OF t1.*',
+  'SELECT * FROM other.t1 FOR UPDATE OF other.t1',
+  'SELECT * FROM other.t1 FOR UPDATE OF t1',
+  'SELECT 1 FOR UPDATE FOR SHARE',
+  '(SELECT a FROM t1 FOR SHARE) UNION (SELECT a FROM o) FOR UPDATE',
+  'SELECT a FROM t1 UNION SELECT a FROM o FOR UPDATE OF o',
+  'SELECT a FROM t1 UNION SELECT a FROM o ORDER BY (SELECT MAX(a) FROM t2) FOR UPDATE OF o',
+  'WITH c AS (SELECT a FROM t1 FOR SHARE) SELECT * FROM c FOR UPDATE OF c',
+  'SELECT * FROM (SELECT a FROM t1 FOR UPDATE OF t1) d FOR UPDATE',
+  'WITH c AS (SELECT a FROM t1 FOR UPDATE OF o) SELECT 1',
+  'SELECT * FROM t1 WHERE a IN (SELECT a FROM t1 FOR SHARE) FOR UPDATE',
 ];
 
 export const QUERY_PROBLEM_TABLES: readonly string[] = ['t1', 't2', 'o', 'other.t1'];

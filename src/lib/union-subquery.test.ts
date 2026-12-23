@@ -8,7 +8,7 @@ import {
   UPDATE_SAMPLE_SQL,
   DELETE_SAMPLE_SQL,
 } from './parser';
-import { collectAllNestedQueries, countNestedItems, hasUnion } from './query-utils';
+import { collectAllNestedQueries, collectSubqueriesExcludingUnionBranches, countNestedItems, hasUnion } from './query-utils';
 
 describe('UNION / サブクエリ', () => {
   it('UNION_SAMPLE_SQL を全ブランチ解析する', () => {
@@ -208,39 +208,66 @@ describe('括弧で囲んだ SELECT の集合演算を、さらに括弧の中�
     return result.error;
   }
 
+  /** 解析結果の中の集合演算を、`x UNION y LIMIT 1` の形の文字列にする。ブランチごとの LIMIT は括弧で囲む */
+  function setOperationsOf(sql: string): string[] {
+    const result = parseMySqlQuery(sql);
+    if (!result.success) throw new Error(`${sql}\n${result.error.message}`);
+    const queries = [result.query, ...collectSubqueriesExcludingUnionBranches(result.query)];
+    return queries.filter(hasUnion).map((query) => {
+      const branches = query.unionBranches!.map(({ operator, query: branch }) => {
+        const name = branch.tables[0]!.table + (branch.limit ? `(${branch.limit})` : '');
+        return operator ? `${operator} ${name}` : name;
+      });
+      return branches.join(' ') + (query.unionTail?.limit ? ` LIMIT ${query.unionTail.limit}` : '');
+    });
+  }
+
   it.each([
-    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-    ['NOT IN と UNION ALL', 'SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'UNION ALL'],
-    ['= ANY', 'SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-    ['比較の右辺', 'SELECT id FROM users WHERE id = ((SELECT a FROM x) UNION (SELECT b FROM y) LIMIT 1)', 'UNION'],
-    ['SELECT 列', 'SELECT a, ((SELECT a FROM x) INTERSECT (SELECT b FROM y) LIMIT 1) AS v FROM t', 'INTERSECT'],
-    ['UPDATE の SET', 'UPDATE users SET v = ((SELECT a FROM x) EXCEPT (SELECT b FROM y) LIMIT 1)', 'EXCEPT'],
-    ['DELETE の WHERE', 'DELETE FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-    ['JOIN の ON', 'SELECT * FROM t JOIN u ON u.a IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-  ])('%s: 構文の誤りではなく、未対応と書き、演算子の語を指す', (_label, sql, keyword) => {
+    ['SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'x UNION ALL y'],
+    ['SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['SELECT id FROM users WHERE id = ((SELECT a FROM x) UNION (SELECT b FROM y) LIMIT 1)', 'x UNION y LIMIT 1'],
+    ['SELECT a, ((SELECT a FROM x) INTERSECT (SELECT b FROM y) LIMIT 1) AS v FROM t', 'x INTERSECT y LIMIT 1'],
+    ['UPDATE users SET v = ((SELECT a FROM x) EXCEPT (SELECT b FROM y) LIMIT 1)', 'x EXCEPT y LIMIT 1'],
+    ['DELETE FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['SELECT * FROM t JOIN u ON u.a IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['SELECT * FROM (((SELECT a FROM x) UNION (SELECT b FROM y))) d', 'x UNION y'],
+    ['SELECT * FROM t, (((SELECT a FROM x LIMIT 2) UNION (SELECT b FROM y)) ORDER BY 1 LIMIT 3) d', 'x(2) UNION y LIMIT 3'],
+    ['SELECT a FROM x UNION (SELECT b FROM y)', 'x UNION y'],
+    ['SELECT a FROM x UNION (SELECT b FROM y LIMIT 1) UNION ALL SELECT c FROM z LIMIT 5', 'x UNION y(1) UNION ALL z LIMIT 5'],
+    ['SELECT a FROM x UNION SELECT b FROM y UNION ALL (SELECT c FROM z ORDER BY c LIMIT 1) LIMIT 5', 'x UNION y UNION ALL z(1) LIMIT 5'],
+    ['(SELECT a FROM x UNION SELECT b FROM y) UNION ALL SELECT c FROM z', 'x UNION y UNION ALL z'],
+    ['(SELECT a FROM x UNION SELECT b FROM y) EXCEPT SELECT c FROM z', 'x UNION y EXCEPT z'],
+    ['SELECT a FROM x UNION ALL (SELECT b FROM y UNION ALL SELECT c FROM z)', 'x UNION ALL y UNION ALL z'],
+    ['SELECT a FROM x EXCEPT (SELECT b FROM y INTERSECT SELECT c FROM z)', 'x EXCEPT y INTERSECT z'],
+    ['(SELECT a FROM x INTERSECT SELECT b FROM y) INTERSECT SELECT c FROM z', 'x INTERSECT y INTERSECT z'],
+    ['(SELECT a FROM x UNION SELECT b FROM y) LIMIT 3', 'x UNION y LIMIT 3'],
+    ['WITH c AS (SELECT 1 AS a) (SELECT a FROM c) UNION (SELECT b FROM y) LIMIT 3', 'c UNION y LIMIT 3'],
+    ['WITH c AS (SELECT a FROM x UNION (SELECT b FROM y)) SELECT * FROM c', 'x UNION y'],
+  ])('結果の変わらない括弧を外して、すべてのブランチを読む: %s', (sql, expected) => {
+    expect(setOperationsOf(sql)).toContain(expected);
+  });
+
+  it.each([
+    'SELECT a FROM x UNION (SELECT b FROM y UNION ALL SELECT c FROM z)',
+    'SELECT a FROM x EXCEPT (SELECT b FROM y EXCEPT SELECT c FROM z)',
+    'SELECT a FROM x INTERSECT (SELECT b FROM y UNION SELECT c FROM z)',
+    '(SELECT a FROM x UNION SELECT b FROM y) INTERSECT SELECT c FROM z',
+    'SELECT a FROM w UNION (SELECT a FROM x UNION SELECT b FROM y) INTERSECT SELECT c FROM z',
+  ])('外すと結果の変わる括弧は外さず、未対応と書く: %s', (sql) => {
+    expect(errorOf(sql).message).toContain('括弧の中で集合演算をまとめる書き方');
+  });
+
+  it.each([
+    ['比較の右辺', 'SELECT id FROM users WHERE id = ((SELECT a FROM x LIMIT 1) UNION (SELECT b FROM y) LIMIT 1)', 'UNION'],
+    ['SELECT 列', 'SELECT a, ((SELECT a FROM x LIMIT 1) INTERSECT (SELECT b FROM y) LIMIT 1) AS v FROM t', 'INTERSECT'],
+    ['UPDATE の SET', 'UPDATE users SET v = ((SELECT a FROM x LIMIT 1) EXCEPT (SELECT b FROM y) LIMIT 1)', 'EXCEPT'],
+    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x ORDER BY a) UNION ALL (SELECT b FROM y))', 'UNION ALL'],
+  ])('%s: ORDER BY や LIMIT のあるブランチの括弧は外さず、未対応と書いて演算子の語を指す', (_label, sql, keyword) => {
     const error = errorOf(sql);
-    expect(error.message).toContain(`式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方`);
+    expect(error.message).toContain(`ORDER BY や LIMIT のある SELECT を括弧で囲み、「${keyword}」でつなぐ書き方`);
     expect(error.message).toContain('には対応していません');
-    expect(error.message).not.toContain('構文を解釈できません');
     expect(sql.slice(error.span!.start, error.span!.end)).toBe(keyword);
-  });
-
-  it.each([
-    ['FROM', 'SELECT * FROM (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
-    ['FROM のカンマの後ろ', 'SELECT * FROM t, (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
-    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN (((SELECT a FROM x) UNION (SELECT b FROM y))) d ON d.a = t.a'],
-  ])('%s の派生テーブルで括弧を重ねたときは、派生テーブルの書き方として案内する', (_label, sql) => {
-    const message = errorOf(sql).message;
-    expect(message).toContain('FROM の派生テーブルで');
-    expect(message).toContain('外側の括弧を 1 組にすると解析できます');
-    // 案内どおりに外側の括弧を 1 組にすると読める
-    expect(parseMySqlQuery(sql.replace('(((', '((').replace(')))', '))')).success).toBe(true);
-  });
-
-  it('サブクエリの中の WHERE では、外側の FROM に引きずられず、式の書き方として案内する', () => {
-    expect(
-      errorOf('SELECT * FROM t WHERE t.a IN (SELECT a FROM u WHERE u.k = (((SELECT a FROM x) UNION (SELECT b FROM y) LIMIT 1)))').message,
-    ).toContain('式の中のサブクエリで');
   });
 
   it('同じ文字が文字列の中にあるだけなら、この案内を出さない', () => {

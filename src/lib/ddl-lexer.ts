@@ -224,7 +224,7 @@ export function lexDdl(sql: string): DdlLexResult {
         continue;
       }
       // 名前の区切りの「.」の後ろ（db.1t.c）では、次の「.」は小数点ではない
-      const number = (isAfterQualifierDot(tokens, i) ? /^\d+/ : /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/).exec(rest)![0];
+      const number = (ch !== '.' && isAfterQualifierDot(tokens, i) ? /^\d+/ : /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/).exec(rest)![0];
       // 小数点があれば、後ろに文字が続いても数はそこで終わる（1.5abc は 1.5 と abc）
       if (!isIdentChar(sql[i + number.length]) || number.includes('.')) {
         push('number', i, i + number.length);

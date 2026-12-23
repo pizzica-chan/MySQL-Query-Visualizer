@@ -17,10 +17,14 @@ import type { ConditionNode, ParsedQuery, SourceSpan, SqlFragment } from './type
 export type { CodeRegion };
 export { findCodeRegions, maskNonCode } from './sql-lex';
 
-/** 文の最後の行ロックの指定（`FOR SHARE SKIP LOCKED` など）。sourceSpan は前処理に渡した SQL の座標 */
+/**
+ * 行ロックの指定（`FOR SHARE SKIP LOCKED` など）。selectStart はこの指定を持つ SELECT の語の位置。
+ * どちらも前処理に渡した SQL の座標
+ */
 export interface LockingClauseInfo {
   text: string;
   sourceSpan: SourceSpan;
+  selectStart: number;
 }
 
 /** UPDATE の SET の index 番目（0 から）の項目の左辺に書いたデータベース名（引用符を外したもの） */
@@ -38,8 +42,8 @@ export interface TableModifierInfo {
 
 export interface PreprocessResult {
   sql: string;
-  /** 取り除いた、文の最後の FOR UPDATE / FOR SHARE。parser.ts が最上位の SELECT に持たせる */
-  lockingClause?: LockingClauseInfo;
+  /** 取り除いた行ロックの指定（書いた順）。parser.ts が、指定を書いた SELECT に持たせる */
+  lockingClauses: LockingClauseInfo[];
   /** 取り除いた、表の後ろの PARTITION (…)。読む行を変えるので、parser.ts が直前の表に持たせて作用説明に出す */
   tableModifiers: TableModifierInfo[];
   /** 取り除いた UPDATE IGNORE / DELETE IGNORE の IGNORE（前処理に渡した SQL の座標） */
@@ -251,6 +255,8 @@ export const REMOVED_MODIFIER_HANDLING: Record<string, { shown: boolean; reason:
   'USE/FORCE/IGNORE INDEX': { shown: false, reason: '行を探すのに使う索引を指定するだけ' },
   PARTITION: { shown: true, reason: '書き方と位置を記録し、指定したパーティションの行だけを読むと作用説明に書く' },
   'SET の列のデータベース名': { shown: true, reason: '記録し、SET の項目に db.tbl.col と書いたとおりに戻す' },
+  行ロックの指定: { shown: true, reason: '書き方と位置を記録し、どの行をロックするかを作用説明に書く' },
+  '集約関数の引数の前の ALL': { shown: false, reason: 'COUNT(ALL a) の ALL。既定の動き（重複した値も数える）と同じ' },
   '集合演算を重ねて囲む括弧': { shown: false, reason: '((SELECT … UNION SELECT …)) のように集合演算を重ねて囲んだ括弧で、1 組を残して外しても結果の行は変わらない' },
 };
 
@@ -439,6 +445,28 @@ function rewriteMultiTableDelete(state: ProcessState, recorded: RecordedStarts):
   }
 }
 
+const AGGREGATE_NAMES =
+  'COUNT|SUM|AVG|MIN|MAX|BIT_AND|BIT_OR|BIT_XOR|STD|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|JSON_ARRAYAGG|GROUP_CONCAT';
+/** 集約関数の引数の前の DISTINCTROW か ALL と、集合演算の DISTINCTROW */
+const DISTINCTROW_OR_ALL_RE = new RegExp(
+  String.raw`(?<![\w$.\u0080-\uFFFF])(?:(?:${AGGREGATE_NAMES})\s*\(\s*(?:DISTINCTROW|ALL)|(?:UNION|INTERSECT|EXCEPT)\s+DISTINCTROW)(?![\w$\u0080-\uFFFF])`,
+  'gi',
+);
+
+/**
+ * `COUNT(DISTINCTROW a)`・`UNION DISTINCTROW` の DISTINCTROW と、`COUNT(ALL a)` の ALL。MySQL 8.4 では書ける
+ * （実際の MySQL 8.4 で確かめた）が、node-sql-parser は読めない。DISTINCTROW は同じ意味の DISTINCT に置き換え、
+ * 既定の動きと同じ ALL は空白にする。どちらも長さを変えない
+ */
+function normalizeDistinctAndAll(state: ProcessState): void {
+  for (const { 0: matched, index } of [...maskNonCode(state.sql).matchAll(DISTINCTROW_OR_ALL_RE)]) {
+    const word = /\w+$/.exec(matched)![0];
+    const start = index + matched.length - word.length;
+    const text = (word.toUpperCase() === 'ALL' ? '' : 'DISTINCT').padEnd(word.length);
+    state.sql = state.sql.slice(0, start) + text + state.sql.slice(start + word.length);
+  }
+}
+
 /**
  * `SUM(DISTINCT a)` の DISTINCT。MySQL は SUM・AVG・MIN・MAX の引数の前に DISTINCT を書ける
  * （MySQL 8.4 リファレンス 14.19.1）が、node-sql-parser は COUNT と GROUP_CONCAT でしか読めず、構文エラーになる。
@@ -618,30 +646,96 @@ function quoteUpdateSetDefault(state: ProcessState, recorded: RecordedStarts): v
 }
 
 /**
- * 文の最後の `FOR UPDATE` / `FOR SHARE`（`OF 表`・`NOWAIT`・`SKIP LOCKED` を含む）を空白に置き換え、書き方を記録する。
- * MySQL は `FOR {UPDATE | SHARE} [OF tbl_name [, tbl_name] ...] [NOWAIT | SKIP LOCKED]` を書ける
- * （MySQL 8.4 Reference Manual「SELECT Statement」「Locking Reads」）が、SQL パーサーは `FOR SHARE` と `OF` を読めない。
- * 集合演算の文と、括弧の中の指定は、どの SELECT の指定かを決めずに済むよう、これまでどおりパーサーに任せる
+ * masked の中で、end より前に書いた問い合わせのうち最後の SELECT（集合演算なら最後のブランチ）の位置。
+ * `(SELECT …) UNION (SELECT …)` のようにブランチを括弧で囲んでいれば、最後の括弧の中を見る
  */
-const LOCKING_CLAUSE_START_RE = /\bFOR\s+(?:UPDATE|SHARE)\b/gi;
-const LOCKING_CLAUSE_RE = /^FOR\s+(?:UPDATE|SHARE)\b(?:\s+OF\s+[^;()]+?)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?\s*;?\s*$/i;
+function lastSelectBlockStart(masked: string, start: number, end: number): number | null {
+  let segmentStart = start;
+  let select: number | null = null;
+  /** 括弧で囲んだブランチの中身の範囲 */
+  let group: { start: number; end: number } | null = null;
+  for (let i = segmentStart; i < end; ) {
+    if (masked[i] === '(') {
+      const close = readBalancedParenEnd(masked, i);
+      if (close == null || close > end) return null;
+      // `WITH r AS (SELECT …)` の括弧は、ブランチを囲む括弧ではない
+      const isQuery = /^\(\s*(?:\(|SELECT\b|WITH\b)/i.test(masked.slice(i, close));
+      if (isQuery && !/\bAS\s*$/i.test(masked.slice(segmentStart, i))) group ??= { start: i + 1, end: close - 1 };
+      i = close;
+      continue;
+    }
+    const word = isWordChar(masked[i]) && !isWordChar(masked[i - 1]) ? readWord(masked, i) : null;
+    if (!word) {
+      i += 1;
+      continue;
+    }
+    if (masked[i - 1] !== '.') {
+      if (/^(?:UNION|INTERSECT|EXCEPT)$/i.test(word.word)) {
+        segmentStart = word.end;
+        select = null;
+        group = null;
+      } else if (/^SELECT$/i.test(word.word)) select ??= i;
+    }
+    i = Math.max(word.end, i + 1);
+  }
+  if (select !== null) return select;
+  return group ? lastSelectBlockStart(masked, group.start, group.end) : null;
+}
 
-function stripTrailingLockingClause(state: ProcessState): LockingClauseInfo | undefined {
-  const masked = maskNonCode(state.sql);
-  if (/\b(?:UNION|INTERSECT|EXCEPT)\b/i.test(masked)) return undefined;
-  const last = [...masked.matchAll(LOCKING_CLAUSE_START_RE)].pop();
-  if (!last) return undefined;
-  const start = last.index;
-  const before = masked.slice(0, start);
-  if ((before.match(/\(/g)?.length ?? 0) !== (before.match(/\)/g)?.length ?? 0)) return undefined;
-  if (!LOCKING_CLAUSE_RE.test(masked.slice(start))) return undefined;
-  const semicolon = masked.indexOf(';', start);
-  // 後ろのコメントは含めない（マスク後の文字列では空白になっている）
-  const end = start + masked.slice(start, semicolon < 0 ? undefined : semicolon).trimEnd().length;
-  const span = originalSpanForProcessedRange(state, start, end);
-  const text = state.sql.slice(start, end).replace(/\s+/g, ' ');
-  spliceProcessed(state, start, end, ' '.repeat(end - start));
-  return { text, sourceSpan: span };
+/** 識別子 1 つ（バッククォートで囲んだ名前か、引用符なしの名前） */
+const IDENTIFIER_SOURCE = '(?:`(?:[^`]|``)+`|[\\p{L}\\p{N}_$]+)';
+/** 行ロックの指定の `OF` の後ろの表の名前（`db.tbl`・`tbl.*` も書ける） */
+const LOCKED_TABLE_SOURCE = String.raw`${IDENTIFIER_SOURCE}(?:\s*\.\s*(?:${IDENTIFIER_SOURCE}|\*))*`;
+const LOCKING_CLAUSE_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_$.])(?:FOR\s+(?:UPDATE|SHARE)(?:\s+OF\s*${LOCKED_TABLE_SOURCE}(?:\s*,\s*${LOCKED_TABLE_SOURCE})*)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?|LOCK\s+IN\s+SHARE\s+MODE)(?![\p{L}\p{N}_$])`,
+  'giu',
+);
+
+/**
+ * 行ロックの指定（`FOR UPDATE`・`FOR SHARE`・`LOCK IN SHARE MODE`）を空白に置き換え、書き方と、どの SELECT の指定かを記録する。
+ * MySQL は `FOR {UPDATE | SHARE} [OF tbl_name [, tbl_name] ...] [NOWAIT | SKIP LOCKED]` を、問い合わせの最後に続けて書ける
+ * （MySQL 8.4 Reference Manual「SELECT Statement」「Locking Reads」）が、SQL パーサーは `FOR SHARE` と `OF` を読めない。
+ * 括弧の無い集合演算の後ろに書いた指定は、最後のブランチの表だけをロックする
+ * （MySQL 8.4 の performance_schema.data_locks で確かめた）
+ */
+function stripLockingClauses(state: ProcessState): LockingClauseInfo[] {
+  const masked = maskLiteralsAndComments(state.sql);
+  const maskedNames = maskNonCode(state.sql);
+  const matches = [...masked.matchAll(LOCKING_CLAUSE_RE)].filter((match) => maskedNames[match.index] !== ' ');
+  /** 問い合わせの最後に書いた指定だけを、後ろから順に決める（後ろに別の指定が続いてもよい） */
+  const accepted: { start: number; end: number }[] = [];
+  for (const match of matches.reverse()) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const next = skipMaskedWhitespace(masked, end);
+    if (next >= masked.length || masked[next] === ')' || masked[next] === ';' || accepted[0]?.start === next) {
+      accepted.unshift({ start, end });
+    }
+  }
+  const clauses: LockingClauseInfo[] = [];
+  for (const { start, end } of accepted) {
+    let depth = 0;
+    let open = start - 1;
+    for (; open >= 0; open -= 1) {
+      if (maskedNames[open] === ')') depth += 1;
+      else if (maskedNames[open] === '(') {
+        if (depth === 0) break;
+        depth -= 1;
+      }
+    }
+    const selectStart = lastSelectBlockStart(maskedNames, open + 1, start);
+    if (selectStart === null) continue;
+    clauses.push({
+      text: masked
+        .slice(start, end)
+        .replace(/\s+/g, ' ')
+        .replace(/^(?:LOCK.*|FOR \w+(?: OF\b)?)|(?:NOWAIT|SKIP LOCKED)$/gi, (words) => words.toUpperCase()),
+      sourceSpan: originalSpanForProcessedRange(state, start, end),
+      selectStart: originalSpanForProcessedRange(state, selectStart, selectStart + 1).start,
+    });
+    state.sql = state.sql.slice(0, start) + ' '.repeat(end - start) + state.sql.slice(end);
+  }
+  return clauses;
 }
 
 /**
@@ -667,24 +761,26 @@ const SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 /** この語の後ろの括弧は、関数の呼び出しの括弧ではない */
 const NON_CALL_WORD_BEFORE_PAREN_RE = /^(?:AS|FROM|JOIN|STRAIGHT_JOIN|LATERAL|UNION|INTERSECT|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
 
-/** 括弧の中身（括弧の中の括弧を空白にしたもの）の最上位に、集合演算の語があるか */
-function hasTopLevelSetOperator(inner: string): boolean {
-  let flat = inner;
-  for (let previous = ''; previous !== flat; ) {
-    previous = flat;
-    flat = flat.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
+/** 括弧の中を空白にして、最上位だけを残す（長さは変えない） */
+function topLevelOnly(text: string): string {
+  let depth = 0;
+  let flat = '';
+  for (const ch of text) {
+    if (ch === '(') depth += 1;
+    flat += depth > 0 ? ' '.repeat(ch.length) : ch;
+    if (ch === ')') depth = Math.max(0, depth - 1);
   }
-  return SET_OPERATOR_RE.test(flat);
+  return flat;
+}
+
+/** 括弧の中身の最上位（括弧の中の括弧を除く）に、集合演算の語があるか */
+function hasTopLevelSetOperator(inner: string): boolean {
+  return SET_OPERATOR_RE.test(topLevelOnly(inner));
 }
 
 /** 括弧の中身の最上位（括弧の中の括弧を除く）に、ORDER BY か LIMIT があるか */
 function hasTopLevelOrderOrLimit(inner: string): boolean {
-  let flat = inner;
-  for (let previous = ''; previous !== flat; ) {
-    previous = flat;
-    flat = flat.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
-  }
-  return /\b(?:ORDER\s+BY|LIMIT)\b/i.test(flat);
+  return /\b(?:ORDER\s+BY|LIMIT)\b/i.test(topLevelOnly(inner));
 }
 
 /** text の positions の文字を空白にする（長さは変えない） */
@@ -745,8 +841,149 @@ function unwrapRedundantSetOperationParens(state: ProcessState): void {
   }
 }
 
-/** 識別子 1 つ（バッククォートで囲んだ名前か、引用符なしの名前） */
-const IDENTIFIER_SOURCE = '(?:`(?:[^`]|``)+`|[\\p{L}\\p{N}_$]+)';
+/** 集合演算の 1 つのブランチ。括弧で囲んでいれば open と close（閉じ括弧の直後）を持つ */
+interface SetBranch {
+  start: number;
+  /** 括弧で囲んでいないブランチの終わり（次の演算子か、問い合わせの終わり） */
+  end: number;
+  parens?: { open: number; close: number };
+}
+
+interface SetOperation {
+  hasWith: boolean;
+  branches: SetBranch[];
+  /** branches[i] と branches[i + 1] の間の演算子。DISTINCT は省いた形にそろえる */
+  operators: string[];
+}
+
+const SET_OPERATOR_AT_RE = /(UNION|INTERSECT|EXCEPT)(?:\s+(ALL|DISTINCT|DISTINCTROW))?(?![\w$])/iy;
+const QUERY_START_RE = /\s*(?:\(|(?:SELECT|WITH|VALUES|TABLE)\b)/iy;
+
+/** masked の start から end までに書いた問い合わせを、集合演算のブランチに分ける。問い合わせでなければ null */
+function splitSetOperation(masked: string, start: number, end: number): SetOperation | null {
+  let pos = skipMaskedWhitespace(masked, start);
+  const hasWith = /^WITH$/i.test(readWord(masked, pos)?.word ?? '');
+  const branches: SetBranch[] = [];
+  const operators: string[] = [];
+  let branch: SetBranch | null = null;
+  /** ブランチの始まる所か。問い合わせの最初、演算子の後ろ、WITH の問い合わせの閉じ括弧の後ろ */
+  let atBranchStart = true;
+  while (pos < end) {
+    const ch = masked[pos]!;
+    if (ch === '(') {
+      const close = readBalancedParenEnd(masked, pos);
+      if (close == null || close > end) return null;
+      QUERY_START_RE.lastIndex = pos + 1;
+      if (!branch && atBranchStart && QUERY_START_RE.test(masked)) {
+        branch = { start: pos, end: close, parens: { open: pos, close } };
+        branches.push(branch);
+      }
+      atBranchStart = true;
+      pos = close;
+      continue;
+    }
+    if (!isWordChar(ch) || isWordChar(masked[pos - 1]) || masked[pos - 1] === '.') {
+      if (!/\s/.test(ch)) atBranchStart = false;
+      pos += 1;
+      continue;
+    }
+    SET_OPERATOR_AT_RE.lastIndex = pos;
+    const operator = SET_OPERATOR_AT_RE.exec(masked);
+    if (operator) {
+      if (!branch) return null;
+      if (!branch.parens) branch.end = pos;
+      operators.push(operator[1]!.toUpperCase() + (operator[2]?.toUpperCase() === 'ALL' ? ' ALL' : ''));
+      pos += operator[0].length;
+      branch = null;
+      atBranchStart = true;
+      continue;
+    }
+    const word = readWord(masked, pos);
+    if (!branch && atBranchStart && word?.word.toUpperCase() === 'SELECT') {
+      branch = { start: pos, end };
+      branches.push(branch);
+    }
+    atBranchStart = false;
+    pos = word ? word.end : pos + 1;
+  }
+  return branch && branches.length === operators.length + 1 ? { hasWith, branches, operators } : null;
+}
+
+/** 括弧で囲んだブランチ index の括弧を外しても、集合演算の結果が変わらないか */
+function canUnwrapBranch(masked: string, { branches, operators }: SetOperation, index: number): boolean {
+  let { open, close } = branches[index]!.parens!;
+  let inner = splitSetOperation(masked, open + 1, close - 1);
+  const body = masked.slice(open + 1, close - 1);
+  if (/^\s*WITH\b/i.test(body)) return false;
+  // 括弧を重ねていれば、いちばん内側の集合演算で決める
+  while (inner?.operators.length === 0 && inner.branches[0]!.parens) {
+    ({ open, close } = inner.branches[0]!.parens);
+    inner = splitSetOperation(masked, open + 1, close - 1);
+  }
+  // 括弧の中の ORDER BY と LIMIT はそのブランチだけに掛かる。外すと結果全体に掛かってしまう
+  if (!inner || hasTopLevelOrderOrLimit(body) || /\bINTO\b/i.test(body)) return false;
+  if (inner.operators.length === 0) return true;
+  // INTERSECT は UNION と EXCEPT より先に結び付き、同じ強さの演算子は左から結び付く（MySQL 8.4 リファレンス 15.2.18）
+  const allIntersect = inner.operators.every((operator) => operator.startsWith('INTERSECT'));
+  if (operators[index]?.startsWith('INTERSECT') && !allIntersect) return false;
+  if (index === 0) return true;
+  const before = operators[index - 1]!;
+  if (allIntersect && !before.startsWith('INTERSECT')) return true;
+  // 右側のまとまりは同じ演算子でつながっているときだけ、括弧を外しても同じになる（EXCEPT は同じ演算子でも変わる）
+  return !before.startsWith('EXCEPT') && inner.operators.every((operator) => operator === before);
+}
+
+/**
+ * 集合演算のブランチを囲む括弧のうち、SQL パーサーが読めない形を、結果の変わらない読める形にする。
+ * SQL パーサーは `SELECT … UNION (SELECT …)` の右側を黙って読み飛ばし、`WITH c AS (…) (SELECT …)`、
+ * 式の中の `IN ((SELECT …) UNION …)`、`(SELECT … UNION SELECT …) UNION …` を構文エラーにする。
+ * 外しても結果の変わらない括弧は空白にする。ORDER BY や LIMIT のあるブランチの括弧は外せないので、
+ * 前にある括弧の無いブランチを括弧で囲む
+ */
+function normalizeSetOperationParens(state: ProcessState, recorded: RecordedStarts): void {
+  let masked = maskNonCode(state.sql);
+  if (!SET_OPERATOR_RE.test(masked) && !/^\s*WITH\b/i.test(masked)) return;
+  const statementEnd = masked.search(/;\s*$/);
+  const regions = [{ start: 0, end: statementEnd < 0 ? masked.length : statementEnd, nested: false }];
+  for (let open = masked.indexOf('('); open >= 0; open = masked.indexOf('(', open + 1)) {
+    QUERY_START_RE.lastIndex = open + 1;
+    if (!QUERY_START_RE.test(masked) || !isNonCallParen(masked, open)) continue;
+    const close = readBalancedParenEnd(masked, open);
+    if (close != null) regions.push({ start: open + 1, end: close - 1, nested: true });
+  }
+  const wraps: { at: number; text: string }[] = [];
+  // 内側の括弧を外すと、外側のまとまりの演算子の並びが変わるので、内側から決める
+  for (const { start, end, nested } of regions.reverse()) {
+    for (;;) {
+      const operation = splitSetOperation(masked, start, end);
+      if (!operation) break;
+      const { branches, hasWith } = operation;
+      const wrapped = branches.flatMap((branch) => (branch.parens ? [branch.parens] : []));
+      if (wrapped.length === 0) break;
+      const holdsOperation = wrapped.some(({ open, close }) => SET_OPERATOR_RE.test(masked.slice(open, close)));
+      if (branches.length === 1 && !hasWith && !holdsOperation) break;
+      // 最後の括弧付きのブランチより前にある、括弧の無いブランチ
+      const lastOpen = wrapped[wrapped.length - 1]!.open;
+      const bare = branches.filter((branch) => !branch.parens && branch.start < lastOpen);
+      if (!nested && !hasWith && bare.length === 0 && !holdsOperation) break;
+      const removable = branches.flatMap((branch, index) => (branch.parens && canUnwrapBranch(masked, operation, index) ? [branch.parens] : []));
+      if (removable.length === wrapped.length || (holdsOperation && removable.length > 0)) {
+        const positions = removable.flatMap(({ open, close }) => [open, close - 1]);
+        state.sql = blankChars(state.sql, positions);
+        masked = blankChars(masked, positions);
+        continue;
+      }
+      if (hasWith) break;
+      for (const branch of bare) {
+        wraps.push({ at: branch.start, text: '(' }, { at: masked.slice(0, branch.end).trimEnd().length, text: ')' });
+      }
+      break;
+    }
+  }
+  wraps.sort((a, b) => b.at - a.at);
+  for (const { at, text } of wraps) spliceProcessed(state, at, at, text, recorded);
+}
+
 /** SET の項目の左辺の `db.tbl.col =`。1 つ目の識別子（db）と、その後ろの「.」までを取り出す */
 const SET_SCHEMA_QUALIFIED_COLUMN_RE = new RegExp(
   String.raw`\s*(${IDENTIFIER_SOURCE})\s*\.\s*(?=${IDENTIFIER_SOURCE}\s*\.\s*${IDENTIFIER_SOURCE}\s*=)`,
@@ -830,14 +1067,16 @@ function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
 export function preprocessSqlForParser(sql: string): PreprocessResult {
   const state = initState(sql);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
-  const lockingClause = stripTrailingLockingClause(state);
+  const lockingClauses = stripLockingClauses(state);
   const tableModifiers = collectTablePartitions(state);
+  normalizeDistinctAndAll(state);
   unwrapRedundantSetOperationParens(state);
-  const setColumnSchemas = stripSetColumnSchemas(state);
   const naturalJoinStarts: number[] = [];
   const straightJoinHintSelectStarts: number[] = [];
   const straightJoinHintOriginalSpans: SourceSpan[] = [];
   const recorded: RecordedStarts = { lists: [naturalJoinStarts, straightJoinHintSelectStarts] };
+  normalizeSetOperationParens(state, recorded);
+  const setColumnSchemas = stripSetColumnSchemas(state);
 
   applyRegexReplacementsInCode(state, [
     { pattern: TABLE_INDEX_HINT_RE, replace: () => '' },
@@ -866,7 +1105,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
 
   return {
     sql: state.sql,
-    lockingClause,
+    lockingClauses,
     tableModifiers,
     dmlIgnoreSpan,
     setColumnSchemas,

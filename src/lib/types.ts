@@ -171,9 +171,8 @@ export interface ParsedQuery {
   groupByModifier?: string;
   /** WINDOW 句で名前を付けたウィンドウ（`w AS (PARTITION BY c ORDER BY id)`）。列には `OVER w` とだけ出る */
   windows?: SqlFragment[];
-  /** 行ロックの指定（`FOR UPDATE SKIP LOCKED` など）。文の最上位の SELECT だけが持つ */
-  lockingClause?: string;
-  lockingClauseSpan?: SourceSpan;
+  /** 行ロックの指定（`FOR UPDATE SKIP LOCKED` など）。`FOR UPDATE OF a FOR SHARE OF b` のように 2 つ以上書ける */
+  lockingClauses?: SqlFragment[];
   /** `UPDATE IGNORE` / `DELETE IGNORE` の IGNORE の位置。エラーになった行で文を止めずに飛ばす */
   dmlIgnoreSpan?: SourceSpan;
   orderBy: SqlFragment[];

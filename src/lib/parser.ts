@@ -37,6 +37,7 @@ import {
   preprocessSqlForParser,
   remapParsedQuerySpans,
   trimParsedQuerySpanEnds,
+  type LockingClauseInfo,
   type SetColumnSchema,
 } from './sql-preprocess';
 import {
@@ -1515,8 +1516,8 @@ function buildSelectParsedCore(ast: any): ParsedQuery {
     groupBy,
     groupByModifier: groupByModifierText(ast),
     windows: parseWindows(ast),
-    // `FOR UPDATE SKIP LOCKED` などの行ロックの指定。パーサーは位置を返さない
-    lockingClause: typeof ast.locking_read === 'string' && ast.locking_read ? ast.locking_read.toUpperCase() : undefined,
+    // `FOR UPDATE SKIP LOCKED` などの行ロックの指定。前処理で取り除き、attachLockingClauses が AST に戻したもの
+    lockingClauses: ast.lockingClauses as SqlFragment[] | undefined,
     orderBy,
     limit,
     limitSpan,
@@ -1943,6 +1944,27 @@ function statementAsts(node: any, out: any[] = [], seen = new Set<any>()): any[]
   return out;
 }
 
+/**
+ * 前処理で取り除いた行ロックの指定を、指定を書いた SELECT の AST に持たせる。
+ * 指定の selectStart は SELECT の語の位置。WITH の付いた SELECT の範囲は WITH から始まるので、
+ * その位置を含む SELECT のうち、いちばん内側のものを選ぶ
+ */
+function attachLockingClauses(ast: any, clauses: LockingClauseInfo[], processedToInput: number[]): void {
+  if (clauses.length === 0) return;
+  const selects = statementAsts(ast).flatMap((node) => {
+    if (node.type !== 'select' || !node.loc) return [];
+    const start = processedToInput[node.loc.start.offset];
+    const last = processedToInput[Math.max(node.loc.start.offset, node.loc.end.offset - 1)];
+    return start === undefined || last === undefined ? [] : [{ node, start, last }];
+  });
+  for (const { text, sourceSpan, selectStart } of clauses) {
+    const owner = selects
+      .filter((s) => s.start <= selectStart && selectStart <= s.last)
+      .reduce<(typeof selects)[number] | undefined>((best, s) => (best && best.start >= s.start ? best : s), undefined);
+    if (owner) owner.node.lockingClauses = [...(owner.node.lockingClauses ?? []), { text, sourceSpan }];
+  }
+}
+
 /** 1 つの問い合わせのブロックの中で、条件に合う AST のノードを探す。サブクエリ（別の SELECT）の中には入らない */
 function findInBlockAst(node: any, match: (n: any) => boolean): any | undefined {
   if (!node || typeof node !== 'object') return undefined;
@@ -2233,7 +2255,7 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       processedToOriginal,
       renamedFunctions: renamed,
       literalPlaceholders: placeholders,
-      lockingClause: strippedLocking,
+      lockingClauses: strippedLocking,
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
       setColumnSchemas,
@@ -2311,6 +2333,18 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
     const remap = (query: ParsedQuery) =>
       attachTableModifiers(trimParsedQuerySpanEnds(remapParsedQuerySpans(processedToInput, query, sql), sql), tableModifiers);
 
+    // 行ロックの指定は書いたとおりに表示する（OF の後ろの表の名前を大文字にしない）。
+    // 範囲は入力 sql の座標にずらしてから持たせる（remap はこの範囲を動かさない）
+    attachLockingClauses(
+      first,
+      strippedLocking.map(({ text, sourceSpan, selectStart }) => ({
+        text,
+        sourceSpan: { start: toInputOffset(sourceSpan.start), end: toInputOffset(sourceSpan.end) },
+        selectStart: toInputOffset(selectStart),
+      })),
+      processedToInput,
+    );
+
     if (first.type === 'select') {
       // `SELECT … UNION (SELECT …)` は右側のブランチがエラーにならずに AST から消える。
       // サブクエリの中でも同じで、そのまま解析すると UNION の無い SELECT として表示・比較してしまう
@@ -2319,24 +2353,11 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
           success: false,
           error: {
             message:
-              'UNION の一部のブランチを解析できませんでした。右側だけを括弧で囲む書き方（SELECT … UNION (SELECT …)）には対応していません。両側を括弧で囲むか、括弧を外してください',
+              'UNION の一部のブランチを解析できませんでした。WITH や式の中のサブクエリで、ORDER BY や LIMIT のあるブランチを括弧で囲む書き方（WITH … SELECT … UNION (SELECT … LIMIT 1)）には対応していません。括弧の中の SELECT を派生テーブルから読む形にすると解析できます（例: SELECT * FROM (SELECT … LIMIT 1) AS d）',
           },
         };
       }
-      const parsed = parseSelectQuery(first, sql);
-      // 前処理で取り除いた文の最後の FOR UPDATE / FOR SHARE は、書いたとおりに表示する（OF の後ろの表の名前を大文字にしない）。
-      // 範囲は前処理に渡した SQL の座標なので、入力 sql の座標へずらす。remap はこの範囲を動かさない
-      const query = strippedLocking
-        ? {
-            ...parsed,
-            lockingClause: strippedLocking.text,
-            lockingClauseSpan: {
-              start: toInputOffset(strippedLocking.sourceSpan.start),
-              end: toInputOffset(strippedLocking.sourceSpan.end),
-            },
-          }
-        : parsed;
-      const mapped = remap(query);
+      const mapped = remap(parseSelectQuery(first, sql));
       return forwardJoinReferenceError(mapped, sql) ?? { success: true, query: mapped };
     }
 
@@ -2425,23 +2446,19 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
     }
     // SQL パーサーは、式の中のサブクエリ（IN・比較の右辺・SELECT 列など）で、括弧で囲んだ SELECT を
     // 集合演算でつなぐ形（IN ((SELECT …) UNION (SELECT …))）を読めず、集合演算の語の位置でエラーにする。
+    // 外しても結果の変わらない括弧は前処理で外すので、ここに来るのは ORDER BY や LIMIT のある SELECT を囲んだ形。
     // MySQL ではサブクエリに括弧付きの集合演算を書ける（MySQL 8.4 リファレンス 15.2.11 の構文と、15.2.15 の
     // 「サブクエリには UNION を書ける」から判断した。この形そのものの例は、リファレンスでは確かめられない）
     const branchOperator = parenthesizedBranchOperatorInExpression(maskNonCode(sql), rawSpan.start);
     if (branchOperator) {
       const at = lineColumnAt(sql, branchOperator.start);
-      const { keyword, inFromClause } = branchOperator;
-      // FROM の派生テーブルは、括弧が 1 組なら読める（FROM ((SELECT …) UNION (SELECT …)) d）
-      const message_ = inFromClause
-        ? `${at.line} 行 ${at.column} 列: FROM の派生テーブルで、括弧で囲んだ SELECT を「${keyword}」でつないだものを` +
-          'さらに括弧で囲む書き方（例: FROM (((SELECT …) UNION (SELECT …))) d）には対応していません。外側の括弧を 1 組にすると解析できます'
-        : `${at.line} 行 ${at.column} 列: 式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方` +
-          '（例: IN ((SELECT …) UNION (SELECT …))）には対応していません。' +
-          'SELECT ごとに ORDER BY や LIMIT を書いていなければ、各 SELECT の括弧を外すと解析できます';
       return {
         success: false,
         error: {
-          message: message_,
+          message:
+            `${at.line} 行 ${at.column} 列: 式の中のサブクエリで、ORDER BY や LIMIT のある SELECT を括弧で囲み、「${branchOperator.keyword}」でつなぐ書き方` +
+            '（例: = ((SELECT … LIMIT 1) UNION (SELECT …))）には対応していません。' +
+            '括弧の中の SELECT を派生テーブルから読む形にすると解析できます（例: SELECT * FROM (SELECT … LIMIT 1) AS d）',
           detail: message,
           position: branchOperator.start,
           span: { start: branchOperator.start, end: branchOperator.end },
@@ -2719,7 +2736,7 @@ function separatorLookalikeCause(sql: string, masked: string, errorStart: number
 function parenthesizedBranchOperatorInExpression(
   masked: string,
   pos: number,
-): (SourceSpan & { keyword: string; inFromClause: boolean }) | null {
+): (SourceSpan & { keyword: string }) | null {
   const keyword = /^(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?\b/i.exec(masked.slice(pos));
   if (!keyword) return null;
   // 語の直前の閉じ括弧から、対応する開き括弧へ戻る
@@ -2740,36 +2757,7 @@ function parenthesizedBranchOperatorInExpression(
     start: pos,
     end: pos + keyword[0].length,
     keyword: keyword[0].replace(/\s+/g, ' ').toUpperCase(),
-    inFromClause: parenIsInFromClause(masked, before),
   };
-}
-
-const CLAUSE_KEYWORD_BEFORE_RE =
-  /\b(FROM|JOIN|STRAIGHT_JOIN|WHERE|ON|USING|SELECT|SET|HAVING|BY|LIMIT|WHEN|THEN|ELSE|VALUES|IN|ANY|SOME|ALL|EXISTS)\s*$/i;
-
-/**
- * openPos の開き括弧（重ねた括弧は外側まで戻る）が、FROM の表の位置（FROM・JOIN・FROM のカンマの後ろ）にあるか。
- * 括弧の外側を同じ深さで後ろから読み、最初に見つかった句の語で決める
- */
-function parenIsInFromClause(masked: string, openPos: number): boolean {
-  let i = openPos;
-  for (let j = i - 1; j >= 0; j -= 1) {
-    if (masked[j] === '(') i = j;
-    else if (!/\s/.test(masked[j]!)) break;
-  }
-  let depth = 0;
-  for (let j = i - 1; j >= 0; j -= 1) {
-    const ch = masked[j]!;
-    if (ch === ')') depth += 1;
-    else if (ch === '(') {
-      if (depth === 0) return false;
-      depth -= 1;
-    } else if (depth === 0 && /[A-Za-z_]/.test(ch) && !/[A-Za-z0-9_$]/.test(masked[j + 1] ?? '')) {
-      const clause = CLAUSE_KEYWORD_BEFORE_RE.exec(masked.slice(0, j + 1));
-      if (clause) return /JOIN|FROM/i.test(clause[1]!);
-    }
-  }
-  return false;
 }
 
 /**
