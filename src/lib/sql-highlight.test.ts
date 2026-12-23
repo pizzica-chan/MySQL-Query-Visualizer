@@ -18,6 +18,13 @@ describe('sql-highlight', () => {
     expect(tokens.filter((t) => t.kind === 'keyword' && t.text.toUpperCase() === 'STRAIGHT_JOIN')).toHaveLength(2);
   });
 
+  it('予約語だけを、キーワードとしてハイライトする', () => {
+    const sql = 'SELECT SUM(a) OVER w, BINARY b, engine FROM t WHERE a XOR b DIV 2 WINDOW w AS (PARTITION BY c ROWS CURRENT ROW)';
+    const words = kinds(sql).filter((token) => token.kind === 'keyword').map((token) => token.text);
+    expect(words).toEqual(expect.arrayContaining(['OVER', 'BINARY', 'XOR', 'DIV', 'WINDOW', 'PARTITION', 'ROWS']));
+    expect(words).not.toContain('engine');
+  });
+
   it('SELECT / DML 修飾子をキーワードとしてハイライトする', () => {
     const selectTokens = kinds(
       'SELECT DISTINCTROW HIGH_PRIORITY SQL_SMALL_RESULT SQL_BIG_RESULT SQL_BUFFER_RESULT SQL_NO_CACHE SQL_CALC_FOUND_ROWS u.id FROM users u',

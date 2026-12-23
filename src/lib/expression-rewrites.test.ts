@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeEffectiveInnerJoins } from './join-effective-inner';
 import { parseMySqlQuery } from './parser';
+import { buildQueryEffect } from './query-effect';
 import type { ConditionNode, ParsedQuery } from './types';
 
 function parse(sql: string): ParsedQuery {
@@ -76,6 +77,27 @@ describe('SQL パーサーが読めない書き方の書き換え', () => {
     const query = parse('SELECT a FROM t UNION TABLE o');
     expect(query.unionBranches!.map((branch) => branch.query.tables[0]!.table)).toEqual(['t', 'o']);
     expect(parse('TABLE t ORDER BY a LIMIT 1').limit).toBe('1');
+  });
+
+  it('VALUES 文を、SELECT をつないだものとして読む', () => {
+    const query = parse('VALUES ROW(1, a <=> b), ROW(3, 4) ORDER BY column_0 LIMIT 1');
+    expect(query.unionBranches!.map((branch) => branch.query.columns.map((column) => [column.expression, column.alias]))).toEqual([
+      [['1', 'column_0'], ['a <=> b', 'column_1']],
+      [['3', undefined], ['4', undefined]],
+    ]);
+    const derived = parse("SELECT v.x FROM (VALUES ROW(1, 'a'), ROW(2, 'b')) AS v (x, y)").tables[0]!.derivedQuery!;
+    expect(derived.columns.map((column) => column.alias)).toEqual(['x', 'y']);
+  });
+
+  it('JSON_TABLE を、前の表の行ごとに求める派生テーブルとして読む', () => {
+    const sql = "SELECT j.x FROM t, JSON_TABLE(t.c, '$[*]' COLUMNS (x INT PATH '$')) AS j WHERE j.x <=> 1";
+    const query = parse(sql);
+    const table = query.tables[1]!;
+    expect(table).toMatchObject({ alias: 'j', isDerived: true, isJsonTable: true });
+    expect(table.derivedQuery!.columns[0]!.expression).toBe("JSON_TABLE(t.c, '$[*]' COLUMNS (x INT PATH '$'))");
+    expect(sql.slice(table.derivedQuery!.sourceSpan!.start, table.derivedQuery!.sourceSpan!.end)).toBe("JSON_TABLE(t.c, '$[*]' COLUMNS (x INT PATH '$'))");
+    const lines = buildQueryEffect(query, 'japanese').sections.flatMap((section) => section.lines ?? []).map((line) => line.text);
+    expect(lines).toContain('t の行ごとに JSON を行に展開し、j（派生テーブル） として組み合わせる（JSON_TABLE）');
   });
 
   it('条件の範囲は、元の SQL の書いたとおりの所を指す', () => {

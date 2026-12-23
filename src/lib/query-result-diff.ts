@@ -423,7 +423,7 @@ function formatTableDetails(details: string[]): string[] {
   const label = (key: string): string => {
     if (!key.startsWith('derived:')) return key.replace(/^table:/, '');
     const alias = key.slice('derived:'.length).split(':')[0] ?? '';
-    return `派生テーブル ${alias}`;
+    return alias.startsWith('(') ? `まとめて結合する表 ${alias}` : `派生テーブル ${alias}`;
   };
   const parsed = details.map((line) => {
     const match = line.match(/^(A のみ|B のみ): (.*)$/s);

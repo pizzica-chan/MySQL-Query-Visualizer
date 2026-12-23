@@ -131,6 +131,9 @@ body {
   color: var(--text);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  /* Inter の合字は、エラー文や説明の中の <=> や -> を矢印の記号に変えて表示する */
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0, 'calt' 0;
 }
 
 .app {

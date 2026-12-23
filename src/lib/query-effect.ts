@@ -649,9 +649,12 @@ function describeJoinJapanese(
   if (isCartesianJoin(join)) {
     // LATERAL の派生テーブルは前の表の列を参照し、前の表の行を処理するたびに作り直される
     // （MySQL 8.4 Reference Manual「Lateral Derived Tables」）。どの行とも組み合わせる直積とは読めない
-    if (tables.find((t) => t.id === join.targetId)?.isLateral) {
+    const target = tables.find((t) => t.id === join.targetId);
+    if (target?.isLateral) {
       return `${left} の行ごとに ${right} を作り直して組み合わせる（LATERAL — ${right} は前の表の列を参照できる）`;
     }
+    // JSON_TABLE の 1 つ目の引数も、前の表の列を読める（14.17.6 JSON Table Functions）
+    if (target?.isJsonTable) return `${left} の行ごとに JSON を行に展開し、${right} として組み合わせる（JSON_TABLE）`;
     const order = join.type === 'STRAIGHT JOIN' ? '（FROM 句の記述順で結合）' : '';
     return `${left} と ${right} の直積（すべての組み合わせ）${order}`;
   }
@@ -669,9 +672,9 @@ function crossJoinPhrase(join: JoinEdge, tables: TableRef[]): string {
   const sourceLabels = joinSourceLabels(join, tables);
   const right = tableName(join, tables, join.targetId);
   const left = sourceLabels.length === 1 ? sourceLabels[0]! : sourceLabels.join('、');
-  if (tables.find((t) => t.id === join.targetId)?.isLateral) {
-    return `LATERAL — ${left} の行ごとに ${right} を作り直して組み合わせる`;
-  }
+  const target = tables.find((t) => t.id === join.targetId);
+  if (target?.isLateral) return `LATERAL — ${left} の行ごとに ${right} を作り直して組み合わせる`;
+  if (target?.isJsonTable) return `JSON_TABLE — ${left} の行ごとに JSON を行に展開し、${right} として組み合わせる`;
   if (join.type === 'CROSS JOIN') return `CROSS JOIN — ${left} と ${right} のすべての組み合わせ`;
   return `${formatJoinDisplayType(join)} — ${left} と ${right} のすべての組み合わせ（結合条件が無いので CROSS JOIN と同じ）`;
 }

@@ -506,6 +506,9 @@ function exprToTextCore(node: any): ExprText {
     case 'datatype':
       // `CONVERT(a, CHAR(3))` の変換先の型。素通しすると AST の JSON が表示に出る
       return plainExpr(formatCastTarget(node));
+    case 'json_table':
+      // 14.17.6 JSON Table Functions。パスと COLUMNS は、書いたとおりに出す（expression-rewrites.ts）
+      return x`JSON_TABLE(${exprToText(node.expr)}${node.tail})`;
     case 'assign':
       // `@x := a`。素通しすると AST の JSON が表示に出る
       return x`${exprToText(node.left)} ${node.symbol ?? ':='} ${exprToText(node.right)}`;
@@ -1434,6 +1437,7 @@ function buildTableRef(entry: any, index: number): TableRef {
       displayName: `${alias}（派生テーブル）`,
       isDerived: true,
       isLateral: /^LATERAL$/i.test(String(entry.prefix ?? '')) || undefined,
+      isJsonTable: entry.expr.ast.columns?.[0]?.expr?.type === 'json_table' || undefined,
       derivedQuery: span ? { ...derivedQuery, sourceSpan: span } : derivedQuery,
       sourceSpan: sourceSpan ?? derivedTableSourceSpan(span, givenAlias),
     };
@@ -3019,8 +3023,6 @@ const NESTED_SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
 const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hint?: string }> = [
   // 15.2.19 VALUES Statement
   { pattern: /\bVALUES\s+ROW\b/giu, label: 'VALUES 文（VALUES ROW(…)）' },
-  // 14.17.6 JSON Table Functions
-  { pattern: /\bJSON_TABLE\s*\(/giu, label: '「JSON_TABLE」' },
   // 14.4.1 Operator Precedence: 比較や計算の右側の NOT（a = NOT b）は、既定の MySQL では構文エラーだが、sql_mode に
   // HIGH_NOT_PRECEDENCE を入れると書ける（NOT が ! と同じく強く結び付く。MySQL 8.4 で確かめた）。SQL パーサーは括弧の無い NOT を読めない
   {

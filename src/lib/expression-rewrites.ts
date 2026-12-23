@@ -21,6 +21,7 @@ export function shiftRewrite(rewrite: ExpressionRewrite, offset: number): Expres
   const shift = ({ start, end }: SourceSpan): SourceSpan => ({ start: start + offset, end: end + offset });
   const shifted = { ...rewrite, ...shift(rewrite) };
   if (shifted.kind === 'operator') return { ...shifted, at: shift(shifted.at) };
+  if (shifted.kind === 'jsonTable') return { ...shifted, argument: shift(shifted.argument) };
   if (shifted.kind === 'columns') return { ...shifted, list: shift(shifted.list) };
   return shifted;
 }
@@ -41,6 +42,15 @@ export function rewriteEdits(rewrites: readonly ExpressionRewrite[]): SqlEdit[] 
         break;
       case 'columns':
         others.push({ start, end, text: columnsName(index) }, { ...rewrite.list, text: ' ' });
+        break;
+      case 'jsonTable':
+        // 差し込む括弧を分けて、派生テーブルの中身の範囲を JSON_TABLE(…) ちょうどにする
+        insert(opens, start, '(');
+        others.push(
+          { start, end: rewrite.argument.start, text: `SELECT ${operatorName(index)}(` },
+          { start: rewrite.argument.end, end, text: ')' },
+        );
+        insert(closes, end, ') ');
         break;
       case 'group':
         insert(opens, start, '(');
@@ -84,6 +94,10 @@ export function restoreRewrites(ast: unknown, rewrites: readonly ExpressionRewri
       for (const key of Object.keys(node)) delete node[key];
       Object.assign(node, content);
       restoreOperator(node);
+      return;
+    }
+    if (rewrite?.kind === 'jsonTable') {
+      Object.assign(node, { type: 'json_table', expr: args[0], tail: rewrite.tail, name: undefined, args: undefined });
       return;
     }
     if (rewrite?.kind !== 'operator') return;

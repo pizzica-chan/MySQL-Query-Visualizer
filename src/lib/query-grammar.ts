@@ -60,6 +60,8 @@ export type ExpressionRewrite =
   | { kind: 'operator'; start: number; end: number; at: SourceSpan; operator: string }
   /** 同じ意味の別の書き方に置き換える */
   | { kind: 'text'; start: number; end: number; text: string }
+  /** JSON_TABLE を、それを 1 列だけ持つ派生テーブルにする。tail は、1 つ目の引数の後ろに書いたもの */
+  | { kind: 'jsonTable'; start: number; end: number; argument: SourceSpan; tail: string }
   /** 派生テーブルの列の別名（`(SELECT …) AS d (x, y)`）。start・end は表の別名 */
   | { kind: 'columns'; start: number; end: number; alias: string; list: SourceSpan; names: string[] };
 
@@ -348,6 +350,8 @@ class Checker {
   private hasArithmetic = false;
   /** SELECT の最初の列の始まり。ここにある括弧を、仮の関数の引数にする */
   private firstItem = -1;
+  /** 直前に読んだ VALUES の書き換え */
+  private valuesRewrites: ExpressionRewrite[] = [];
   /** 最後に読み終えた SELECT。後ろに続く行ロックの指定は、この SELECT のもの */
   private lastBlock: Block | null = null;
   private block = newBlock(false);
@@ -792,7 +796,9 @@ class Checker {
   }
 
   private queryExpressionBody(top: boolean, blocks: Block[]): QueryShape {
+    const start = this.pos;
     let shape = this.queryPrimary(top, blocks);
+    const rows = this.isValues(start) ? this.valuesRewrites : [];
     let combined = false;
     while (this.acceptOneOf(SET_OPERATORS)) {
       if (this.seenInto) this.fail('INTO は集合演算の最後の SELECT にだけ書けます');
@@ -815,6 +821,8 @@ class Checker {
       };
       combined = true;
     }
+    // 前後に集合演算があると、行どうしをつなぐ UNION ALL との順が変わるので、VALUES だけのときに限る
+    if (!combined) this.rewrites.push(...rows);
     if (!combined && shape.closed === 'set') shape = { ...shape, closed: 'wrapped' };
     if (combined) {
       blocks.forEach((block) => this.checkWindows(block));
@@ -823,22 +831,61 @@ class Checker {
     return shape;
   }
 
+  private isValues(start: number): boolean {
+    return this.tokens[start]!.upper === 'VALUES';
+  }
+
+  /**
+   * VALUES ROW(1, 2), ROW(3, 4) を SELECT 1 AS column_0, 2 AS column_1 UNION ALL SELECT 3, 4 にする。
+   * 列の名前は column_0 から順に付く（15.2.19 VALUES Statement）
+   */
+  private valuesRewrite(rows: { start: number; end: number; items: number[] }[]): ExpressionRewrite[] {
+    const text = (start: number, end: number, written: string): ExpressionRewrite => ({
+      kind: 'text',
+      start: this.tokens[start]!.start,
+      end: this.tokens[end - 1]!.end,
+      text: written,
+    });
+    return rows.flatMap(({ start, end, items }, i) => [
+      // 最初の行は VALUES ROW(、2 行目からは , ROW( を置き換える
+      text(start - 1, start + 2, i === 0 ? 'SELECT ' : ' UNION ALL SELECT '),
+      ...(i === 0
+        ? items.map((itemEnd, column): ExpressionRewrite => {
+            const at = this.tokens[itemEnd - 1]!.end;
+            return { kind: 'text', start: at, end: at, text: ` AS column_${column}` };
+          })
+        : []),
+      text(end - 1, end, ' '),
+    ]);
+  }
+
   private queryPrimary(top: boolean, blocks: Block[]): QueryShape {
     if (this.isPunct('(')) return this.tryParenthesizedQuery() ?? this.fail();
     this.lastBlock = null;
     if (this.acceptWord('VALUES')) {
       let n: number | undefined;
+      const rows: { start: number; end: number; items: number[] }[] = [];
+      let writable = true;
       this.commaSeparated(() => {
         const start = this.pos;
         this.expectWord('ROW');
         this.expectPunct('(');
-        const count = this.isPunct(')') ? 0 : this.commaSeparated(() => this.expressionOrDefault());
+        const items: number[] = [];
+        const item = () => {
+          writable &&= !this.isWord('DEFAULT');
+          this.expressionOrDefault();
+          items.push(this.pos);
+        };
+        const count = this.isPunct(')') ? 0 : this.commaSeparated(item);
+        writable &&= count > 0;
         this.expectPunct(')');
+        rows.push({ start, end: this.pos, items });
         if (n !== undefined && n !== count) {
           this.problem(start, `VALUES の行ごとに値の数が違います（最初の行は ${n} 個、この行は ${count} 個）。MySQL はエラーにします（ERROR 1136）`);
         }
         n ??= count;
       });
+      this.valuesRewrites = writable ? this.valuesRewrite(rows) : [];
       return { n: n!, min: n!, names: [], limited: false };
     }
     if (this.acceptWord('TABLE')) {
@@ -1203,12 +1250,16 @@ class Checker {
 
   /** 14.17.6 JSON Table Functions: JSON_TABLE(式, 'パス' COLUMNS (…)) */
   private jsonTable(): void {
+    const start = this.pos - 1;
     this.expectPunct('(');
     this.scalar();
+    const argument = { start: this.tokens[start + 2]!.start, end: this.tokens[this.pos - 1]!.end };
     this.expectPunct(',');
     this.stringLiteral('JSON_TABLE の 2 つ目の引数はパスの文字列です。例: JSON_TABLE(c, \'$[*]\' COLUMNS (…))');
     this.jsonColumns();
     this.expectPunct(')');
+    const close = this.tokens[this.pos - 1]!;
+    this.rewrites.push({ kind: 'jsonTable', start: this.tokens[start]!.start, end: close.end, argument, tail: this.sql.slice(argument.end, close.start) });
   }
 
   private jsonColumns(): void {

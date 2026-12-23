@@ -56,6 +56,8 @@ export interface TableRef {
   isDerived?: boolean;
   /** `LATERAL (SELECT …) t`。前の表の列を参照でき、前の表の行を処理するたびに作り直される */
   isLateral?: boolean;
+  /** `JSON_TABLE(…) t`。JSON_TABLE を 1 列だけ持つ派生テーブルとして持つ。前の表の列を読める */
+  isJsonTable?: boolean;
   derivedQuery?: ParsedQuery;
   /** 元 SQL 内のテーブル参照位置 */
   sourceSpan?: SourceSpan;
