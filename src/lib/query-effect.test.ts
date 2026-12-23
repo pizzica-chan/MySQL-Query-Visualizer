@@ -1466,3 +1466,34 @@ describe('FROM の無い SELECT', () => {
     expect(texts).not.toContain('対象テーブルが指定されていません');
   });
 });
+
+describe('SQL構造に出す結合条件', () => {
+  /** SQL構造の中の、条件の木の葉の文 */
+  function shownConditions(sql: string): string[] {
+    const parsed = parseMySqlQuery(sql);
+    if (!parsed.success) throw new Error(`${sql}\n${parsed.error.message}`);
+    return buildQueryEffect(parsed.query, 'sql').sections.flatMap((section) => [
+      ...(section.presenceGroups ?? []).flatMap((group) => group.entries.flatMap((entry) => (entry.join ? collectLeafTexts(entry.join.condition) : []))),
+      ...(section.filterParts ?? []).flatMap((part) => collectLeafTexts(part.root)),
+    ]);
+  }
+
+  it('結合の種類と、条件が参照する表をどう組み合わせても、すべての結合条件をちょうど 1 回出す', () => {
+    const types = ['JOIN', 'LEFT JOIN', 'RIGHT JOIN'];
+    const tables = ['a', 'b', 'c', 'd'];
+    for (let code = 0; code < 3 ** 3 * 2 ** 3; code += 1) {
+      const conditions: string[] = [];
+      let from = 'a';
+      for (let i = 1; i < tables.length; i += 1) {
+        const type = types[Math.floor(code / 3 ** (i - 1)) % 3]!;
+        const source = Math.floor(code / 27 / 2 ** (i - 1)) % 2 ? tables[0]! : tables[i - 1]!;
+        const condition = `${tables[i]}.k${i} = ${source}.j${i}`;
+        conditions.push(condition);
+        from += ` ${type} ${tables[i]} ON ${condition}`;
+      }
+      const sql = `SELECT a.id FROM ${from}`;
+      // 結合の種類の見出し（INNER JOIN など）も葉として入るので、条件だけを比べる
+      expect(shownConditions(sql).filter((text) => text.includes(' = ')).sort(), sql).toEqual(conditions.sort());
+    }
+  });
+});

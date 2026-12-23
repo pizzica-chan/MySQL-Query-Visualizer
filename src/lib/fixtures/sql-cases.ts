@@ -1203,6 +1203,74 @@ HAVING SUM(oi.qty) > 5`,
     },
   },
   {
+    name: 'WINDOW 句の後ろの ORDER BY と LIMIT',
+    category: 'regression',
+    sql: 'SELECT t.a, ROW_NUMBER() OVER w FROM t WINDOW w AS (ORDER BY t.b) ORDER BY t.a DESC LIMIT 5, 10',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.orderBy.map((o) => o.text).join() !== 't.a DESC') throw new Error(`orderBy: ${q.orderBy.map((o) => o.text).join()}`);
+      if (q.limit !== '10' || q.offset !== '5') throw new Error(`limit: ${q.limit} ${q.offset}`);
+    },
+  },
+  {
+    name: '括弧で囲んだ SELECT の後ろの ORDER BY は、中の ORDER BY を置き換える',
+    category: 'regression',
+    sql: '(SELECT t.a, t.b FROM t ORDER BY t.a DESC) ORDER BY b LIMIT 1',
+    expectSuccess: true,
+    assert: (q) => {
+      if (!/^b\b/.test(q.orderBy.map((o) => o.text).join())) throw new Error(`orderBy: ${q.orderBy.map((o) => o.text).join()}`);
+      if (q.limit !== '1') throw new Error(`limit: ${q.limit}`);
+    },
+  },
+  {
+    name: '括弧で囲んだ SELECT の後ろの LIMIT は、中の ORDER BY の順に取り出す',
+    category: 'regression',
+    sql: '(SELECT t.a FROM t ORDER BY t.a DESC) LIMIT 1',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.orderBy.length !== 1 || q.limit !== '1') throw new Error(`${q.orderBy.length} ${q.limit}`);
+    },
+  },
+  {
+    name: 'サブクエリの SELECT … WINDOW の後ろの LIMIT',
+    category: 'regression',
+    sql: 'SELECT d.a FROM (SELECT t.a, SUM(t.b) OVER w AS s FROM t WINDOW w AS (PARTITION BY t.c) ORDER BY s LIMIT 3) d WHERE d.a > 1',
+    expectSuccess: true,
+    assert: (q) => {
+      const inner = q.tables[0]?.derivedQuery;
+      if (inner?.limit !== '3' || inner.orderBy.length !== 1 || q.limit !== undefined) throw new Error(`limit: ${inner?.limit}`);
+    },
+  },
+  {
+    name: '結果を変数に入れる SELECT … INTO',
+    category: 'regression',
+    sql: 'SELECT t.a, t.b FROM t WHERE t.id = 1 LIMIT 1 INTO @x, @`y z`',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.intoClause?.text !== 'INTO @x, @`y z`') throw new Error(`into: ${q.intoClause?.text}`);
+    },
+  },
+  {
+    name: '値と並べたサブクエリの IN は、並べた値も持つ',
+    category: 'regression',
+    sql: 'SELECT t.id FROM t WHERE t.a IN ((SELECT u.a FROM u WHERE u.id = 1), 98765)',
+    expectSuccess: true,
+    assert: (q) => {
+      if (!q.where?.label.includes('98765')) throw new Error(`where: ${q.where?.label}`);
+      if (q.embeddedSubqueries?.[0]?.tables[0]?.table !== 'u') throw new Error('embedded');
+    },
+  },
+  {
+    name: 'データベースの違う同じ名前の表から、削除する表を選ぶ',
+    category: 'regression',
+    sql: 'DELETE b.t FROM a.t JOIN b.t ON a.t.id = b.t.id',
+    expectSuccess: true,
+    assert: (q) => {
+      const target = q.tables.find((t) => t.id === q.deleteTargetTableIds?.[0]);
+      if (target?.schema !== 'b') throw new Error(`target: ${target?.schema}`);
+    },
+  },
+  {
     name: 'CTE の列名リストを持つ',
     category: 'regression',
     sql: 'WITH c (p, q) AS (SELECT t.x, t.y FROM t) SELECT c.p FROM c',

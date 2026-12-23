@@ -170,6 +170,9 @@ function nullableSideTables(join: JoinEdge, tables: TableRef[]): TableRef[] {
 }
 
 function tableDisplayLabel(table: TableRef): string {
+  if (table.cteName) {
+    return table.alias && table.alias !== table.cteName ? `${table.cteName}（CTE、${table.alias}）` : `${table.cteName}（CTE）`;
+  }
   if (table.isDerived) {
     if (/派生テーブル/.test(table.displayName)) return table.displayName;
     return `${table.displayName}（派生テーブル）`;

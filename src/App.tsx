@@ -37,7 +37,8 @@ import {
   parseMySqlQuery,
 } from './lib/parser';
 import { compareQueryResults } from './lib/query-result-diff';
-import { collectSubqueryRefsExcludingUnionBranches, type SubqueryRef } from './lib/query-utils';
+import { collectDisplayedSubqueries } from './lib/displayed-subqueries';
+import type { SubqueryRef } from './lib/query-utils';
 import { canOfferLocalDownload, LOCAL_HTML_FILE_NAME } from './lib/local-html';
 import { DdlSyntaxError } from './lib/ddl-lexer';
 import { DDL_SAMPLE_SQL, containsDdlStatement, parseDdl } from './lib/ddl-parser';
@@ -181,7 +182,7 @@ export default function App() {
 
   const nestedInfo = useMemo(() => {
     if (!displayQuery) return { showTab: false, subqueries: [] as SubqueryRef[] };
-    const subqueries = collectSubqueryRefsExcludingUnionBranches(displayQuery);
+    const subqueries = collectDisplayedSubqueries(displayQuery);
     return {
       showTab: subqueries.length > 0,
       subqueries,

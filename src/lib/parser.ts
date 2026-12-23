@@ -55,7 +55,6 @@ import type {
   ParsedQuery,
   SelectColumn,
   SetClause,
-  DeleteTarget,
   SqlFragment,
   SourceSpan,
   TableModifier,
@@ -739,6 +738,7 @@ function isNaturalJoinEntry(entry: any, table: TableRef, prevEntry: any | null, 
 function parseWithClause(withClauses: any[] | null | undefined): CteRef[] {
   if (!withClauses?.length) return [];
 
+  const recursive = withClauses.some((entry) => entry.recursive);
   return withClauses.map((entry) => {
     const name = entry.name?.value ?? String(entry.name ?? 'cte');
     const innerAst = entry.stmt?.ast;
@@ -752,6 +752,7 @@ function parseWithClause(withClauses: any[] | null | undefined): CteRef[] {
     return {
       name,
       columns: columns.length > 0 ? columns : undefined,
+      recursive: recursive || undefined,
       query,
       sourceSpan: toSourceSpan(entry.loc),
     };
@@ -769,6 +770,7 @@ function attachCteDefinitions(tables: TableRef[], ctes: CteRef[]): TableRef[] {
 
     return {
       ...table,
+      cteName: cte.name,
       isDerived: true,
       derivedQuery: cte.query,
       displayName: `${cte.name}（CTE）`,
@@ -785,6 +787,85 @@ function applyCtesToQuery(query: ParsedQuery, ctes: CteRef[]): ParsedQuery {
     ctes,
     tables: attachCteDefinitions(query.tables, ctes),
   };
+}
+
+/**
+ * 内側のサブクエリ・ほかの CTE・UPDATE と DELETE のサブクエリから読む CTE にも、その名前を持たせる。
+ * 持たせないと実テーブルに見え、WITH の中身も「サブクエリ」の欄に出ない。
+ * 中身（derivedQuery）は、同じ階層の表が持っていなければ、最初に読む 1 か所にだけ持たせる。
+ * すべてに持たせると、CTE が CTE を 2 回ずつ読む SQL で、木の大きさが段数に対して指数的に増える
+ */
+function labelNestedCteReferences(root: ParsedQuery): ParsedQuery {
+  interface CteScope {
+    cte: CteRef;
+    /** この CTE の本体から見える CTE。WITH RECURSIVE なら自分も入る */
+    visible: CteScope[];
+    attached: boolean;
+  }
+  const seen = new Set<ParsedQuery>();
+  const scopeOf = new Map<ParsedQuery, CteScope>();
+  const used = new Set<CteRef>();
+  /** 本体をたどっている途中の CTE。その中からの参照は再帰なので、中身を持たせると輪になる */
+  const active = new Set<CteScope>();
+
+  const visitCondition = (node: ConditionNode | undefined, scopes: CteScope[]): void => {
+    if (!node) return;
+    node.children?.forEach((child) => visitCondition(child, scopes));
+    if (node.nestedQuery) visit(node.nestedQuery, scopes);
+  };
+  const visit = (query: ParsedQuery, outer: CteScope[]): void => {
+    if (seen.has(query)) return;
+    seen.add(query);
+    let scopes = outer;
+    for (const cte of query.ctes ?? []) {
+      // UNION のブランチは、最上位と同じ CTE を持つ
+      let scope = scopeOf.get(cte.query);
+      if (!scope) {
+        scope = { cte, visible: scopes, attached: false };
+        if (cte.recursive) scope.visible = [...scopes, scope];
+        scopeOf.set(cte.query, scope);
+      }
+      scopes = [...scopes, scope];
+    }
+    query.tables = query.tables.map((table) => {
+      if (table.schema) return table;
+      const scope = [...scopes].reverse().find(({ cte }) => cte.name === table.table);
+      if (!scope || (table.isDerived && table.cteName !== scope.cte.name)) return table;
+      if (!active.has(scope)) used.add(scope.cte);
+      if (table.isDerived) {
+        scope.attached = true;
+        return table;
+      }
+      const attach = !scope.attached && !active.has(scope);
+      if (attach) scope.attached = true;
+      return { ...table, cteName: scope.cte.name, nestedCte: true, ...(attach ? { derivedQuery: scope.cte.query } : {}) };
+    });
+    for (const { derivedQuery } of query.tables) {
+      if (!derivedQuery) continue;
+      const scope = scopeOf.get(derivedQuery);
+      if (scope) visitBody(scope);
+      else visit(derivedQuery, scopes);
+    }
+    visitCondition(query.where, scopes);
+    visitCondition(query.having, scopes);
+    query.joins.forEach((join) => visitCondition(join.conditionRoot, scopes));
+    query.embeddedSubqueries?.forEach((sub) => visit(sub, scopes));
+    // ブランチから見える WITH は、ブランチが自分で持っている。`(WITH d … SELECT …) UNION SELECT … FROM d` の
+    // 最上位の WITH は、括弧の中の最初のブランチだけのもの
+    query.unionBranches?.forEach((branch) => visit(branch.query, outer));
+    query.ctes?.forEach((cte) => visitBody(scopeOf.get(cte.query)!));
+  };
+  const visitBody = (scope: CteScope): void => {
+    if (active.has(scope)) return;
+    active.add(scope);
+    visit(scope.cte.query, scope.visible);
+    active.delete(scope);
+  };
+  visit(root, []);
+  for (const { cte } of scopeOf.values()) {
+    if (!used.has(cte)) cte.unused = true;
+  }
+  return root;
 }
 
 type ConditionDraft = Omit<ConditionNode, 'label' | 'left' | 'right' | 'exprs'> & {
@@ -904,7 +985,9 @@ function parseConditionTree(node: any): ConditionNode | undefined {
 
       if (op === 'IN' || op === 'NOT IN') {
         const left = exprToText(node.left);
-        const subAst = extractSubquerySelectAst(node.right);
+        const listed = node.right?.type === 'expr_list' ? toArray<any>(node.right.value) : [];
+        // `a IN ((SELECT …), 5)` のように値と並べたサブクエリは、並びの中の値の 1 つ（下で値の並びとして読む）
+        const subAst = listed.length > 1 ? null : extractSubquerySelectAst(node.right);
         if (subAst) {
           return withConditionSpan(
             conditionNode({
@@ -1542,6 +1625,9 @@ function buildNestedSelect(ast: any): ParsedQuery {
 function parseSelectQuery(ast: any, rawSql: string): ParsedQuery {
   const ctes = parseWithClause(ast.with);
   const branches = collectUnionBranches(ast);
+  /** `(WITH d AS (…) SELECT …) UNION …` の WITH は、括弧の中のブランチだけのもの */
+  const isBranchWith = (branchAst: any) => branches.length > 1 && Boolean(branchAst.with && branchAst.parentheses_symbol);
+  const outerCtes = isBranchWith(ast) ? [] : ctes;
   let main = applyCtesToQuery(buildSelectParsed(branches[0].ast), ctes);
   main.rawSql = rawSql;
 
@@ -1552,7 +1638,9 @@ function parseSelectQuery(ast: any, rawSql: string): ParsedQuery {
     // 作用説明でそのブランチだけが「最大 3 行」のように絞られて見える
     const tailFromLastBranch = Boolean(main.unionTail) && !ast._orderby && !ast._limit;
     main.unionBranches = branches.map((branch, index) => {
-      let branchQuery = applyCtesToQuery(buildSelectParsed(branch.ast), ctes);
+      const branchCtes =
+        index === 0 ? ctes : isBranchWith(branch.ast) ? [...outerCtes, ...parseWithClause(branch.ast.with)] : outerCtes;
+      let branchQuery = applyCtesToQuery(buildSelectParsed(branch.ast), branchCtes);
       if (tailFromLastBranch && branch.ast === lastAst) {
         branchQuery = {
           ...branchQuery,
@@ -1705,12 +1793,26 @@ function parseUpdateAstCore(ast: any, rawSql: string): ParsedQuery {
   };
 }
 
-function parseDeleteTargets(targets: any[], tables: TableRef[]): DeleteTarget[] {
-  return toArray(targets).map((entry) => {
+/** DELETE の直後に書いた名前が指す表。`DELETE a.t FROM a.t JOIN b.t` のように、表の名前が同じならデータベース名で見分ける */
+function findDeleteTarget({ name, schema }: { name: string; schema?: string }, tables: TableRef[]): TableRef | undefined {
+  const aliased = schema ? undefined : tables.find((t) => t.alias === name);
+  if (aliased) return aliased;
+  const named = tables.filter((t) => t.table === name);
+  return (
+    named.find((t) => (t.schema ?? '').toLowerCase() === (schema ?? '').toLowerCase()) ??
+    // 片方だけに書いたデータベース名は、既定のデータベースの名前かもしれないので、名前だけで決める
+    named[0]
+  );
+}
+
+function parseDeleteTargets(
+  targets: any[],
+  tables: TableRef[],
+): Pick<ParsedQuery, 'deleteTargets' | 'deleteTargetTableIds'> {
+  const parsed = toArray(targets).map((entry) => {
     const name = entry.table ?? entry.as ?? '';
-    const matched = tables.find(
-      (t) => t.alias === name || t.table === name || t.displayName === name,
-    );
+    const schema: string | undefined = entry.db || undefined;
+    const matched = findDeleteTarget({ name, schema }, tables);
     const label = matched
       ? matched.alias
         ? `${matched.table} AS ${matched.alias}`
@@ -1718,8 +1820,12 @@ function parseDeleteTargets(targets: any[], tables: TableRef[]): DeleteTarget[] 
           ? `${matched.schema}.${matched.table}`
           : matched.table
       : name;
-    return { name, label };
+    return { name, label, tableId: matched?.id };
   });
+  return {
+    deleteTargets: parsed.map(({ name, label }) => ({ name, label })),
+    deleteTargetTableIds: parsed.map(({ tableId }) => tableId),
+  };
 }
 
 function limitOffsetValue(entry: any): string | undefined {
@@ -1869,7 +1975,7 @@ function parseDeleteAstCore(ast: any, rawSql: string): ParsedQuery {
     joins,
     where,
     columns: [],
-    deleteTargets: parseDeleteTargets(ast.table, tables),
+    ...parseDeleteTargets(ast.table, tables),
     groupBy: [],
     orderBy,
     limit,
@@ -1962,6 +2068,36 @@ function attachLockingClauses(ast: any, clauses: LockingClauseInfo[], processedT
       .filter((s) => s.start <= selectStart && selectStart <= s.last)
       .reduce<(typeof selects)[number] | undefined>((best, s) => (best && best.start >= s.start ? best : s), undefined);
     if (owner) owner.node.lockingClauses = [...(owner.node.lockingClauses ?? []), { text, sourceSpan }];
+  }
+}
+
+/**
+ * 集合演算でない SELECT の、_orderby と _limit に入った ORDER BY と LIMIT を、その SELECT のものにする。
+ * SQL パーサーは WINDOW 句の後ろの ORDER BY と LIMIT、`(SELECT …) ORDER BY … LIMIT …` のように括弧の外に書いたものを、
+ * 集合演算の全体に掛かるものと同じ所に入れる。そのままだと、並び順と件数の上限が画面と比較から消える。
+ * 括弧の中に ORDER BY だけがあり、外に LIMIT だけがあるときは、中の順に並べた先頭の行を返す（MySQL 8.4 で確かめた）
+ */
+function mergeTrailingOrderAndLimit(ast: any): void {
+  const masked = maskedProcessedSql();
+  for (const node of statementAsts(ast)) {
+    if (node.type !== 'select' || node._next || (!node._orderby && !node._limit)) continue;
+    if (node.limit) {
+      // 括弧の無い LIMIT の 2 回は MySQL の構文の誤り（notMySqlSyntaxError が伝える）
+      if (!node.parentheses_symbol) continue;
+      throw new Error('LIMIT のある SELECT を括弧で囲み、その後ろにさらに ORDER BY や LIMIT を書く書き方（(SELECT … LIMIT 5) LIMIT 1）には対応していません');
+    }
+    if (node._orderby) node.orderby = node._orderby;
+    node.limit = node._limit;
+    delete node._orderby;
+    delete node._limit;
+    if (!node.loc || node.parentheses_symbol) continue;
+    // SELECT の範囲に、後ろの ORDER BY と LIMIT を入れる
+    let end = node.loc.end.offset;
+    for (let depth = 0; end < masked.length && masked[end] !== ';'; end += 1) {
+      if (masked[end] === '(') depth += 1;
+      else if (masked[end] === ')' && --depth < 0) break;
+    }
+    node.loc = { ...node.loc, end: { ...node.loc.end, offset: end } };
   }
 }
 
@@ -2256,6 +2392,7 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       renamedFunctions: renamed,
       literalPlaceholders: placeholders,
       lockingClauses: strippedLocking,
+      intoClause: strippedInto,
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
       setColumnSchemas,
@@ -2283,6 +2420,7 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       const open = maskedForNot.indexOf('(', notOffset);
       return open < 0 ? null : open;
     });
+    mergeTrailingOrderAndLimit(ast);
     const misplaced = misplacedFunctionError(ast, sql, processedToInputForError);
     if (misplaced) return misplaced;
     const notMySql = mayBeInvalid ? notMySqlSyntaxError(sql) : null;
@@ -2331,7 +2469,10 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
         ? { ...query, dmlIgnoreSpan: { start: toInputOffset(strippedIgnore.start), end: toInputOffset(strippedIgnore.end) } }
         : query;
     const remap = (query: ParsedQuery) =>
-      attachTableModifiers(trimParsedQuerySpanEnds(remapParsedQuerySpans(processedToInput, query, sql), sql), tableModifiers);
+      attachTableModifiers(
+        trimParsedQuerySpanEnds(remapParsedQuerySpans(processedToInput, labelNestedCteReferences(query), sql), sql),
+        tableModifiers,
+      );
 
     // 行ロックの指定は書いたとおりに表示する（OF の後ろの表の名前を大文字にしない）。
     // 範囲は入力 sql の座標にずらしてから持たせる（remap はこの範囲を動かさない）
@@ -2357,7 +2498,16 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
           },
         };
       }
-      const mapped = remap(parseSelectQuery(first, sql));
+      const parsed = remap(parseSelectQuery(first, sql));
+      const mapped: ParsedQuery = strippedInto?.sourceSpan
+        ? {
+            ...parsed,
+            intoClause: {
+              text: strippedInto.text,
+              sourceSpan: { start: toInputOffset(strippedInto.sourceSpan.start), end: toInputOffset(strippedInto.sourceSpan.end) },
+            },
+          }
+        : parsed;
       return forwardJoinReferenceError(mapped, sql) ?? { success: true, query: mapped };
     }
 

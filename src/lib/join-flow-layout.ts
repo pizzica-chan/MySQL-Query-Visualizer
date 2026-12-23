@@ -274,7 +274,7 @@ export function buildJoinFlowLayout(
         schema: t.schema,
         alias: t.alias,
         aliasNote: label.aliasNote,
-        isDerived: t.isDerived,
+        isDerived: t.isDerived || t.nestedCte,
         sourceSpan: t.sourceSpan,
       },
     };

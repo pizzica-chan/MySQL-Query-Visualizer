@@ -352,9 +352,14 @@ function derivedTableLabelAlreadyPresent(name: string): boolean {
   return /派生テーブル/.test(name);
 }
 
+/** WITH の名前を読む表の書き方。別名を付けたときは「c（CTE、x）」。書かないと、同じ CTE を 2 回読む結合で見分けられない */
+function cteLabel(table: TableRef): string {
+  return table.alias && table.alias !== table.cteName ? `${table.cteName}（CTE、${table.alias}）` : `${table.cteName}（CTE）`;
+}
+
 function tablePrimaryName(table: TableRef): string {
   // WITH で定義した CTE も、解析結果では派生テーブル（isDerived）として持つ。ほかの欄と同じく「r（CTE）」と書き、派生テーブルと書かない
-  if (table.displayName.includes('（CTE）')) return table.displayName;
+  if (table.cteName) return cteLabel(table);
   if (table.isDerived) {
     const base = table.alias || table.table;
     return derivedTableLabelAlreadyPresent(base) ? base : `${base}（派生テーブル）`;
@@ -383,8 +388,8 @@ function deleteTargetTables(query: ParsedQuery): TableRef[] {
   if (!query.deleteTargets?.length) return [];
   const tables: TableRef[] = [];
   const seen = new Set<string>();
-  for (const target of query.deleteTargets) {
-    const table = tableRefByName(query.tables, target.name);
+  for (const [index, target] of query.deleteTargets.entries()) {
+    const table = query.tables.find((t) => t.id === query.deleteTargetTableIds?.[index]) ?? tableRefByName(query.tables, target.name);
     if (table && !seen.has(table.id)) {
       seen.add(table.id);
       tables.push(table);
@@ -486,7 +491,7 @@ function describeOperationTarget(query: ParsedQuery): QueryEffectSection | null 
 }
 
 function tableLabel(table: TableRef): string {
-  if (table.displayName.includes('（CTE）')) return table.displayName;
+  if (table.cteName) return cteLabel(table);
   if (table.isDerived) {
     return derivedTableLabelAlreadyPresent(table.displayName)
       ? table.displayName
@@ -877,22 +882,24 @@ function buildJoinConditionEffectNode(join: JoinEdge, mode: QueryEffectMode): Co
   };
 }
 
-function findOptionalJoinForTable(
-  table: TableRef,
-  optionalJoins: JoinEdge[],
-  query: ParsedQuery,
-): JoinEdge | undefined {
-  return optionalJoins.find((join) => {
-    if (join.type === 'LEFT JOIN') return join.targetId === table.id;
-    if (join.type === 'RIGHT JOIN') return join.sourceId === table.id;
-    if (join.type === 'FULL JOIN') {
-      return (
-        join.targetId === table.id ||
-        resolveJoinLayoutSources(join, query.tables).includes(table.id)
-      );
-    }
-    return false;
-  });
+/**
+ * 任意の表の欄に、どの外部結合の条件を添えるか。1 つの欄に添えられる条件は 1 つで、どの外部結合の条件も必ずどこかに出す。
+ * RIGHT JOIN は左側の表すべてが任意になるので、まだ条件を添えていない表のうち、条件が参照する表を優先して選ぶ。
+ * 直前の表に決めると、その表が LEFT JOIN の相手のときに、RIGHT JOIN の条件が画面から消える
+ */
+function assignOptionalJoins(optionalJoins: JoinEdge[], query: ParsedQuery): Map<string, JoinEdge> {
+  const assigned = new Map<string, JoinEdge>();
+  for (const join of optionalJoins) {
+    if (join.type === 'LEFT JOIN' || join.type === 'FULL JOIN') assigned.set(join.targetId, join);
+  }
+  for (const join of optionalJoins) {
+    if (join.type !== 'RIGHT JOIN') continue;
+    const free = query.tables.slice(0, Math.max(tableIndexInFrom(query, join.targetId), 0)).filter((t) => !assigned.has(t.id));
+    const sources = resolveJoinLayoutSources(join, query.tables);
+    const table = free.find((t) => sources.includes(t.id)) ?? free[free.length - 1];
+    if (table) assigned.set(table.id, join);
+  }
+  return assigned;
 }
 
 function attachOptionalJoinsToPresenceGroups(
@@ -902,6 +909,7 @@ function attachOptionalJoinsToPresenceGroups(
   optionalJoins: JoinEdge[],
   mode: QueryEffectMode,
 ): TablePresenceGroup[] {
+  const joinByTableId = assignOptionalJoins(optionalJoins, query);
   return groups.map((group) => {
     if (group.kind !== 'optional') return group;
     return {
@@ -911,7 +919,7 @@ function attachOptionalJoinsToPresenceGroups(
           (t) => formatTableNameForPresence(t, classification, false) === entry.tableLabel,
         );
         if (!table) return entry;
-        const join = findOptionalJoinForTable(table, optionalJoins, query);
+        const join = joinByTableId.get(table.id);
         if (!join) return entry;
         return {
           ...entry,
@@ -1026,20 +1034,19 @@ function describeScope(query: ParsedQuery, mode: QueryEffectMode): QueryEffectSe
   let presenceGroups: TablePresenceGroup[] | undefined;
   const effectiveInnerByJoin = effectiveInnerAnalysisByJoinId(query);
 
+  for (const cte of query.ctes ?? []) {
+    const columns = cte.columns ? `。列の名前は ${cte.columns.join(', ')}` : '';
+    lines.push({
+      text: `${cte.name}（CTE）— WITH で定義された一時結果セット${columns}${cte.unused ? '。この SQL のどこからも読まれていない' : ''}`,
+      sourceSpan: cte.sourceSpan,
+    });
+  }
   if (query.tables.length === 0) {
     // FROM の無い SELECT（`SELECT 1 + 1`）は、表を読まずに式の値を 1 行だけ返す
     lines.push({
       text: query.statementType === 'SELECT' ? 'FROM が無いので、表を読まずに式の値を 1 行だけ返す' : '対象テーブルが指定されていません',
     });
   } else {
-    if (query.ctes?.length) {
-      for (const cte of query.ctes) {
-        lines.push({
-          text: `${cte.name}（CTE）— WITH で定義された一時結果セット`,
-          sourceSpan: cte.sourceSpan,
-        });
-      }
-    }
     if (query.joins.length === 0) {
       lines.push({ text: `${scopeTableLabel(query.tables[0]!)} の行` });
     } else if (mode === 'japanese') {
@@ -1220,8 +1227,34 @@ function describeIgnoreLines(query: ParsedQuery, mode: QueryEffectMode): EffectL
   return [{ text, sourceSpan }];
 }
 
+/**
+ * SELECT … INTO。行を返さずに、変数やサーバーのファイルに入れる（MySQL 8.4 Reference Manual「SELECT ... INTO Statement」）。
+ * 変数に入れるときの 0 行（値は変わらず、警告 1329）と 2 行以上（エラー 1172）は、MySQL 8.4 で確かめた
+ */
+function describeIntoLines(query: ParsedQuery, mode: QueryEffectMode): EffectLine[] {
+  const into = query.intoClause;
+  if (!into) return [];
+  const { text, sourceSpan } = into;
+  if (mode === 'sql') return [{ text, sourceSpan }];
+  if (/^INTO OUTFILE\b/i.test(text)) {
+    return [{ text: `${text} — 結果の行を、MySQL サーバーのファイルに書き出す。行は返さない。同じ名前のファイルがあればエラーになる`, sourceSpan }];
+  }
+  if (/^INTO DUMPFILE\b/i.test(text)) {
+    return [{ text: `${text} — 結果の 1 行を、区切りを付けずに MySQL サーバーのファイルに書き出す。行は返さない`, sourceSpan }];
+  }
+  return [
+    { text: `${text} — 結果の行の値を変数に入れる。行は返さない`, sourceSpan },
+    { text: '結果が 0 行なら変数の値は変わらず、2 行以上ならエラーになる', sourceSpan },
+  ];
+}
+
 function describePostProcess(query: ParsedQuery, mode: QueryEffectMode): QueryEffectSection | null {
-  const lines = [...describeIgnoreLines(query, mode), ...describePostProcessLines(query, mode), ...describeLockingLines(query, mode)];
+  const lines = [
+    ...describeIgnoreLines(query, mode),
+    ...describePostProcessLines(query, mode),
+    ...describeIntoLines(query, mode),
+    ...describeLockingLines(query, mode),
+  ];
   return lines.length > 0 ? { kind: 'info', title: '後処理', lines } : null;
 }
 
@@ -1239,11 +1272,17 @@ function primaryTarget(query: ParsedQuery): string {
   return main ? tablePrimaryName(main) : 'テーブル';
 }
 
+/** SELECT … INTO の行き先を、要約の文の終わりにする（「…の行が変数に入る」）。INTO が無ければ undefined */
+function intoVerb(query: ParsedQuery): string | undefined {
+  if (!query.intoClause) return undefined;
+  return /^INTO (?:OUT|DUMP)FILE\b/i.test(query.intoClause.text) ? 'がサーバーのファイルに書き出される' : 'の値が変数に入る';
+}
+
 function buildSummary(query: ParsedQuery, meta: (typeof ACTION_LABELS)[ParsedQuery['statementType']]): string {
   // `SELECT 1` のように FROM の無い SELECT は、式の値が 1 行だけ返る
   if (query.statementType === 'SELECT' && query.tables.length === 0) {
     const condition = query.where ? 'WHERE 条件を満たすときだけ、' : '';
-    return `${condition}式の値が 1 行の結果として${meta.verb}`;
+    return `${condition}式の値${intoVerb(query)?.replace(/^の値/, '') ?? `が 1 行の結果として${meta.verb}`}`;
   }
   // 「users の行」「users のうち、WHERE 条件を満たす行」。テーブル名と「行」の間に「の」を入れて文をつなぐ
   const primary = primaryTarget(query);
@@ -1261,7 +1300,7 @@ function buildSummary(query: ParsedQuery, meta: (typeof ACTION_LABELS)[ParsedQue
   const limit = formatLimitSummary(query);
 
   if (query.statementType === 'SELECT') {
-    return `${target}${filtered}行${grouped}${distinct}が結果として${meta.verb}${limit}`;
+    return `${target}${filtered}行${grouped}${distinct}${intoVerb(query) ?? `が結果として${meta.verb}`}${limit}`;
   }
   if (query.statementType === 'UPDATE') {
     return `${target}${filtered}行が${meta.verb}${limit}`;
@@ -1327,19 +1366,21 @@ export function buildUnionQueryEffect(
 function describeUnionWholeResult(query: ParsedQuery, mode: QueryEffectMode): QueryEffectSection | null {
   // 結果全体の ORDER BY / LIMIT は unionTail にある。最上位の orderBy / limit と DISTINCT は、最初のブランチのもの
   const tail = query.unionTail;
-  if (!tail) return null;
-  const lines = describePostProcessLines(
-    {
-      ...query,
-      distinct: false,
-      orderBy: tail.orderBy,
-      limit: tail.limit,
-      limitSpan: tail.limitSpan,
-      offset: tail.offset,
-      offsetSpan: tail.offsetSpan,
-      limitCommaOffset: tail.limitCommaOffset,
-    },
-    mode,
-  );
+  const tailLines = tail
+    ? describePostProcessLines(
+        {
+          ...query,
+          distinct: false,
+          orderBy: tail.orderBy,
+          limit: tail.limit,
+          limitSpan: tail.limitSpan,
+          offset: tail.offset,
+          offsetSpan: tail.offsetSpan,
+          limitCommaOffset: tail.limitCommaOffset,
+        },
+        mode,
+      )
+    : [];
+  const lines = [...tailLines, ...describeIntoLines(query, mode)];
   return lines.length > 0 ? { kind: 'info', title: '集合演算の結果全体の後処理', lines } : null;
 }

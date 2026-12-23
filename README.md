@@ -192,7 +192,8 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - JOIN: INNER / LEFT / RIGHT / CROSS / **STRAIGHT_JOIN**、**NATURAL JOIN**、**JOIN USING**、暗黙 JOIN（カンマ区切り）。ON の無い結合は、すべての行の組み合わせ（直積）として説明します
 - 日本語などの ASCII 以外の文字を使った識別子（引用符なしの `FROM 注文` も読む）
 - `FROM DUAL`（FROM の無い SELECT と同じに扱う）
-- **WITH（CTE）** — 定義の解析と FROM 参照の紐付け、作用説明での表示
+- **WITH（CTE）** — 定義した名前を読む場所（内側のサブクエリ、ほかの CTE、UPDATE と DELETE のサブクエリを含む）に印を付け、中身を「サブクエリ」の欄に表示します。どこからも読まれていない CTE は、そう書きます
+- `SELECT … INTO @x` / `INTO OUTFILE` / `INTO DUMPFILE`
 - WHERE / HAVING: 比較、IN、BETWEEN、LIKE、IS NULL、EXISTS、NOT、AND / OR
 - GROUP BY / ORDER BY / LIMIT / OFFSET / DISTINCT
 - 集約関数の DISTINCT（`COUNT(DISTINCT x)`、`SUM(DISTINCT x)`、`AVG` / `MIN` / `MAX` も同じ）
@@ -203,6 +204,7 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 
 - INSERT / REPLACE など上記以外の文種（DDL に混ざった INSERT などは、解析しない文として一覧に出します）
 - 複数文（`;` 区切りで 2 文以上）— 1 文目だけ解析して残りを黙って捨てないよう、エラーにします
+- LIMIT のある SELECT を括弧で囲み、その後ろにさらに ORDER BY や LIMIT を書く書き方（`(SELECT … LIMIT 5) LIMIT 1`）
 - 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`）— 括弧の中のテーブルを図に出せないため、エラーにします
 - 外すと結果が変わる括弧のある集合演算（`(SELECT … UNION SELECT …) INTERSECT SELECT …`、式の中の `= ((SELECT … LIMIT 1) UNION (SELECT …))` など）。外しても結果の変わらない括弧は外して解析します
 - NULL 安全な等価演算子 `<=>` — SQL パーサーが読めないため、エラーにします

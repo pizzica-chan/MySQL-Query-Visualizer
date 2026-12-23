@@ -329,11 +329,6 @@ export function segmentEffectText(text: string, query?: ParsedQuery): EffectText
   return mergeAdjacentPlainSegments(segments);
 }
 
-/** CTE の参照は、parser.ts の attachCteDefinitions が表示名を「名前（CTE）」にして作る */
-function isCteReference(table: TableRef): boolean {
-  return Boolean(table.isDerived && table.displayName?.endsWith('（CTE）'));
-}
-
 /**
  * 別名 alias のテーブルについて、ツールチップの文を返す。別名を説明する必要がなければ undefined。
  * - FROM 句のサブクエリ（派生テーブル）は、parser.ts が table と alias を同じ値で作るので、同じでも説明する
@@ -342,7 +337,7 @@ function isCteReference(table: TableRef): boolean {
  */
 function aliasTooltipText(alias: string, table: TableRef): string | undefined {
   if (!sameAliasName(table.alias, alias)) return undefined;
-  if (isCteReference(table)) {
+  if (table.cteName) {
     return sameAliasName(table.table, alias) ? undefined : `${alias} は WITH 句の ${table.table} の別名`;
   }
   if (table.isDerived) return `${alias} は派生テーブル（FROM 句のサブクエリ）の別名`;

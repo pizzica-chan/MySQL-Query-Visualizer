@@ -27,6 +27,19 @@ const different = (name: string, a: string, b: string): ResultDiffPair => ({ nam
 const same = (name: string, a: string, b: string): ResultDiffPair => ({ name, a, b, expect: 'same' });
 
 export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
+  // --- 解析で落としていたもの ---
+  different('削除する表のデータベース名', 'DELETE a.t FROM a.t JOIN b.t ON a.t.id = b.t.id', 'DELETE b.t FROM a.t JOIN b.t ON a.t.id = b.t.id'),
+  different('サブクエリと並べた IN の値', 'SELECT t.id FROM t WHERE t.a IN ((SELECT MAX(u.a) FROM u), 5)', 'SELECT t.id FROM t WHERE t.a IN ((SELECT MAX(u.a) FROM u), 6)'),
+  different(
+    '括弧で囲んだブランチの WITH の中身',
+    'SELECT t.a FROM t UNION (WITH d AS (SELECT u.a FROM u) SELECT d.a FROM d)',
+    'SELECT t.a FROM t UNION (WITH d AS (SELECT v.a FROM v) SELECT d.a FROM d)',
+  ),
+  different(
+    'WINDOW 句の後ろの LIMIT',
+    'SELECT t.a, SUM(t.b) OVER w FROM t WINDOW w AS (ORDER BY t.a) ORDER BY t.a LIMIT 3',
+    'SELECT t.a, SUM(t.b) OVER w FROM t WINDOW w AS (ORDER BY t.a) ORDER BY t.a LIMIT 4',
+  ),
   // --- リテラルと式 ---
   different('文字列リテラルの大文字小文字', "SELECT 'A' AS x FROM t", "SELECT 'a' AS x FROM t"),
   different(

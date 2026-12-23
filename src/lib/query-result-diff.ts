@@ -396,6 +396,16 @@ function resolveForResultSetDiff(query: ParsedQuery): ParsedQuery {
   return normalizeEffectiveInnerJoins(resolveForDiff(query), { ignoreHavingReasons: true });
 }
 
+/** 削除する表の名前。データベース名があれば付ける（`a.t` と `b.t` は別の表） */
+function deleteTargetKeys(query: ParsedQuery): string[] {
+  return (query.deleteTargets ?? [])
+    .map(({ name }, index) => {
+      const schema = query.tables.find((t) => t.id === query.deleteTargetTableIds?.[index])?.schema;
+      return normalizeExpr(schema ? `${schema}.${name}` : name);
+    })
+    .sort();
+}
+
 function tableKey(table: TableRef): string {
   if (table.isDerived) {
     const body = table.derivedQuery ? querySignature(table.derivedQuery) : '';
@@ -869,10 +879,7 @@ function querySignature(query: ParsedQuery): string {
     nestedOrderSignature(query),
     embeddedSubqueriesSignature(query),
     setClausesSignature(query.setClauses ?? []),
-    (query.deleteTargets ?? [])
-      .map((d) => normalizeExpr(d.name))
-      .sort()
-      .join(','),
+    deleteTargetKeys(query).join(','),
     (query.unionBranches ?? []).map(unionBranchSignature).join('||'),
     query.unionTail
       ? `tail:${limitSignature(query.unionTail)}:${nestedOrderSignature(query.unionTail)}`
@@ -1074,8 +1081,8 @@ function compareTopLevel(a: ParsedQuery, b: ParsedQuery): DiffCategoryResult[] {
           ...diffSortedLists((a.windows ?? []).map((w) => normalizeExpr(w.text)), (b.windows ?? []).map((w) => normalizeExpr(w.text))),
         ];
 
-  const aDel = (a.deleteTargets ?? []).map((d) => normalizeExpr(d.name)).sort();
-  const bDel = (b.deleteTargets ?? []).map((d) => normalizeExpr(d.name)).sort();
+  const aDel = deleteTargetKeys(a);
+  const bDel = deleteTargetKeys(b);
   const deleteDetails = diffSortedLists(aDel, bDel);
 
   const aUnion = (a.unionBranches ?? []).map(unionBranchSignature);
@@ -1558,7 +1565,8 @@ function joinGraphFingerprint(query: ParsedQuery): string {
     .join('\0');
   const nested: string[] = [];
   for (const table of query.tables) {
-    if (!table.derivedQuery) continue;
+    // 内側から読む CTE の中身は、WITH の定義として比べている
+    if (!table.derivedQuery || table.nestedCte) continue;
     nested.push(
       `derived:${normalizeExpr(table.alias ?? table.displayName)}:${joinGraphFingerprint(table.derivedQuery)}`,
     );

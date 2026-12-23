@@ -44,6 +44,8 @@ export interface PreprocessResult {
   sql: string;
   /** 取り除いた行ロックの指定（書いた順）。parser.ts が、指定を書いた SELECT に持たせる */
   lockingClauses: LockingClauseInfo[];
+  /** 結果の行き先（`INTO @x`・`INTO OUTFILE '…'`）。書いたとおりの文字列と、元の SQL の位置 */
+  intoClause?: SqlFragment;
   /** 取り除いた、表の後ろの PARTITION (…)。読む行を変えるので、parser.ts が直前の表に持たせて作用説明に出す */
   tableModifiers: TableModifierInfo[];
   /** 取り除いた UPDATE IGNORE / DELETE IGNORE の IGNORE（前処理に渡した SQL の座標） */
@@ -256,6 +258,7 @@ export const REMOVED_MODIFIER_HANDLING: Record<string, { shown: boolean; reason:
   PARTITION: { shown: true, reason: '書き方と位置を記録し、指定したパーティションの行だけを読むと作用説明に書く' },
   'SET の列のデータベース名': { shown: true, reason: '記録し、SET の項目に db.tbl.col と書いたとおりに戻す' },
   行ロックの指定: { shown: true, reason: '書き方と位置を記録し、どの行をロックするかを作用説明に書く' },
+  'INTO（結果の行き先）': { shown: true, reason: '書き方と位置を記録し、行を返さずに変数やファイルに入れると作用説明に書く' },
   '集約関数の引数の前の ALL': { shown: false, reason: 'COUNT(ALL a) の ALL。既定の動き（重複した値も数える）と同じ' },
   '集合演算を重ねて囲む括弧': { shown: false, reason: '((SELECT … UNION SELECT …)) のように集合演算を重ねて囲んだ括弧で、1 組を残して外しても結果の行は変わらない' },
 };
@@ -682,6 +685,48 @@ function lastSelectBlockStart(masked: string, start: number, end: number): numbe
   return group ? lastSelectBlockStart(masked, group.start, group.end) : null;
 }
 
+const INTO_GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|(?:--(?=\s)|#)[^\n]*(?:\n|$))`;
+const INTO_STRING = String.raw`(?:'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"\\]|\\[\s\S]|"")*"|0x[\da-f]+|[xb]'[\da-f]*')`;
+const INTO_VARIABLE = String.raw`(?:@(?:[\p{L}\p{N}_$.]+|${INTO_STRING}|` + '`(?:[^`]|``)+`)|`(?:[^`]|``)+`' + String.raw`|[\p{L}\p{N}_$]+)`;
+const INTO_CLAUSE_RE = new RegExp(
+  [
+    String.raw`INTO${INTO_GAP}*(?:`,
+    String.raw`(?:OUTFILE|DUMPFILE)${INTO_GAP}*${INTO_STRING}`,
+    // 書き出しの指定（CHARACTER SET・FIELDS・LINES）。並びが正しいかは query-grammar.ts が見る
+    String.raw`(?:${INTO_GAP}+(?:CHARACTER${INTO_GAP}+SET|CHARSET)${INTO_GAP}+(?:${INTO_STRING}|[\p{L}\p{N}_]+))?`,
+    String.raw`(?:${INTO_GAP}+(?:FIELDS|COLUMNS|LINES)(?:${INTO_GAP}+(?:TERMINATED|(?:OPTIONALLY${INTO_GAP}+)?ENCLOSED|ESCAPED|STARTING)${INTO_GAP}+BY${INTO_GAP}*${INTO_STRING})+)*`,
+    String.raw`|${INTO_VARIABLE}(?:${INTO_GAP}*,${INTO_GAP}*${INTO_VARIABLE})*)`,
+  ].join(''),
+  'iuy',
+);
+
+/**
+ * 結果の行き先（`INTO @x`・`INTO OUTFILE '…'`・`INTO DUMPFILE '…'`）を空白に置き換え、書き方と位置を記録する。
+ * FROM の前・行ロックの指定の前・文の最後の 3 か所に書ける（MySQL 8.4 Reference Manual「SELECT ... INTO Statement」）が、
+ * SQL パーサーは FIELDS などの書き出しの指定を読めず、読める形でも置き場所によって AST が違う。
+ * サブクエリの中には書けないので、いちばん外側（文の全体を囲む括弧の中を含む）だけを見る
+ */
+function stripIntoClause(state: ProcessState): SqlFragment | undefined {
+  const masked = maskNonCode(state.sql);
+  if (!/^[\s(]*(?:SELECT|WITH)\b/i.test(masked)) return undefined;
+  const wrapped = /^[\s(]*/.exec(masked)![0].split('(').length - 1;
+  let depth = 0;
+  for (const { 0: token, index } of masked.matchAll(/[()]|(?<![\p{L}\p{N}_$.@])INTO(?![\p{L}\p{N}_$])/giu)) {
+    if (token === '(') depth += 1;
+    else if (token === ')') depth -= 1;
+    else if (depth <= wrapped) {
+      INTO_CLAUSE_RE.lastIndex = index;
+      const match = INTO_CLAUSE_RE.exec(state.sql);
+      if (!match) return undefined;
+      const end = index + match[0].length;
+      const sourceSpan = originalSpanForProcessedRange(state, index, end);
+      state.sql = state.sql.slice(0, index) + ' '.repeat(end - index) + state.sql.slice(end);
+      return { text: match[0].replace(/\s*\n\s*/g, ' ').replace(/^INTO\s*/i, 'INTO '), sourceSpan };
+    }
+  }
+  return undefined;
+}
+
 /** 識別子 1 つ（バッククォートで囲んだ名前か、引用符なしの名前） */
 const IDENTIFIER_SOURCE = '(?:`(?:[^`]|``)+`|[\\p{L}\\p{N}_$]+)';
 /** 行ロックの指定の `OF` の後ろの表の名前（`db.tbl`・`tbl.*` も書ける） */
@@ -1067,6 +1112,7 @@ function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
 export function preprocessSqlForParser(sql: string): PreprocessResult {
   const state = initState(sql);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
+  const intoClause = stripIntoClause(state);
   const lockingClauses = stripLockingClauses(state);
   const tableModifiers = collectTablePartitions(state);
   normalizeDistinctAndAll(state);
@@ -1106,6 +1152,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
   return {
     sql: state.sql,
     lockingClauses,
+    intoClause,
     tableModifiers,
     dmlIgnoreSpan,
     setColumnSchemas,

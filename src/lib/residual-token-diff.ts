@@ -161,7 +161,7 @@ function visitCondition(node: ConditionNode | undefined, visit: (query: ParsedQu
 function visitQueryTree(query: ParsedQuery, visit: (query: ParsedQuery) => void): void {
   visit(query);
   for (const table of query.tables) {
-    if (table.derivedQuery) visitQueryTree(table.derivedQuery, visit);
+    if (table.derivedQuery && !table.nestedCte) visitQueryTree(table.derivedQuery, visit);
   }
   for (const join of query.joins) visitCondition(join.conditionRoot, visit);
   visitCondition(query.where, visit);

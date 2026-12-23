@@ -128,6 +128,11 @@ interface QueryShape extends Columns {
   names: readonly ColumnName[];
   /** LIMIT を書いているか */
   limited: boolean;
+  /**
+   * 後ろに書く ORDER BY がどの SELECT の表も見られない形か。
+   * set は集合演算、wrapped はそれを括弧で囲んだもの、ordered は自分の ORDER BY か LIMIT を持つ SELECT を括弧で囲んだもの
+   */
+  closed?: 'set' | 'wrapped' | 'ordered';
 }
 
 interface TableUse {
@@ -167,6 +172,8 @@ interface Block {
   aggregates: { start: number; end: number }[][];
   /** 集約関数とウィンドウ関数の数 */
   groupFunctions: number;
+  /** 結果全体の ORDER BY。表の名前を付けた列は書けない（QueryShape の closed） */
+  closed?: QueryShape['closed'];
 }
 
 function newBlock(correlated: boolean): Block {
@@ -642,18 +649,22 @@ class Checker {
     // 集合演算と括弧の後ろの ORDER BY は、どの SELECT のものでもない
     this.block = blocks.length === 1 ? blocks[0]! : newBlock(this.correlated);
     this.block.clause = 'order';
+    // 「Table 't' from one of the SELECTs cannot be used in global ORDER clause」。括弧で囲んだ集合演算の後ろでは 1054 になる
+    // （MySQL 8.4 で確かめた）
+    this.block.closed = shape.closed;
     if (this.acceptWord('ORDER')) {
       this.expectWord('BY');
       this.orderList((start) => this.checkOrdinal(start, 'ORDER BY', shape));
+      shape = { ...shape, closed: shape.closed ?? 'ordered' };
     }
     if (this.acceptWord('LIMIT')) {
       this.limitOperands();
-      shape = { ...shape, limited: true };
+      shape = { ...shape, limited: true, closed: shape.closed ?? 'ordered' };
     }
-    if (top) this.optionalInto();
+    if (top) this.optionalInto(shape);
     while (this.lockingClause(lastBlock));
     this.lastBlock = lastBlock;
-    if (top) this.optionalInto();
+    if (top) this.optionalInto(shape);
     blocks.forEach((block) => this.checkWindows(block));
     this.block = outer;
     return shape;
@@ -688,9 +699,11 @@ class Checker {
         min: Math.max(shape.min, next.min),
         names: shape.names,
         limited: shape.limited || next.limited,
+        closed: 'set',
       };
       combined = true;
     }
+    if (!combined && shape.closed === 'set') shape = { ...shape, closed: 'wrapped' };
     if (combined) {
       blocks.forEach((block) => this.checkWindows(block));
       blocks.length = 0;
@@ -741,7 +754,7 @@ class Checker {
     const names: ColumnName[] = [];
     this.commaSeparated(() => this.selectItem(block, names));
     const columns: Columns = { n: block.items.includes(null) ? null : block.items.length, min: block.items.length };
-    if (top) this.optionalInto();
+    if (top) this.optionalInto(columns);
     if (this.acceptWord('FROM') && !this.acceptWord('DUAL')) {
       block.clause = 'from';
       this.tableReferences();
@@ -794,7 +807,9 @@ class Checker {
     if (this.acceptWord('WITH')) this.expectWord('ROLLUP');
   }
 
-  private optionalInto(): void {
+  /** shape は INTO に渡す列の数。変数の数と違えば、結果が 0 行でもエラーになる（MySQL 8.4 で確かめた） */
+  private optionalInto(shape: Columns): void {
+    const start = this.pos;
     if (!this.acceptWord('INTO')) return;
     this.seenInto = true;
     if (this.acceptWord('OUTFILE') || this.acceptWord('DUMPFILE')) {
@@ -809,10 +824,13 @@ class Checker {
       }
       return;
     }
-    this.commaSeparated(() => {
+    const n = this.commaSeparated(() => {
       if (this.peek()?.kind === 'variable') this.pos += 1;
       else this.ident();
     });
+    if (differs(shape, { n, min: n })) {
+      this.problem(start, `SELECT の列の数と、INTO の変数の数が違います（列は${columnCount(shape)}、変数は ${n} つ）。MySQL はエラーにします（ERROR 1222）`);
+    }
   }
 
   /** DISTINCT か、同じ意味の DISTINCTROW */
@@ -1465,6 +1483,7 @@ class Checker {
   }
 
   private columnReference(): void {
+    const start = this.pos;
     this.ident();
     if (this.acceptPunct('.')) {
       this.identAfterDot();
@@ -1474,6 +1493,16 @@ class Checker {
         return;
       }
       if (this.acceptPunct('.')) this.identAfterDot();
+      const { closed } = this.block;
+      if (closed) {
+        const last = this.peek(-1)!;
+        const written = this.sql.slice(this.peek(start - this.pos)!.start, last.end);
+        const place = closed === 'ordered' ? '括弧で囲んだ SELECT が ORDER BY か LIMIT を持つとき、その' : '集合演算の';
+        this.problem(
+          start,
+          `${place}後ろの ORDER BY には表の名前を付けた列（${written}）を書けません。最初の SELECT の列の名前だけで書いてください（例: ORDER BY ${last.text}）。MySQL はエラーにします（ERROR ${closed === 'wrapped' ? 1054 : 1250}）`,
+        );
+      }
     }
     // 14.17.3: column->path。左は列、右はパスの文字列だけを書ける
     if (this.acceptPunct('->') || this.acceptPunct('->>')) this.stringLiteral();

@@ -27,6 +27,10 @@ export interface CteRef {
   name: string;
   /** `WITH c (p, q) AS (…)` の列名リスト。本体の出力列にこの順で名前を付ける */
   columns?: string[];
+  /** WITH RECURSIVE で定義した（本体から自分の名前を読める） */
+  recursive?: boolean;
+  /** 自分の再帰のほかに、どこからも読まれていない */
+  unused?: boolean;
   query: ParsedQuery;
   sourceSpan?: SourceSpan;
 }
@@ -37,6 +41,12 @@ export interface TableRef {
   table: string;
   alias?: string;
   displayName: string;
+  /**
+   * WITH で定義した名前を読む表なら、その名前。同じ階層の WITH を読む表は isDerived と derivedQuery も持つ。
+   * 内側のサブクエリやほかの CTE から読む表は、isDerived を持たない（nestedCte）
+   */
+  cteName?: string;
+  nestedCte?: boolean;
   /** FROM句の派生テーブル `(SELECT ...) AS t` */
   isDerived?: boolean;
   /** `LATERAL (SELECT …) t`。前の表の列を参照でき、前の表の行を処理するたびに作り直される */
@@ -166,6 +176,8 @@ export interface ParsedQuery {
   columns: SelectColumn[];
   setClauses?: SetClause[];
   deleteTargets?: DeleteTarget[];
+  /** deleteTargets の並びの順に、指す表の id。`DELETE a.t FROM a.t JOIN b.t` の t は、名前だけではどちらの表か決まらない */
+  deleteTargetTableIds?: (string | undefined)[];
   groupBy: SqlFragment[];
   /** GROUP BY に付く修飾子（`WITH ROLLUP`）。付くと小計行が増え、列の並び順も結果を決める */
   groupByModifier?: string;
@@ -173,6 +185,8 @@ export interface ParsedQuery {
   windows?: SqlFragment[];
   /** 行ロックの指定（`FOR UPDATE SKIP LOCKED` など）。`FOR UPDATE OF a FOR SHARE OF b` のように 2 つ以上書ける */
   lockingClauses?: SqlFragment[];
+  /** 結果の行き先（`INTO @x`・`INTO OUTFILE '…'`）。書くと、行を返さずに変数やファイルに入れる */
+  intoClause?: SqlFragment;
   /** `UPDATE IGNORE` / `DELETE IGNORE` の IGNORE の位置。エラーになった行で文を止めずに飛ばす */
   dmlIgnoreSpan?: SourceSpan;
   orderBy: SqlFragment[];

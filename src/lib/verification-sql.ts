@@ -13,7 +13,10 @@ import type { ParsedQuery } from './types';
 
 /** 末尾の `;`（と、その後ろの空白とコメント）を除いた SQL。`;` が残ると、括弧の中に文の区切りが入る */
 function statementBody(query: ParsedQuery): string {
-  const sql = query.rawSql.trim();
+  // INTO（変数やファイルへの書き出し）は、括弧の中にも派生テーブルの中にも書けない。入れる行は同じなので、除いて比べる
+  const into = query.intoClause?.sourceSpan;
+  const raw = into ? `${query.rawSql.slice(0, into.start)}${query.rawSql.slice(into.end)}` : query.rawSql;
+  const sql = raw.trim();
   const masked = maskNonCode(sql);
   let end = masked.length;
   for (;;) {

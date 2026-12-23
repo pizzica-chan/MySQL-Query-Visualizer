@@ -29,6 +29,7 @@ describe('前処理で取り除く修飾子', () => {
     IGNORE: { sql: 'UPDATE IGNORE users SET code = 1 WHERE id > 10', text: 'IGNORE — 更新の途中でエラーになっても', spanText: 'IGNORE' },
     PARTITION: { sql: 'SELECT * FROM users PARTITION (p0) u', text: 'PARTITION (p0) — 表のうち', spanText: 'PARTITION (p0)' },
     行ロックの指定: { sql: 'SELECT * FROM users u FOR SHARE OF u', text: '共有ロック（FOR SHARE OF u）', spanText: 'FOR SHARE OF u' },
+    'INTO（結果の行き先）': { sql: "SELECT u.id FROM users u LIMIT 1 INTO @x", text: 'INTO @x — 結果の行の値を変数に入れる', spanText: 'INTO @x' },
     'SET の列のデータベース名': { sql: 'UPDATE s.users SET s.users.code = 1', text: 's.users.code = 1', spanText: '' },
   };
 
