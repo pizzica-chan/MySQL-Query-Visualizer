@@ -2185,6 +2185,8 @@ function grammarErrorResult(sql: string, grammarError: QueryGrammarError, detail
 export function parseMySqlQuery(sql: string): ParseResult {
   const grammar = checkQueryGrammar(sql);
   const result = parseWithSqlParser(sql, grammar);
+  // 構文には合っても、表の定義によらず必ずエラーになる SQL は、読めたかどうかによらず、その誤りを伝える
+  if (grammar.status === 'valid' && grammar.problem) return grammarErrorResult(sql, grammar.problem);
   return result.success && grammar.status === 'invalid' ? grammarErrorResult(sql, grammar.error) : result;
 }
 

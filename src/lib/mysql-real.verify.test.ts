@@ -11,7 +11,14 @@ import {
   INNODB_STRICT_MODE_SAMPLES,
 } from './fixtures/ddl-samples';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
-import { QUERY_GRAMMAR_INVALID, QUERY_GRAMMAR_VALID } from './fixtures/query-grammar-samples';
+import {
+  QUERY_GRAMMAR_INVALID,
+  QUERY_GRAMMAR_VALID,
+  QUERY_NO_PROBLEMS,
+  QUERY_PROBLEM_COLUMNS,
+  QUERY_PROBLEM_TABLES,
+  QUERY_PROBLEMS,
+} from './fixtures/query-grammar-samples';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
 import { SQL_MODE_CASES, SQL_MODE_TABLES } from './fixtures/sql-mode-cases';
 import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
@@ -161,6 +168,27 @@ describe.skipIf(!enabled)('本物の MySQL 8.4 で確かめる', () => {
     const errors = new Map(runStatements([], statements).map((f) => [f.name, f.error]));
     const mismatched = statements.filter(({ name }) => codes.has(errors.get(name)?.split(':')[0] ?? '') !== name.startsWith('書けない'));
     expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
+  }, 600_000);
+
+  it('必ずエラーになるとした SQL は同じ番号のエラーになり、似ていて実行できる SQL はエラーにならない', () => {
+    ensureMySql();
+    // sql_mode を空にしても同じエラーになる（ONLY_FULL_GROUP_BY などによらない）ことを、両方で確かめる
+    for (const mode of ['DEFAULT', "''"]) {
+      const setup = [
+        'DROP DATABASE IF EXISTS q_check; DROP DATABASE IF EXISTS other; CREATE DATABASE q_check; CREATE DATABASE other; USE q_check;',
+        ...QUERY_PROBLEM_TABLES.map((table) => `CREATE TABLE ${table} (${QUERY_PROBLEM_COLUMNS});`),
+        `SET SESSION sql_mode = ${mode};`,
+      ];
+      const use = (sql: string) => sql.replace(/\bs\./g, 'q_check.');
+      const statements = [
+        ...QUERY_PROBLEMS.map(({ sql, code }, index) => ({ name: `${code}: ${index}`, sql: use(sql) })),
+        ...QUERY_NO_PROBLEMS.map((sql, index) => ({ name: `エラーなし: ${index}`, sql: use(sql) })),
+        { name: 'エラーなし: 後片付け', sql: 'SET SESSION sql_mode = DEFAULT; DROP DATABASE q_check; DROP DATABASE other' },
+      ];
+      const errors = new Map(runStatements(setup, statements).map((f) => [f.name, f.error]));
+      const mismatched = statements.filter(({ name }) => (errors.get(name)?.split(':')[0] ?? 'エラーなし') !== name.split(':')[0]);
+      expect(mismatched.map((s) => `${s.name}\n    ${s.sql}\n    → MySQL: ${errors.get(s.name) ?? 'エラーなし'}`)).toEqual([]);
+    }
   }, 600_000);
 
   // このツールは sql_mode を変えると書ける SQL をエラーにしない（fixtures/sql-mode-cases.ts）。

@@ -53,6 +53,7 @@ src/lib/fixtures/ 全テストが共有する SQL ケース集と不変条件ア
 
 解析とは別に、`query-grammar.ts` が、SQL が MySQL の構文に合うかだけを調べる。`parseMySqlQuery` は両方の結果を突き合わせ、
 SQL パーサーが受け付けても MySQL で書けない SQL は構文の誤りにし、SQL パーサーが読めなくても MySQL で書ける SQL は「対応していません」と書く。
+構文には合うが、表の定義によらず MySQL が必ずエラーにする SQL（列の数の食い違い、同じ別名の表、派生テーブルの同じ名前の列など）も、`query-grammar.ts` が見つける。
 
 SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネチャ比較を主軸に、
 合接クエリ範囲でのみ `cq-equivalence.ts` が意味等価を厳密に証明する二段構成。
@@ -71,7 +72,7 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
    - 文: SELECT・UPDATE・DELETE（複数のテーブルを使う UPDATE と DELETE を含む）
 
    これらの組み合わせは `src/lib/fixtures/sql-combinations.ts` が作り、`sql-combinations.test.ts`（読めるか、表が解析結果に残るか、結合の種類）と `sql-combinations-display.test.tsx`（表の名前が画面に出るか）が全件を確かめる。新しい位置や形に対応したら、部品をここに足す（`STRAIGHT_JOIN ((…)) d`・`SET s.o.v = 1`・派生テーブルとの NATURAL JOIN を読めず、式の中のサブクエリの JOIN 先の表が画面に出ていなかったのを、足した直後に見つけた）。
-5. **エラー文が、正しい SQL を直すように案内していないか**。MySQL で書けるのに読めない構文は、未対応と書く（`EXCEPT ALL` に「「ALL」で構文を解釈できません」と出ていた）。パーサーがエラーにした位置で決まる書き方は、parser.ts の `UNSUPPORTED_CONSTRUCTS` に足す。`src/lib/fixtures/syntax-samples.ts` に、MySQL で書ける構文の見本を集めている。`npm test` が、見本を読めないときに未対応と書くことを確かめ、`npm run check:mysql` が、見本が MySQL で書けることと、このツールが構文の誤りとした SQL を MySQL も誤りにすることを確かめる（`TABLE t`・`VALUES ROW(…)`・`SOUNDS LIKE` など 12 の書き方に「構文を解釈できません」と出ていたのを、これで見つけた）。新しい書き方に気づいたら、見本に足す。構文の誤りと未対応は、`query-grammar.ts` の判定で分けている。判定を変えたら、`src/lib/fixtures/query-grammar-samples.ts` に SQL を足し、`npm run check:mysql` で MySQL の判定と同じことを確かめる。
+5. **エラー文が、正しい SQL を直すように案内していないか**。MySQL で書けるのに読めない構文は、未対応と書く（`EXCEPT ALL` に「「ALL」で構文を解釈できません」と出ていた）。パーサーがエラーにした位置で決まる書き方は、parser.ts の `UNSUPPORTED_CONSTRUCTS` に足す。`src/lib/fixtures/syntax-samples.ts` に、MySQL で書ける構文の見本を集めている。`npm test` が、見本を読めないときに未対応と書くことを確かめ、`npm run check:mysql` が、見本が MySQL で書けることと、このツールが構文の誤りとした SQL を MySQL も誤りにすることを確かめる（`TABLE t`・`VALUES ROW(…)`・`SOUNDS LIKE` など 12 の書き方に「構文を解釈できません」と出ていたのを、これで見つけた）。新しい書き方に気づいたら、見本に足す。構文の誤りと未対応は、`query-grammar.ts` の判定で分けている。判定を変えたら、`src/lib/fixtures/query-grammar-samples.ts` に SQL を足し（必ずエラーになる SQL は、エラー番号と、似ていて実行できる SQL も）、`npm run check:mysql` で MySQL の判定と同じことを確かめる。
 6. **Oracle 版も確かめたか**（下の「Oracle 版と同じ作りのファイルが多い」）。説明の文を持ってくるときは、その方言の公式のリファレンスで意味を確かめる（`FOR UPDATE OF` の後ろに書くのは、Oracle では列、MySQL では表。Oracle 版の文を持ってきて、「指定した列の表」と書いていた）。
 7. **足したテストが、直す前のコードで失敗するか**（下の「テストや `npm run check:browser` の確認項目を足したら」）。
 
