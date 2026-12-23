@@ -553,6 +553,9 @@ const CHARSET_INTRODUCER_RE =
 /** `0b1010` のビットの値。`0B1010` は MySQL でも列の名前になる（MySQL 8.4 リファレンス 11.1.5 Bit-Value Literals） */
 const ZERO_B_BIT_LITERAL_RE = /(?<![\w$.`@\u0080-\uFFFF])0b[01]+(?![\w$\u0080-\uFFFF])/gu;
 
+/** 小数点か指数のある数と、16 桁以上の整数（`t.1e3` の列名や `a1e3` の一部は除く） */
+const NUMBER_RE = /(?<![\w$.`\u0080-\uFFFF])(?:\d{16,}(?![.\w])|\d+\.\d*|\.\d+|\d+(?=[eE][+-]?\d))(?:[eE][+-]?\d+)?(?![\w$.\u0080-\uFFFF])/gu;
+
 /** 位置 pos から空白とコメントを読み飛ばした位置 */
 function skipSpaceAndComments(sql: string, pos: number): number {
   let i = pos;
@@ -585,6 +588,8 @@ function readIntroducedLiteralEnd(sql: string, pos: number): { end: number; quot
  * - 文字セットの指定子（`_utf8mb4'abc'`）。パーサーは `_binary` と `_latin1` の一部の形しか読めず、
  *   ほかは `_utf8mb4` を列、'abc' を別名として読み、`AS` を続けると構文の誤りにする
  * - `0b1010` のビットの値。パーサーは列の名前として読む
+ * - 小数点の無い指数の数（`1e3`）と「.」で終わる数。パーサーは列の名前として読むか、「.」を落とす
+ * - 桁の多い小数。パーサーは JavaScript の数にするので、`0.12345678901234567890` の後ろの桁が変わる
  * 結果の行も SQL の作用も変えない（値はそのまま残り、表示では元の書き方に戻す）。
  * 戻り値は大文字の仮の名前 → 表示する書き方
  */
@@ -607,6 +612,15 @@ function replaceUnreadableLiterals(state: ProcessState, recorded: RecordedStarts
   for (const match of masked.matchAll(ZERO_B_BIT_LITERAL_RE)) {
     if (replacements.some((r) => match.index >= r.start && match.index < r.end)) continue;
     replacements.push({ start: match.index, end: match.index + match[0].length, display: match[0] });
+  }
+  for (const match of masked.matchAll(NUMBER_RE)) {
+    const digits = match[0].replace(/[eE].*$/, '').replace(/^[0.]+|\./g, '');
+    // JavaScript の数は、10 進の 15 桁までなら変わらない
+    const isInteger = /^\d+$/.test(match[0]);
+    // 桁の多い整数は、前に「-」があるときだけ JavaScript の数にする
+    if (isInteger && !/-\s*$/.test(masked.slice(Math.max(0, match.index - 20), match.index))) continue;
+    const isRead = !isInteger && /\.\d/.test(match[0]) && digits.length <= 15;
+    if (!isRead) replacements.push({ start: match.index, end: match.index + match[0].length, display: match[0] });
   }
   if (replacements.length === 0) return placeholders;
   replacements.sort((a, b) => a.start - b.start);

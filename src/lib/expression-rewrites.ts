@@ -107,10 +107,15 @@ export function restoreRewrites(ast: unknown, rewrites: readonly ExpressionRewri
       return;
     }
     if (rewrite?.kind === 'call') {
-      Object.assign(node, { type: 'call_with_tail', name: rewrite.name, args, tail: rewrite.tail });
+      Object.assign(node, { type: 'call_with_keywords', name: rewrite.name, head: rewrite.head ?? '', args, tail: rewrite.tail });
       return;
     }
     if (rewrite?.kind !== 'operator') return;
+    // MEMBER OF の右側は、いつも括弧で囲んで書く
+    if (rewrite.operator === 'MEMBER OF') {
+      if (args[1].type === 'binary_expr') args[1].parentheses = true;
+      else args[1] = { type: 'expr_list', value: [args[1]], parentheses: true };
+    }
     const { loc, parentheses } = node;
     for (const key of Object.keys(node)) delete node[key];
     const operator =

@@ -69,6 +69,8 @@ describe('SQL パーサーが読めない書き方の書き換え', () => {
       "SELECT JSON_VALUE(t.c, '$.a' RETURNING DECIMAL(4, 2) DEFAULT -1 ON EMPTY ERROR ON ERROR) FROM t",
       "JSON_VALUE(t.c, '$.a' RETURNING DECIMAL(4,2) DEFAULT -1 ON EMPTY ERROR ON ERROR)",
     ],
+    ['SELECT EXTRACT(MICROSECOND FROM t.a) FROM t', 'EXTRACT(MICROSECOND FROM t.a)'],
+    ["SELECT 17 MEMBER OF('[17]') FROM t", "17 MEMBER OF ('[17]')"],
     ['SELECT ST_COLLECT(DISTINCT g) OVER (PARTITION BY a) FROM t', 'ST_COLLECT(DISTINCT g) OVER (PARTITION BY a)'],
   ])('列 %s', (sql, expected) => {
     expect(parse(sql).columns[0]!.expression).toBe(expected);

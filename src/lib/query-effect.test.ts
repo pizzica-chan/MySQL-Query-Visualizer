@@ -1322,6 +1322,25 @@ describe('小計の行を作る GROUP BY・BINARY・LATERAL', () => {
     ]);
   });
 
+  // 1e3 を列の名前と読み、桁の多い小数を JavaScript の数に直して、違う値を表示していた
+  it.each([
+    ['1e3', '1e3'],
+    ['a*1E+3', 'a * 1E+3'],
+    ['1.', '1.'],
+    ['0.12345678901234567890', '0.12345678901234567890'],
+    ['a - 12345678901234567.89', 'a - 12345678901234567.89'],
+    ['-9007199254740993', '- 9007199254740993'],
+    ['18446744073709551615', '18446744073709551615'],
+    ['1.50', '1.50'],
+    ['1.5e-3', '1.5e-3'],
+    ['u.1e3', 'u.`1e3`'],
+    ["'1e3'", "'1e3'"],
+  ])('数 %s を、書いた値のまま表示する', (expression, expected) => {
+    const parsed = parseMySqlQuery(`SELECT ${expression} AS v FROM users u LIMIT 18446744073709551615`);
+    if (!parsed.success) throw new Error(parsed.error.message);
+    expect(parsed.query.columns.map((c) => c.expression)).toEqual([expected]);
+  });
+
   it('0b1010 はビットの値として表示する（0B1010 は MySQL でも列の名前）', () => {
     const parsed = parseMySqlQuery('SELECT 0b1010 AS v, 0B11 FROM users u WHERE u.flags = 0b1');
     if (!parsed.success) throw new Error(parsed.error.message);

@@ -66,6 +66,8 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'ST_COLLECT のウィンドウ関数', sql: "SELECT ST_COLLECT(DISTINCT ST_GeomFromText('POINT(1 1)')) OVER (PARTITION BY a) FROM t1" },
   { name: 'CAST のいろいろな型', sql: "SELECT CAST(a AS REAL), CAST(c AS NCHAR(3)), CAST(c AS CHAR ASCII), CAST(c AS CHAR(3) CHARACTER SET latin1 BINARY), CONVERT(a > 1 OR b, SIGNED) FROM t1" },
   { name: 'CHAR と WEIGHT_STRING', sql: 'SELECT CHAR(77, a USING utf8mb4), WEIGHT_STRING(c AS CHAR(3)), WEIGHT_STRING(c) FROM t1' },
+  { name: 'EXTRACT(MICROSECOND FROM …)', sql: 'SELECT EXTRACT(MICROSECOND FROM NOW(6)) FROM t1' },
+  { name: '指数の数と桁の多い数', sql: 'SELECT 1e3, a * 1E+3, 1., .5e3, 0.12345678901234567890, -12345678901234567.89, -9007199254740993, `1e3` FROM (SELECT 1 AS a, 2 AS `1e3`) d WHERE a < 1e3' },
   { name: 'FROM FIRST', sql: 'SELECT NTH_VALUE(a, 2) FROM FIRST RESPECT NULLS OVER (ORDER BY a) FROM t1' },
   { name: 'UNION と TABLE', sql: 'SELECT a, b, c, k, v, id FROM t1 UNION TABLE o' },
   // 14 Functions and Operators・11.1 Literals

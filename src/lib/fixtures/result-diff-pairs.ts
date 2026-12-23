@@ -166,6 +166,8 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
   ),
 
   // --- 入れ子のクエリ・UNION・CTE ---
+  different('17 桁目だけ違う小数', 'SELECT t.a FROM t WHERE t.a > 0.12345678901234567', 'SELECT t.a FROM t WHERE t.a > 0.12345678901234568'),
+  different('最後の桁だけ違う負の整数', 'SELECT t.a FROM t WHERE t.a > -9007199254740993', 'SELECT t.a FROM t WHERE t.a > -9007199254740992'),
   different('CAST の文字セット', 'SELECT CAST(t.c AS CHAR CHARACTER SET latin1) AS x FROM t', 'SELECT CAST(t.c AS CHAR CHARACTER SET utf8mb4) AS x FROM t'),
   different('CONVERT の文字セット', 'SELECT CONVERT(t.c, CHAR CHARACTER SET latin1) AS x FROM t', 'SELECT CONVERT(t.c, CHAR) AS x FROM t'),
   different("JSON_VALUE の ON EMPTY", "SELECT JSON_VALUE(t.c, '$.a' DEFAULT 1 ON EMPTY) AS x FROM t", "SELECT JSON_VALUE(t.c, '$.a' DEFAULT 2 ON EMPTY) AS x FROM t"),

@@ -64,9 +64,10 @@ export type ExpressionRewrite =
   | { kind: 'jsonTable'; start: number; end: number; argument: SourceSpan; tail: string }
   /**
    * 引数の後ろに語の付く呼び出し（`CAST(a AS NCHAR(3))`・`CHAR(65 USING ascii)`・`JSON_VALUE(c, '$.a' RETURNING SIGNED)`）を、
-   * 仮の関数の呼び出しにする。tail は引数の後ろに書いたもの（キーワードは大文字にする）
+   * 仮の関数の呼び出しにする。tail は引数の後ろに書いたもの（キーワードは大文字にする）。
+   * 引数の前に語の付く EXTRACT(MICROSECOND FROM a) では、head に入れる
    */
-  | { kind: 'call'; start: number; end: number; name: string; argument: SourceSpan; tail: string }
+  | { kind: 'call'; start: number; end: number; name: string; argument: SourceSpan; head?: string; tail: string }
   /** 派生テーブルの列の別名（`(SELECT …) AS d (x, y)`）。start・end は表の別名 */
   | { kind: 'columns'; start: number; end: number; alias: string; list: SourceSpan; names: string[] };
 
@@ -2198,13 +2199,28 @@ class Checker {
         this.scalar();
         this.expectPunct(')');
         return;
-      case 'EXTRACT':
+      case 'EXTRACT': {
         this.expectPunct('(');
+        const isMicrosecond = this.isWord('MICROSECOND');
         this.intervalUnit();
         this.expectWord('FROM');
-        this.scalar();
+        const argument = this.pos;
+        this.groupedScalar();
         this.expectPunct(')');
+        // SQL パーサーは MICROSECOND だけを読めない
+        if (isMicrosecond) {
+          this.rewrites.push({
+            kind: 'call',
+            start: this.tokens[start]!.start,
+            end: this.tokens[this.pos - 1]!.end,
+            name,
+            argument: { start: this.tokens[argument]!.start, end: this.tokens[this.pos - 2]!.end },
+            head: 'MICROSECOND FROM ',
+            tail: '',
+          });
+        }
         return;
+      }
       case 'GET_FORMAT':
         this.expectPunct('(');
         if (!this.acceptOneOf(new Set(['DATE', 'TIME', 'DATETIME', 'TIMESTAMP']))) this.fail();

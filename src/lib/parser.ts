@@ -518,9 +518,9 @@ function exprToTextCore(node: any): ExprText {
     case 'datatype':
       // `CONVERT(a, CHAR(3))` の変換先の型。素通しすると AST の JSON が表示に出る
       return plainExpr(formatCastTarget(node));
-    case 'call_with_tail':
-      // CAST(a AS NCHAR(3))・CHAR(65 USING ascii) など、引数の後ろに語の付く呼び出し（expression-rewrites.ts）
-      return x`${node.name}(${joinExpr(node.args.map(exprToText), ', ')}${node.tail})`;
+    case 'call_with_keywords':
+      // CAST(a AS NCHAR(3))・CHAR(65 USING ascii) ・EXTRACT(MICROSECOND FROM a) など、引数の前後に語の付く呼び出し（expression-rewrites.ts）
+      return x`${node.name}(${node.head}${joinExpr(node.args.map(exprToText), ', ')}${node.tail})`;
     case 'json_table':
       // 14.17.6 JSON Table Functions。パスと COLUMNS は、書いたとおりに出す（expression-rewrites.ts）
       return x`JSON_TABLE(${exprToText(node.expr)}${node.tail})`;
