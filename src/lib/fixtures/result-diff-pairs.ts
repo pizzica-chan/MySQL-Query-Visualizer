@@ -166,6 +166,16 @@ export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
   ),
 
   // --- 入れ子のクエリ・UNION・CTE ---
+  different('CAST の文字セット', 'SELECT CAST(t.c AS CHAR CHARACTER SET latin1) AS x FROM t', 'SELECT CAST(t.c AS CHAR CHARACTER SET utf8mb4) AS x FROM t'),
+  different('CONVERT の文字セット', 'SELECT CONVERT(t.c, CHAR CHARACTER SET latin1) AS x FROM t', 'SELECT CONVERT(t.c, CHAR) AS x FROM t'),
+  different("JSON_VALUE の ON EMPTY", "SELECT JSON_VALUE(t.c, '$.a' DEFAULT 1 ON EMPTY) AS x FROM t", "SELECT JSON_VALUE(t.c, '$.a' DEFAULT 2 ON EMPTY) AS x FROM t"),
+  different('EXCEPT と EXCEPT ALL', 'SELECT t.a FROM t EXCEPT SELECT u.a FROM u', 'SELECT t.a FROM t EXCEPT ALL SELECT u.a FROM u'),
+  different(
+    '2 つ目だけ ALL を付けた INTERSECT',
+    'SELECT t.a FROM t INTERSECT ALL SELECT u.a FROM u INTERSECT SELECT v.a FROM v',
+    'SELECT t.a FROM t INTERSECT SELECT u.a FROM u INTERSECT ALL SELECT v.a FROM v',
+  ),
+  same('省いてよい EXCEPT DISTINCT', 'SELECT t.a FROM t EXCEPT SELECT u.a FROM u', 'SELECT t.a FROM t EXCEPT DISTINCT SELECT u.a FROM u'),
   different(
     '派生テーブルの 2 本目の UNION ブランチ',
     'SELECT d.x FROM (SELECT t.x FROM t UNION ALL SELECT u.x FROM u) d',

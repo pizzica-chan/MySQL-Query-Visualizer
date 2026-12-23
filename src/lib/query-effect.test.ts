@@ -1177,6 +1177,9 @@ describe('集合演算の説明', () => {
   it.each([
     ['SELECT a.x FROM a EXCEPT SELECT b.x FROM b', 'EXCEPT — 前の結果から、この SELECT の結果にもある行を除く（残った行の重複は1行にまとめる）'],
     ['SELECT a.x FROM a INTERSECT SELECT b.x FROM b', 'INTERSECT — 前の結果とこの SELECT の結果の両方にある行だけを残す（重複は1行にまとめる）'],
+    ['SELECT a.x FROM a EXCEPT DISTINCT SELECT b.x FROM b', 'EXCEPT — 前の結果から、この SELECT の結果にもある行を除く（残った行の重複は1行にまとめる）'],
+    ['(SELECT a.x FROM a) except /* c */  all (SELECT b.x FROM b)', 'EXCEPT ALL — 前の結果から、この SELECT の結果にもある行を 1 行につき 1 行ずつ除く（同じ行が前に 3 行、この SELECT に 1 行あれば、2 行残る）'],
+    ["SELECT 'EXCEPT ALL' FROM a INTERSECT ALL SELECT b.x FROM b", 'INTERSECT ALL — 前の結果とこの SELECT の結果の両方にある行だけを残す（同じ行は、前とこの SELECT のうち少ないほうの行数だけ残る）'],
   ])('%s', (sql, expected) => {
     expect(notesOf(sql)).toEqual([expected]);
   });

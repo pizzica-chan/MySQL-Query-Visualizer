@@ -54,6 +54,8 @@ export interface PreprocessResult {
   dmlIgnoreSpan?: SourceSpan;
   /** 取り除いた、SET の項目の左辺のデータベース名（`SET s.o.v = 1` の s）。parser.ts が SET の項目に戻す */
   setColumnSchemas: SetColumnSchema[];
+  /** ALL を空白にした INTERSECT ALL・EXCEPT ALL の、演算子の始まり。parser.ts が ALL を戻す */
+  setAllStarts: number[];
   naturalJoinStarts: number[];
   straightJoinHintSelectStarts: number[];
   /** straightJoinHintSelectStarts と同じ順。元 SQL 上の SELECT … STRAIGHT_JOIN 範囲 */
@@ -451,7 +453,7 @@ function rewriteMultiTableDelete(state: ProcessState, recorded: RecordedStarts):
 }
 
 const AGGREGATE_NAMES =
-  'COUNT|SUM|AVG|MIN|MAX|BIT_AND|BIT_OR|BIT_XOR|STD|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|JSON_ARRAYAGG|GROUP_CONCAT';
+  'COUNT|SUM|AVG|MIN|MAX|BIT_AND|BIT_OR|BIT_XOR|STD|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|JSON_ARRAYAGG|GROUP_CONCAT|ST_COLLECT';
 /** 集約関数の引数の前の DISTINCTROW か ALL と、集合演算の DISTINCTROW */
 const DISTINCTROW_OR_ALL_RE = new RegExp(
   String.raw`(?<![\w$.\u0080-\uFFFF])(?:(?:${AGGREGATE_NAMES})\s*\(\s*(?:DISTINCTROW|ALL)|(?:UNION|INTERSECT|EXCEPT)\s+DISTINCTROW)(?![\w$\u0080-\uFFFF])`,
@@ -472,12 +474,30 @@ function normalizeDistinctAndAll(state: ProcessState): void {
   }
 }
 
+const INTERSECT_OR_EXCEPT_MODIFIER_RE = /(?<![\w$.`\u0080-\uFFFF])(INTERSECT|EXCEPT)(\s+)(ALL|DISTINCT)(?![\w$\u0080-\uFFFF])/gi;
+
+/**
+ * `INTERSECT ALL`・`EXCEPT ALL` の ALL と、`INTERSECT DISTINCT`・`EXCEPT DISTINCT` の DISTINCT を空白にする。
+ * SQL パーサーは UNION の後ろのほかでは読めない。DISTINCT は書かないときと同じ（MySQL 8.4 リファレンス 15.2.18）なので捨て、
+ * ALL は演算子の始まりの位置を返して、parser.ts が構文木に戻す
+ */
+function blankSetOperatorModifiers(state: ProcessState): number[] {
+  const allStarts: number[] = [];
+  for (const match of maskNonCode(state.sql).matchAll(INTERSECT_OR_EXCEPT_MODIFIER_RE)) {
+    const [matched, , , word] = match;
+    if (word!.toUpperCase() === 'ALL') allStarts.push(match.index);
+    const end = match.index + matched.length;
+    state.sql = state.sql.slice(0, end - word!.length) + ' '.repeat(word!.length) + state.sql.slice(end);
+  }
+  return allStarts;
+}
+
 /**
  * `SUM(DISTINCT a)` の DISTINCT。MySQL は SUM・AVG・MIN・MAX の引数の前に DISTINCT を書ける
  * （MySQL 8.4 リファレンス 14.19.1）が、node-sql-parser は COUNT と GROUP_CONCAT でしか読めず、構文エラーになる。
  * `DISTINCT(a)` の形なら読めるので、DISTINCT の後ろの引数を括弧で囲む（表示は parser.ts で元の形に戻す）
  */
-const AGGREGATE_DISTINCT_RE = /(?<![\w$.`\u0080-\uFFFF])(?:SUM|AVG|MIN|MAX)\s*\(\s*DISTINCT\b/giu;
+const AGGREGATE_DISTINCT_RE = /(?<![\w$.`\u0080-\uFFFF])(?:SUM|AVG|MIN|MAX|ST_COLLECT)\s*\(\s*DISTINCT\b/giu;
 
 function parenthesizeAggregateDistinct(state: ProcessState, recorded: RecordedStarts): void {
   const masked = maskNonCode(state.sql);
@@ -1206,6 +1226,8 @@ export function preprocessSqlForParser(
   const renamedFunctions = renameReservedAggregates(state, recorded);
   const literalPlaceholders = replaceUnreadableLiterals(state, recorded);
   quoteNonAsciiIdentifiers(state, recorded);
+  // 長さを変えず、このあとは書き換えないので、位置を調整しなくてよい
+  const setAllStarts = blankSetOperatorModifiers(state);
 
   return {
     sql: state.sql,
@@ -1214,6 +1236,7 @@ export function preprocessSqlForParser(
     tableModifiers,
     dmlIgnoreSpan,
     setColumnSchemas,
+    setAllStarts,
     naturalJoinStarts,
     straightJoinHintSelectStarts,
     straightJoinHintOriginalSpans,

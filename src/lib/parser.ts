@@ -257,15 +257,15 @@ function formatEscapeClause(node: any): ExprText {
 }
 
 /**
- * 関数の引数を並べる。`TRIM(BOTH ' ' FROM name)` のようにキーワードが引数列に混ざる形があり、
- * そこへカンマを入れると元の SQL と違う式に見えてしまう
- */
-/**
  * 引数にキーワードを取るが、キーワードのあとも普通の引数と同じくカンマで区切る関数。
  * `TIMESTAMPDIFF(DAY, a, b)` を `TIMESTAMPDIFF(DAY a, b)` と書かないようにする
  */
-const COMMA_SEPARATED_KEYWORD_ARG_FUNCTIONS = new Set(['TIMESTAMPDIFF', 'TIMESTAMPADD', 'GET_FORMAT']);
+const COMMA_SEPARATED_KEYWORD_ARG_FUNCTIONS = new Set(['TIMESTAMPDIFF', 'TIMESTAMPADD', 'GET_FORMAT', 'CONVERT']);
 
+/**
+ * 関数の引数を並べる。`TRIM(BOTH ' ' FROM name)` のようにキーワードが引数列に混ざる形があり、
+ * そこへカンマを入れると元の SQL と違う式に見えてしまう
+ */
 function formatFunctionArgs(args: any[], functionName = ''): ExprText {
   const commaOnly = COMMA_SEPARATED_KEYWORD_ARG_FUNCTIONS.has(functionName);
   const pieces: ExprPiece[] = [];
@@ -273,12 +273,20 @@ function formatFunctionArgs(args: any[], functionName = ''): ExprText {
   args.forEach((arg: any, index: number) => {
     const isKeyword = arg?.type === 'origin';
     // キーワード（LEADING・FROM・DAY など）は、ほかのキーワードと同じく大文字で書く。パーサーは書いたとおりに持つ
-    const text = isKeyword ? mapPlainText(exprToText(arg), (s) => s.toUpperCase()) : exprToText(arg);
+    // CONVERT(a, CHAR CHARACTER SET latin1) の CHARACTER SET は、型の suffix に入る
+    const charset = isKeyword && arg.suffix?.value ? ` ${arg.suffix.prefix} ${arg.suffix.value}` : '';
+    const text = isKeyword ? mapPlainText(x`${exprToText(arg)}${charset}`, (s) => s.toUpperCase()) : exprToText(arg);
     if (index > 0) pieces.push(!commaOnly && (isKeyword || prevWasKeyword) ? ' ' : ', ');
     pieces.push(text);
     prevWasKeyword = isKeyword;
   });
   return concatExpr(...pieces);
+}
+
+/** CAST の型の後ろの CHARACTER SET。落とすと、違う文字セットへの変換が同じ式に見える */
+function formatCastCharset(suffix: unknown): string {
+  if (!Array.isArray(suffix)) return '';
+  return suffix.map((part) => ` ${String(part?.value ?? part).toUpperCase()}`).join('');
 }
 
 /** CAST の変換先データ型。node-sql-parser は配列で返し、桁・精度は別フィールドに入る */
@@ -287,7 +295,7 @@ function formatCastTarget(target: any): string {
   if (!entry) return '';
   const dataType = String(entry.dataType ?? '');
   const params = [entry.length, entry.scale].filter((v) => v !== undefined && v !== null);
-  return params.length > 0 ? `${dataType}(${params.join(',')})` : dataType;
+  return (params.length > 0 ? `${dataType}(${params.join(',')})` : dataType) + formatCastCharset(entry.suffix);
 }
 
 /**
@@ -459,7 +467,10 @@ function exprToTextCore(node: any): ExprText {
       if (placeholder !== undefined && extractFunctionArgs(node).length === 0) return plainExpr(placeholder);
       // `db.f(x)` の db はデータベース名で、表の参照ではない
       const fnName = resolveFunctionName(node.name);
-      const args = formatFunctionArgs(extractFunctionArgs(node), fnName);
+      const written = extractFunctionArgs(node);
+      // SQL パーサーは ST_COLLECT を集約関数として読まないので、`ST_COLLECT(DISTINCT(a))` にして読んだものをここで戻す
+      const isDistinct = fnName === 'ST_COLLECT' && written[0]?.type === 'function' && resolveFunctionName(written[0].name) === 'DISTINCT';
+      const args = isDistinct ? x`DISTINCT ${formatFunctionArgs(extractFunctionArgs(written[0]))}` : formatFunctionArgs(written, fnName);
       // `a > ALL (SELECT …)` や `EXISTS (SELECT …)`。サブクエリの要約は括弧付きなので、関数の括弧を重ねない
       if (/^(?:ALL|ANY|SOME|EXISTS)$/.test(fnName) && /^\(SELECT .*\)$/.test(args.text)) return x`${fnName} ${args}`;
       // `(NOT (a)) = b` の括弧。落とすと `NOT(a) = b` になり、MySQL では NOT (a = b) と読む形に見える
@@ -507,6 +518,9 @@ function exprToTextCore(node: any): ExprText {
     case 'datatype':
       // `CONVERT(a, CHAR(3))` の変換先の型。素通しすると AST の JSON が表示に出る
       return plainExpr(formatCastTarget(node));
+    case 'call_with_tail':
+      // CAST(a AS NCHAR(3))・CHAR(65 USING ascii) など、引数の後ろに語の付く呼び出し（expression-rewrites.ts）
+      return x`${node.name}(${joinExpr(node.args.map(exprToText), ', ')}${node.tail})`;
     case 'json_table':
       // 14.17.6 JSON Table Functions。パスと COLUMNS は、書いたとおりに出す（expression-rewrites.ts）
       return x`JSON_TABLE(${exprToText(node.expr)}${node.tail})`;
@@ -1354,6 +1368,24 @@ class UnsupportedRewrite extends Error {
   }
 }
 
+/** 前処理で空白にした INTERSECT ALL・EXCEPT ALL の ALL を、構文木の演算子に戻す。allStarts は演算子の始まり */
+function restoreSetOperatorAll(ast: any, sql: string, allStarts: readonly number[]): void {
+  if (allStarts.length === 0) return;
+  const all = new Set(allStarts);
+  const masked = maskNonCode(sql);
+  const seen = new WeakSet<object>();
+  const visit = (value: any): void => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    const nextStart = value._next?.loc?.start.offset;
+    // 次の SELECT の前には、演算子と、SELECT を囲む括弧だけがある
+    const before = nextStart === undefined ? null : /(?:INTERSECT|EXCEPT)[\s(]*$/i.exec(masked.slice(0, nextStart));
+    if (before && all.has(before.index)) value.set_op = `${value.set_op} all`;
+    Object.values(value).forEach(visit);
+  };
+  visit(ast);
+}
+
 /** 前処理した SQL を読み、書き換えたものを元に戻す */
 function readAst(sql: string, rewrites: readonly ExpressionRewrite[] = []): any {
   const ast = parser.astify(sql, { database: 'MySQL', parseOptions: { includeLocations: true } });
@@ -1384,7 +1416,9 @@ function preprocessAndRead(
   const read = (used: readonly ExpressionRewrite[]) => {
     const prepared = preprocessSqlForParser(sql, joinGroups, used);
     onRead(prepared.processedToOriginal);
-    return { prepared, ast: readAst(prepared.sql, used) };
+    const ast = readAst(prepared.sql, used);
+    restoreSetOperatorAll(ast, prepared.sql, prepared.setAllStarts);
+    return { prepared, ast };
   };
   if (rewrites.length === 0) return read([]);
   let misread: { prepared: PreprocessResult; ast: any } | null = null;
@@ -2671,22 +2705,6 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       return { success: false, error: { message: cause.message, detail: message, position: cause.span.start, span: cause.span } };
     }
     if (grammar.status === 'invalid') return grammarErrorResult(sql, grammar.error, message);
-    // SQL パーサーは INTERSECT ALL と EXCEPT ALL（重複を残す集合演算）を読めず、ALL の位置でエラーにする。
-    // 「「ALL」で構文を解釈できません」では原因が分からないので、演算子ごと示して対応していないと書く
-    const setAll = /\b(INTERSECT|EXCEPT)\s+$/i.exec(maskNonCode(sql).slice(0, rawSpan.start));
-    if (setAll && /^ALL\b/i.test(sql.slice(rawSpan.start))) {
-      const operatorSpan = { start: setAll.index, end: rawSpan.start + 'ALL'.length };
-      const at = lineColumnAt(sql, operatorSpan.start);
-      return {
-        success: false,
-        error: {
-          message: `${at.line} 行 ${at.column} 列の「${setAll[1]!.toUpperCase()} ALL」（重複を残す集合演算）には対応していません`,
-          detail: message,
-          position: operatorSpan.start,
-          span: operatorSpan,
-        },
-      };
-    }
     // SQL パーサーは、式の中のサブクエリ（IN・比較の右辺・SELECT 列など）で、括弧で囲んだ SELECT を
     // 集合演算でつなぐ形（IN ((SELECT …) UNION (SELECT …))）を読めず、集合演算の語の位置でエラーにする。
     // 外しても結果の変わらない括弧は前処理で外すので、ここに来るのは ORDER BY や LIMIT のある SELECT を囲んだ形。
@@ -3037,7 +3055,8 @@ const NESTED_SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
  * npm run check:mysql が、構文の見本（fixtures/syntax-samples.ts）を本物の MySQL とこのツールの両方に通して見つけたもの
  */
 const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hint?: string }> = [
-  // 15.2.19 VALUES Statement
+  // 15.2.19 VALUES Statement。行どうしをつなぐ UNION ALL を括弧で囲むので、括弧を外すと結果が変わる集合演算の中では読めない
+  { pattern: /\bVALUES\s+ROW\s*\((?:[^()]|\([^()]*\))*\)(?:\s*,\s*ROW\s*\((?:[^()]|\([^()]*\))*\))+/giu, label: 'この集合演算の中の、2 行以上の VALUES 文' },
   { pattern: /\bVALUES\s+ROW\b/giu, label: 'VALUES 文（VALUES ROW(…)）' },
   // 14.4.1 Operator Precedence: 比較や計算の右側の NOT（a = NOT b）は、既定の MySQL では構文エラーだが、sql_mode に
   // HIGH_NOT_PRECEDENCE を入れると書ける（NOT が ! と同じく強く結び付く。MySQL 8.4 で確かめた）。SQL パーサーは括弧の無い NOT を読めない
@@ -3048,8 +3067,6 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   },
   // OR と || は同じ（PIPES_AS_CONCAT が無いとき）。書ける位置は && と同じ
   { pattern: /\|\|/gu, label: 'この位置の「||」', hint: 'OR と書くと解析できます（文字列を連結するなら CONCAT() で書きます）' },
-  // 14.8 String Functions: CHAR(N, … [USING charset_name])
-  { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット) の書き方' },
 ];
 
 /**

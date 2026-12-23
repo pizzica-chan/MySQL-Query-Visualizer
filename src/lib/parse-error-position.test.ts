@@ -91,16 +91,16 @@ describe('構文エラーの文', () => {
   });
 
   it('読める形に書き換えた所ではなく、まだ読めない所を示す', () => {
-    const sql = "SELECT t.a FROM t\nWHERE t.a <=> NULL AND t.b = 'x' 'y' AND t.c = CHAR(65 USING ascii)";
+    const sql = "SELECT t.a FROM t\nWHERE t.a <=> NULL AND t.b = 'x' 'y' AND t.c = @'x'";
     const error = errorOf(sql);
-    expect(error.message).toBe('2 行 48 列: CHAR(… USING 文字セット) の書き方には対応していません');
-    expect(sql.slice(error.span!.start, error.span!.end)).toBe('CHAR(65 USING');
+    expect(error.message).toBe('2 行 49 列の「\'」のあたりの書き方には対応していません（MySQL の構文には合っています）');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe("'");
   });
 
   it.each([
-    ['SELECT a FROM t EXCEPT ALL SELECT a FROM u', '1 行 17 列の「EXCEPT ALL」（重複を残す集合演算）には対応していません', 'EXCEPT ALL'],
-    ['SELECT a FROM t\nintersect  all SELECT a FROM u', '2 行 1 列の「INTERSECT ALL」（重複を残す集合演算）には対応していません', 'intersect  all'],
-  ])('SQL パーサーが読めない %s は、集合演算ごと示して対応していないと書く', (sql, expected, spanText) => {
+    ['SELECT a FROM t EXCEPT\nVALUES ROW(1), ROW(2)', '2 行 1 列: この集合演算の中の、2 行以上の VALUES 文には対応していません', 'VALUES ROW(1), ROW(2)'],
+    ["VALUES ROW((1), 'a)'), ROW(2, 3) INTERSECT SELECT a, b FROM u", '1 行 1 列: この集合演算の中の、2 行以上の VALUES 文には対応していません', "VALUES ROW((1), 'a)'), ROW(2, 3)"],
+  ])('SQL パーサーが読めない %s は、VALUES 文を示して対応していないと書く', (sql, expected, spanText) => {
     const error = errorOf(sql);
     expect(error.message).toBe(expected);
     expect(sql.slice(error.span!.start, error.span!.end)).toBe(spanText);

@@ -62,6 +62,11 @@ export type ExpressionRewrite =
   | { kind: 'text'; start: number; end: number; text: string }
   /** JSON_TABLE を、それを 1 列だけ持つ派生テーブルにする。tail は、1 つ目の引数の後ろに書いたもの */
   | { kind: 'jsonTable'; start: number; end: number; argument: SourceSpan; tail: string }
+  /**
+   * 引数の後ろに語の付く呼び出し（`CAST(a AS NCHAR(3))`・`CHAR(65 USING ascii)`・`JSON_VALUE(c, '$.a' RETURNING SIGNED)`）を、
+   * 仮の関数の呼び出しにする。tail は引数の後ろに書いたもの（キーワードは大文字にする）
+   */
+  | { kind: 'call'; start: number; end: number; name: string; argument: SourceSpan; tail: string }
   /** 派生テーブルの列の別名（`(SELECT …) AS d (x, y)`）。start・end は表の別名 */
   | { kind: 'columns'; start: number; end: number; alias: string; list: SourceSpan; names: string[] };
 
@@ -287,6 +292,10 @@ const SELECT_OPTIONS = new Set([
   'ALL', 'DISTINCT', 'DISTINCTROW', 'HIGH_PRIORITY', 'STRAIGHT_JOIN', 'SQL_SMALL_RESULT', 'SQL_BIG_RESULT',
   'SQL_BUFFER_RESULT', 'SQL_NO_CACHE', 'SQL_CALC_FOUND_ROWS',
 ]);
+/** SQL パーサーが読める CAST・CONVERT の型（引数の後ろの、tailText の形） */
+const READABLE_CAST_TYPE_RE =
+  /^(?: AS|,) (?:(?:SIGNED|UNSIGNED)(?: INT| INTEGER)?|(?:CHAR|CHARACTER|BINARY|TIME|DATETIME|FLOAT)(?:\(\d+\))?|DATE|YEAR|JSON|DOUBLE(?: PRECISION)?|(?:DECIMAL|DEC)(?:\(\d+(?:,\d+)?\))?)$/;
+
 const SET_OPERATORS = new Set(['UNION', 'INTERSECT', 'EXCEPT']);
 
 /** 式だけを引数に取り、引数の数が構文で決まっている関数（[最小, 最大]） */
@@ -305,7 +314,7 @@ const FIXED_ARITY_FUNCTIONS: ReadonlyMap<string, readonly [number, number]> = ne
 /** 引数が 1 つの集約関数。値は DISTINCT を書けるか（14.19.1 Aggregate Function Descriptions） */
 const SINGLE_ARGUMENT_AGGREGATES: ReadonlyMap<string, boolean> = new Map([
   ['SUM', true], ['AVG', true], ['MIN', true], ['MAX', true],
-  ['BIT_AND', false], ['BIT_OR', false], ['BIT_XOR', false], ['JSON_ARRAYAGG', false],
+  ['ST_COLLECT', true], ['BIT_AND', false], ['BIT_OR', false], ['BIT_XOR', false], ['JSON_ARRAYAGG', false],
   ['STD', false], ['STDDEV', false], ['STDDEV_POP', false], ['STDDEV_SAMP', false],
   ['VARIANCE', false], ['VAR_POP', false], ['VAR_SAMP', false],
 ]);
@@ -454,6 +463,18 @@ class Checker {
     this.pos += 1;
   }
 
+  /** 符号を付けてもよい値（構文の signed_literal）。NULL・列・式は書けない */
+  private signedLiteral(): void {
+    if (this.acceptPunct('-') || this.acceptPunct('+')) {
+      if (this.peek()?.kind !== 'number') this.fail();
+    }
+    const token = this.peek();
+    const isTyped = token?.kind === 'word' && this.peek(1)?.kind === 'string';
+    if (!token || (token.kind === 'word' && token.upper !== 'TRUE' && token.upper !== 'FALSE' && !isTyped)) this.fail();
+    if (!['word', 'string', 'number', 'hex', 'bit'].includes(token!.kind)) this.fail();
+    this.primary();
+  }
+
   private integer(): boolean {
     const token = this.peek();
     if (token?.kind !== 'number' || !/^\d+$/.test(token.text)) return false;
@@ -543,6 +564,36 @@ class Checker {
       at: { start: this.tokens[operatorStart]!.start, end: this.tokens[operatorEnd - 1]!.end },
       operator,
     });
+  }
+
+  /**
+   * start の関数の呼び出しの、argumentEnd から閉じ括弧までに書いた語を取り除いて、表示に戻す。
+   * rewriteCount は引数を読み終えたときの書き換えの数（取り除く所の中の書き換えは要らなくなる）
+   */
+  private rewriteCall(name: string, start: number, argumentEnd: number, rewriteCount: number): void {
+    this.rewrites.length = rewriteCount;
+    this.rewrites.push({
+      kind: 'call',
+      start: this.tokens[start]!.start,
+      end: this.tokens[this.pos - 1]!.end,
+      name,
+      argument: { start: this.tokens[start + 2]!.start, end: this.tokens[argumentEnd - 1]!.end },
+      tail: this.tailText(argumentEnd, this.pos - 1),
+    });
+  }
+
+  private tailText(start: number, end: number): string {
+    let written = '';
+    let depth = 0;
+    for (const { kind, text, upper } of this.tokens.slice(start, end)) {
+      const attached = /[(-]$/.test(written) || (depth > 0 && written.endsWith(',')) || text === '(' || text === ')' || text === ',';
+      written += (attached ? '' : ' ') + (kind === 'word' ? upper : text);
+      if (text === '(') depth += 1;
+      if (text === ')') depth -= 1;
+    }
+    return written
+      .replace(/ CHARSET\b| CHAR SET\b/g, ' CHARACTER SET')
+      .replace(/(?<= CHARACTER SET )(['"])(\w+)\1/g, (_, _quote, name: string) => name.toUpperCase());
   }
 
   private rewriteText(start: number, end: number, text: string): void {
@@ -798,7 +849,11 @@ class Checker {
   private queryExpressionBody(top: boolean, blocks: Block[]): QueryShape {
     const start = this.pos;
     let shape = this.queryPrimary(top, blocks);
-    const rows = this.isValues(start) ? this.valuesRewrites : [];
+    const values: { start: number; end: number; rewrites: ExpressionRewrite[] }[] = [];
+    const collectValues = (from: number) => {
+      if (this.isValues(from)) values.push({ start: from, end: this.pos, rewrites: this.valuesRewrites });
+    };
+    collectValues(start);
     let combined = false;
     while (this.acceptOneOf(SET_OPERATORS)) {
       if (this.seenInto) this.fail('INTO は集合演算の最後の SELECT にだけ書けます');
@@ -806,6 +861,7 @@ class Checker {
       if (!this.acceptWord('ALL')) this.acceptDistinct();
       const start = this.pos;
       const next = this.queryPrimary(top, blocks);
+      collectValues(start);
       if (differs(shape, next)) {
         this.problem(
           start,
@@ -821,8 +877,12 @@ class Checker {
       };
       combined = true;
     }
-    // 前後に集合演算があると、行どうしをつなぐ UNION ALL との順が変わるので、VALUES だけのときに限る
-    if (!combined) this.rewrites.push(...rows);
+    for (const { start: from, end, rewrites } of values) {
+      if (rewrites.length === 0) continue;
+      this.rewrites.push(...rewrites);
+      // 行どうしをつなぐ UNION ALL を先に求める。括弧は、外しても結果が変わらないときに前処理が外す
+      if (combined) this.group(from, end);
+    }
     if (!combined && shape.closed === 'set') shape = { ...shape, closed: 'wrapped' };
     if (combined) {
       blocks.forEach((block) => this.checkWindows(block));
@@ -1289,7 +1349,7 @@ class Checker {
       this.expectWord('PATH');
       this.stringLiteral();
       while (this.isWord('ERROR') || this.isWord('NULL') || this.isWord('DEFAULT')) {
-        if (this.acceptWord('DEFAULT')) this.simpleExpression();
+        if (this.acceptWord('DEFAULT')) this.signedLiteral();
         else this.pos += 1;
         this.expectWord('ON');
         if (!this.acceptWord('EMPTY')) this.expectWord('ERROR');
@@ -1983,7 +2043,7 @@ class Checker {
     const distinctAllowed = SINGLE_ARGUMENT_AGGREGATES.get(name);
     if (distinctAllowed !== undefined) {
       const distinct = this.isWord('DISTINCT', 1) || this.isWord('DISTINCTROW', 1);
-      this.aggregate(name, distinct && name !== 'MIN' && name !== 'MAX' ? `${name}(DISTINCT …)` : null, () => {
+      this.aggregate(name, distinct && !['MIN', 'MAX', 'ST_COLLECT'].includes(name) ? `${name}(DISTINCT …)` : null, () => {
         if (distinct) {
           if (!distinctAllowed) this.fail(`${name} の中には DISTINCT を書けません`);
           this.pos += 1;
@@ -2052,32 +2112,51 @@ class Checker {
         this.expectPunct(',');
         this.simpleExpression();
         this.expectPunct(')');
-        if (this.acceptWord('FROM') && !this.acceptWord('FIRST')) {
-          this.expectWord('LAST');
-          this.unsupported('FROM LAST', this.pos - 2);
+        if (this.acceptWord('FROM')) {
+          if (this.acceptWord('FIRST')) {
+            // FROM FIRST は書かないときと同じ（14.20.1）
+            this.rewriteText(this.pos - 2, this.pos, ' ');
+          } else {
+            this.expectWord('LAST');
+            this.unsupported('FROM LAST', this.pos - 2);
+          }
         }
         this.nullTreatment();
         this.over(name, start);
         return;
       case 'CAST':
-        this.cast();
+        this.cast(start);
         return;
-      case 'CONVERT':
+      case 'CONVERT': {
         this.expectPunct('(');
-        this.scalar();
-        if (this.acceptWord('USING')) {
+        this.groupedScalar();
+        const argumentEnd = this.pos;
+        const rewriteCount = this.rewrites.length;
+        const using = this.acceptWord('USING');
+        if (using) {
           this.charsetName();
         } else {
           this.expectPunct(',');
           this.castType();
         }
         this.expectPunct(')');
+        // SQL パーサーは、CONVERT の 1 つ目の引数に括弧の無い計算や比較を書くと読めないことがある
+        if (!using) this.rewriteCall(name, start, argumentEnd, rewriteCount);
         return;
-      case 'CHAR':
+      }
+      case 'CHAR': {
         this.expectPunct('(');
-        this.commaSeparated(() => this.scalar());
-        if (this.acceptWord('USING')) this.charsetName();
+        this.commaSeparated(() => this.groupedScalar());
+        const argumentEnd = this.pos;
+        const rewriteCount = this.rewrites.length;
+        const using = this.acceptWord('USING');
+        if (using) this.charsetName();
         this.expectPunct(')');
+        if (using) this.rewriteCall(name, start, argumentEnd, rewriteCount);
+        return;
+      }
+      case 'JSON_VALUE':
+        this.jsonValue(start);
         return;
       case 'DEFAULT':
       case 'VALUES':
@@ -2150,7 +2229,7 @@ class Checker {
         this.expectPunct(')');
         return;
       case 'WEIGHT_STRING':
-        this.weightString();
+        this.weightString(start);
         return;
       case 'CURDATE':
         this.expectPunct('(');
@@ -2249,28 +2328,64 @@ class Checker {
     this.expectPunct(')');
   }
 
-  private weightString(): void {
+  private weightString(start: number): void {
     this.expectPunct('(');
-    this.scalar();
+    this.groupedScalar();
+    const argumentEnd = this.pos;
+    const rewriteCount = this.rewrites.length;
     if (this.acceptWord('AS')) {
       if (!this.acceptWord('CHAR') && !this.acceptWord('CHARACTER')) this.expectWord('BINARY');
       this.expectPunct('(');
       if (!this.integer()) this.fail();
       this.expectPunct(')');
-    } else {
-      while (this.acceptPunct(',')) if (!this.integer()) this.fail();
+      this.expectPunct(')');
+      this.rewriteCall('WEIGHT_STRING', start, argumentEnd, rewriteCount);
+      return;
     }
+    while (this.acceptPunct(',')) if (!this.integer()) this.fail();
     this.expectPunct(')');
   }
 
-  private charsetName(): void {
-    if (this.peek()?.kind === 'string') this.pos += 1;
-    else if (!this.acceptWord('BINARY')) this.ident();
-  }
-
-  private cast(): void {
+  /**
+   * 14.17.3: JSON_VALUE(json_doc, path [RETURNING type] [on_empty] [on_error])。
+   * パスに書けるのは文字列だけで、ON EMPTY は ON ERROR より前に書く（MySQL 8.4 で確かめた）
+   */
+  private jsonValue(start: number): void {
     this.expectPunct('(');
     this.groupedScalar();
+    this.expectPunct(',', 'JSON_VALUE には、JSON とパスが要ります');
+    this.stringLiteral("JSON_VALUE の 2 つ目の引数はパスの文字列です。例: JSON_VALUE(c, '$.a')");
+    const argumentEnd = this.pos;
+    const rewriteCount = this.rewrites.length;
+    if (this.acceptWord('RETURNING')) this.castType(false);
+    for (const when of ['EMPTY', 'ERROR']) {
+      const responses = ['ERROR', 'NULL', 'DEFAULT'];
+      this.attempt(() => {
+        const response = this.peek()?.upper ?? '';
+        if (!this.acceptOneOf(new Set(responses))) this.fail();
+        if (response === 'DEFAULT') this.signedLiteral();
+        this.expectWord('ON');
+        this.expectWord(when);
+      });
+    }
+    this.expectPunct(')');
+    if (this.pos - 1 > argumentEnd) this.rewriteCall('JSON_VALUE', start, argumentEnd, rewriteCount);
+  }
+
+  private charsetName(): void {
+    const token = this.peek();
+    if (token?.kind === 'string') {
+      // SQL パーサーは引用符で囲んだ文字セット名（USING 'utf8mb4'）を読めない
+      this.rewriteText(this.pos, this.pos + 1, token.text.slice(1, -1));
+      this.pos += 1;
+    } else if (!this.acceptWord('BINARY')) this.ident();
+  }
+
+  private cast(start: number): void {
+    this.expectPunct('(');
+    this.groupedScalar();
+    const argumentEnd = this.pos;
+    const rewriteCount = this.rewrites.length;
     if (this.acceptWord('AT')) {
       if (!this.acceptWord('LOCAL')) {
         this.expectWord('TIME');
@@ -2282,10 +2397,11 @@ class Checker {
     this.expectWord('AS', '型は「AS 型」と書きます。例: CAST(a AS SIGNED)');
     this.castType();
     this.expectPunct(')');
+    if (!READABLE_CAST_TYPE_RE.test(this.tailText(argumentEnd, this.pos - 1))) this.rewriteCall('CAST', start, argumentEnd, rewriteCount);
   }
 
   /** 14.10 Cast Functions and Operators に並ぶ型だけを書ける */
-  private castType(): void {
+  private castType(arrayAllowed = true): void {
     const type = this.peek()?.upper ?? '';
     const length = (parts: number) => {
       if (!this.acceptPunct('(')) return;
@@ -2338,7 +2454,7 @@ class Checker {
           this.fail('CAST と CONVERT に書ける型は SIGNED・UNSIGNED・CHAR・BINARY・DATE・DATETIME・TIME・YEAR・DECIMAL・FLOAT・DOUBLE・REAL・JSON などです', this.pos - 1);
         }
     }
-    this.acceptWord('ARRAY');
+    if (arrayAllowed) this.acceptWord('ARRAY');
   }
 
   private castCharset(): void {

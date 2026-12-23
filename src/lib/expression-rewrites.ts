@@ -21,7 +21,7 @@ export function shiftRewrite(rewrite: ExpressionRewrite, offset: number): Expres
   const shift = ({ start, end }: SourceSpan): SourceSpan => ({ start: start + offset, end: end + offset });
   const shifted = { ...rewrite, ...shift(rewrite) };
   if (shifted.kind === 'operator') return { ...shifted, at: shift(shifted.at) };
-  if (shifted.kind === 'jsonTable') return { ...shifted, argument: shift(shifted.argument) };
+  if (shifted.kind === 'jsonTable' || shifted.kind === 'call') return { ...shifted, argument: shift(shifted.argument) };
   if (shifted.kind === 'columns') return { ...shifted, list: shift(shifted.list) };
   return shifted;
 }
@@ -51,6 +51,12 @@ export function rewriteEdits(rewrites: readonly ExpressionRewrite[]): SqlEdit[] 
           { start: rewrite.argument.end, end, text: ')' },
         );
         insert(closes, end, ') ');
+        break;
+      case 'call':
+        others.push(
+          { start, end: rewrite.argument.start, text: `${operatorName(index)}(` },
+          { start: rewrite.argument.end, end, text: ')' },
+        );
         break;
       case 'group':
         insert(opens, start, '(');
@@ -98,6 +104,10 @@ export function restoreRewrites(ast: unknown, rewrites: readonly ExpressionRewri
     }
     if (rewrite?.kind === 'jsonTable') {
       Object.assign(node, { type: 'json_table', expr: args[0], tail: rewrite.tail, name: undefined, args: undefined });
+      return;
+    }
+    if (rewrite?.kind === 'call') {
+      Object.assign(node, { type: 'call_with_tail', name: rewrite.name, args, tail: rewrite.tail });
       return;
     }
     if (rewrite?.kind !== 'operator') return;

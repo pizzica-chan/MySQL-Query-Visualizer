@@ -82,7 +82,7 @@ export interface QueryEffect {
 
 /** 集約関数の呼び出し（MySQL 8.4 リファレンス 14.19.1） */
 const AGGREGATE_CALL_RE =
-  /(?<![\w$.`\u0080-\uFFFF])(?:COUNT|SUM|AVG|MIN|MAX|GROUP_CONCAT|BIT_AND|BIT_OR|BIT_XOR|STD|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|JSON_ARRAYAGG|JSON_OBJECTAGG)\s*\(/giu;
+  /(?<![\w$.`\u0080-\uFFFF])(?:COUNT|SUM|AVG|MIN|MAX|GROUP_CONCAT|BIT_AND|BIT_OR|BIT_XOR|STD|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|JSON_ARRAYAGG|JSON_OBJECTAGG|ST_COLLECT)\s*\(/giu;
 const COUNT_DISTINCT_PATTERN = /(?<![\w$.`\u0080-\uFFFF])COUNT\s*\(\s*DISTINCT\b/iu;
 
 /**
@@ -308,9 +308,9 @@ const SET_OPERATOR_NOTES: Record<string, string> = {
   'UNION ALL': 'UNION ALL — 前の結果に、この SELECT の結果をそのまま縦に連結（重複も残る）',
   UNION: 'UNION — 前の結果に、この SELECT の結果を縦に連結し、完全に同じ行は1行にまとめる',
   EXCEPT: 'EXCEPT — 前の結果から、この SELECT の結果にもある行を除く（残った行の重複は1行にまとめる）',
-  'EXCEPT ALL': 'EXCEPT ALL — 前の結果から、この SELECT の結果にもある行を除く（前の結果の重複は残す）',
+  'EXCEPT ALL': 'EXCEPT ALL — 前の結果から、この SELECT の結果にもある行を 1 行につき 1 行ずつ除く（同じ行が前に 3 行、この SELECT に 1 行あれば、2 行残る）',
   INTERSECT: 'INTERSECT — 前の結果とこの SELECT の結果の両方にある行だけを残す（重複は1行にまとめる）',
-  'INTERSECT ALL': 'INTERSECT ALL — 前の結果とこの SELECT の結果の両方にある行だけを残す（重複も残す）',
+  'INTERSECT ALL': 'INTERSECT ALL — 前の結果とこの SELECT の結果の両方にある行だけを残す（同じ行は、前とこの SELECT のうち少ないほうの行数だけ残る）',
 };
 
 const JOIN_SCOPE: Record<string, (left: string, right: string, condition: string) => string> = {
