@@ -12,6 +12,7 @@ import {
   readQuotedStringEnd,
   type CodeRegion,
 } from './sql-lex';
+import type { JoinGroup } from './query-grammar';
 import type { ConditionNode, ParsedQuery, SourceSpan, SqlFragment } from './types';
 
 export type { CodeRegion };
@@ -1109,8 +1110,36 @@ function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
   return schemas;
 }
 
-export function preprocessSqlForParser(sql: string): PreprocessResult {
+/** 結合のまとまりを読み替えた派生テーブルの別名。画面には出さない（parser.ts が結合のまとまりとして読む） */
+export const JOIN_GROUP_ALIAS_RE = /^__join_group_\d+__$/;
+
+/**
+ * 結合の右側に書いた結合のまとまり（`a LEFT JOIN (b JOIN c ON …) ON …`）を、派生テーブル `(SELECT * FROM b JOIN c ON …)` に
+ * 読み替える。SQL パーサーは、括弧の中がさらに括弧で始まる形や、カンマや NATURAL JOIN と組み合わせた形を読めない。
+ * まとまりの結合を先に求めるので、結合の相手としては派生テーブルと同じ。無くても意味の変わらない括弧は空白にする
+ */
+function rewriteJoinGroups(state: ProcessState, groups: readonly JoinGroup[]): void {
+  const edits = groups.flatMap(({ open, close, redundant, commas }, index) =>
+    redundant
+      ? [
+          { ...open, text: ' '.repeat(open.end - open.start) },
+          { ...close, text: ' '.repeat(close.end - close.start) },
+          // 後ろに結合が続くと、カンマは JOIN より弱く結び付く（MySQL 8.4 Reference Manual「JOIN Clause」）
+          ...commas.map((at) => ({ start: at, end: at + 1, text: ' JOIN ' })),
+        ]
+      : [
+          { ...open, text: '(SELECT * FROM ' },
+          { ...close, text: `) AS __join_group_${index}__ ` },
+        ],
+  );
+  // 後ろから書き換える。同じ位置に差し込むときは、中身の長い書き換えを先にして、差し込む文字列を前に置く
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  for (const { start, end, text } of edits) spliceProcessed(state, start, end, text);
+}
+
+export function preprocessSqlForParser(sql: string, joinGroups: readonly JoinGroup[] = []): PreprocessResult {
   const state = initState(sql);
+  rewriteJoinGroups(state, joinGroups);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
   const intoClause = stripIntoClause(state);
   const lockingClauses = stripLockingClauses(state);

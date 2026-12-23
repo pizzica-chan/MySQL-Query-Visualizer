@@ -1,5 +1,6 @@
 import type { ConditionNode, JoinEdge, JoinType, ParsedQuery, TableRef } from './types';
 import { NO_JOIN_CONDITION, joinConditionDisplayText } from './join-condition';
+import { tableNamesOf } from './join-group';
 import { exprForText, type ExprText } from './expr-text';
 import { findQualifierReferences, maskLiteralsAndComments, readBalancedParenEnd } from './sql-lex';
 
@@ -44,13 +45,15 @@ const NON_NULL_AGGREGATE_CALL_RE = /\b(?:count|bit_and|bit_or|bit_xor|json_array
 const NON_NULL_PROPAGATING_OPERATORS = new Set(['<=>', '||', '&&', 'OR', 'AND', 'XOR']);
 
 function tableIdentifiers(table: TableRef): string[] {
+  if (table.joinGroupNames) return tableNamesOf(table);
   const ids = [table.alias, table.table, table.displayName].filter(Boolean) as string[];
   return [...new Set(ids)];
 }
 
-/** SQL 本文でこのテーブル参照を指す名前。別名を付けたら別名でしか参照できない */
-function primaryIdentifier(table: TableRef): string | undefined {
-  return table.alias || table.table || table.displayName || undefined;
+/** SQL 本文でこのテーブル参照を指す名前。別名を付けたら別名でしか参照できない。結合のまとまりは、中の表の数だけある */
+function primaryIdentifiers(table: TableRef): string[] {
+  const names = table.joinGroupNames ?? [table.alias || table.table || table.displayName];
+  return names.filter(Boolean).map((name) => name.toLowerCase());
 }
 
 /**
@@ -68,20 +71,20 @@ function tableReferenceIdentifiers(table: TableRef, allTables: TableRef[]): stri
   const secondaryCounts = new Map<string, number>();
 
   for (const other of allTables) {
-    const primary = primaryIdentifier(other)?.toLowerCase();
-    if (primary) primaryCounts.set(primary, (primaryCounts.get(primary) ?? 0) + 1);
+    const primaries = primaryIdentifiers(other);
+    for (const primary of primaries) primaryCounts.set(primary, (primaryCounts.get(primary) ?? 0) + 1);
     for (const id of tableIdentifiers(other)) {
       const key = id.toLowerCase();
-      if (key === primary) continue;
+      if (primaries.includes(key)) continue;
       secondaryCounts.set(key, (secondaryCounts.get(key) ?? 0) + 1);
     }
   }
 
-  const own = primaryIdentifier(table)?.toLowerCase();
+  const own = primaryIdentifiers(table);
   return tableIdentifiers(table).filter((id) => {
     const key = id.toLowerCase();
     // 主名は、他の参照と重複していなければそのインスタンスを一意に指す
-    if (key === own) return (primaryCounts.get(key) ?? 0) === 1;
+    if (own.includes(key)) return (primaryCounts.get(key) ?? 0) === 1;
     // 副次名は、他の参照の主名・副次名と衝突したら誰を指すか決められない
     if ((primaryCounts.get(key) ?? 0) > 0) return false;
     return (secondaryCounts.get(key) ?? 0) === 1;
@@ -173,6 +176,7 @@ function tableDisplayLabel(table: TableRef): string {
   if (table.cteName) {
     return table.alias && table.alias !== table.cteName ? `${table.cteName}（CTE、${table.alias}）` : `${table.cteName}（CTE）`;
   }
+  if (table.joinGroupNames) return table.displayName;
   if (table.isDerived) {
     if (/派生テーブル/.test(table.displayName)) return table.displayName;
     return `${table.displayName}（派生テーブル）`;

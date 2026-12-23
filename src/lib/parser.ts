@@ -17,7 +17,8 @@ import {
 } from './expr-text';
 import { lexDdl } from './ddl-lexer';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
-import { checkQueryGrammar, type QueryGrammarError, type QueryGrammarResult } from './query-grammar';
+import { joinGroupLabel } from './join-group';
+import { checkQueryGrammar, type JoinGroup, type QueryGrammarError, type QueryGrammarResult } from './query-grammar';
 import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
 import {
   findMisboundLogicalOperator,
@@ -33,6 +34,7 @@ import {
   readBalancedParenEnd,
 } from './sql-lex';
 import {
+  JOIN_GROUP_ALIAS_RE,
   maskNonCode,
   preprocessSqlForParser,
   remapParsedQuerySpans,
@@ -1325,8 +1327,24 @@ function derivedTableSourceSpan(inner: SourceSpan | undefined, alias: string | u
   return { start: open, end: pos + name.length };
 }
 
+/**
+ * UPDATE と DELETE では SET の列や削除する表がまとまりの中の表を指すことがある。まとまりを 1 つの表として読むと、
+ * 更新・削除する表を取り違えるので、結合の右側に書いたまとまりには対応しない
+ */
+function rejectJoinGroups(tables: TableRef[], statement: 'UPDATE' | 'DELETE'): void {
+  if (!tables.some((table) => table.joinGroupNames)) return;
+  throw new Error(
+    `${statement} で、結合の右側を括弧でまとめる書き方（例: a LEFT JOIN (b JOIN c ON …) ON …）には対応していません`,
+  );
+}
+
 const PARENTHESIZED_JOIN_MESSAGE =
   '括弧でまとめた JOIN（例: a LEFT JOIN (b JOIN c ON …) ON …）には対応していません';
+
+function shiftJoinGroup(group: JoinGroup, offset: number): JoinGroup {
+  const shift = ({ start, end }: SourceSpan) => ({ start: start + offset, end: end + offset });
+  return { ...group, open: shift(group.open), close: shift(group.close), commas: group.commas.map((at) => at + offset) };
+}
 
 function buildTableRef(entry: any, index: number): TableRef {
   const sourceSpan = toSourceSpan(entry.loc);
@@ -1345,6 +1363,19 @@ function buildTableRef(entry: any, index: number): TableRef {
     const alias = givenAlias;
     const derivedQuery = buildNestedSelect(entry.expr.ast);
     const span = toSourceSpan(entry.expr?.loc) ?? derivedQuery.sourceSpan;
+    if (JOIN_GROUP_ALIAS_RE.test(givenAlias)) {
+      const label = joinGroupLabel(derivedQuery, (table) => table.alias ?? formatTableName(table.schema, table.table));
+      const groupSpan = sourceSpan ?? derivedTableSourceSpan(span, givenAlias);
+      return {
+        id: nextId('tbl'),
+        table: label,
+        displayName: label,
+        isDerived: true,
+        joinGroupNames: derivedQuery.tables.flatMap((table) => table.joinGroupNames ?? [table.alias ?? table.table]),
+        derivedQuery: { ...derivedQuery, sourceSpan: groupSpan },
+        sourceSpan: groupSpan,
+      };
+    }
     return {
       id: nextId('tbl'),
       table: alias,
@@ -1764,6 +1795,7 @@ function parseUpdateAst(ast: any, rawSql: string): ParsedQuery {
 
 function parseUpdateAstCore(ast: any, rawSql: string): ParsedQuery {
   const { tables, joins } = parseFromClause(ast.table);
+  rejectJoinGroups(tables, 'UPDATE');
 
   let where = parseConditionTree(ast.where);
   if (where) where = enrichConditionTree(where);
@@ -1962,6 +1994,7 @@ function parseDeleteAst(ast: any, rawSql: string): ParsedQuery {
 
 function parseDeleteAstCore(ast: any, rawSql: string): ParsedQuery {
   const { tables, joins } = parseFromClause(ast.from);
+  rejectJoinGroups(tables, 'DELETE');
 
   let where = parseConditionTree(ast.where);
   if (where) where = enrichConditionTree(where);
@@ -2396,7 +2429,10 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
       setColumnSchemas,
-    } = preprocessSqlForParser(trimmed);
+    } = preprocessSqlForParser(
+      trimmed,
+      grammar.status === 'valid' ? grammar.joinGroups.map((group) => shiftJoinGroup(group, -leadingTrim)) : [],
+    );
     processedToInputForError = processedToOriginal.map(toInputOffset);
     renamedFunctions = renamed;
     literalPlaceholders = placeholders;

@@ -39,6 +39,8 @@ const DROPPED_ON_PURPOSE: readonly RegExp[] = [
   /^\(SELECT .* ORDER BY .*\) ORDER BY /i,
   // 名前が合わない削除の対象は、どの表のことか決まらない（MySQL では ERROR 1109）
   new RegExp(`^DELETE .*\\b${NAME}\\.\\w+(?:\\.\\*)?(?:,.*)? FROM `, 'i'),
+  // ODBC の `{ OJ … }` の、波括弧の後ろの語。MySQL は意味を持たせずに読み飛ばす
+  new RegExp(`\\{ ${NAME} `, 'i'),
   // 重ねて書いた COLLATE は、最後のものだけが効く
   /COLLATE \S+ COLLATE /i,
 ];

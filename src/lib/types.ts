@@ -47,6 +47,11 @@ export interface TableRef {
    */
   cteName?: string;
   nestedCte?: boolean;
+  /**
+   * 結合の右側に書いた結合のまとまり（`a LEFT JOIN (b JOIN c ON …) ON …` の括弧の中）なら、その中の表を指す名前。
+   * isDerived と derivedQuery を持つが、派生テーブルと違い、外側の式から `b.x` のように中の表の名前で列を読む（join-group.ts）
+   */
+  joinGroupNames?: string[];
   /** FROM句の派生テーブル `(SELECT ...) AS t` */
   isDerived?: boolean;
   /** `LATERAL (SELECT …) t`。前の表の列を参照でき、前の表の行を処理するたびに作り直される */

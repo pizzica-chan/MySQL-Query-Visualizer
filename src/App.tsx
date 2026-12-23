@@ -37,6 +37,7 @@ import {
   parseMySqlQuery,
 } from './lib/parser';
 import { compareQueryResults } from './lib/query-result-diff';
+import { resolveJoinGroupAliases } from './lib/outer-reference-marks';
 import { collectDisplayedSubqueries } from './lib/displayed-subqueries';
 import type { SubqueryRef } from './lib/query-utils';
 import { canOfferLocalDownload, LOCAL_HTML_FILE_NAME } from './lib/local-html';
@@ -176,7 +177,11 @@ export default function App() {
   // どの実テーブルかはテーブルラベル（users（u1））が併記するので情報は失われない
   const displayQuery = useMemo(
     () =>
-      parsed ? applyAliasResolution(parsed, resolveAliases, { keepSelfJoinAliases: true }) : null,
+      parsed
+        ? applyAliasResolution(resolveAliases ? resolveJoinGroupAliases(parsed) : parsed, resolveAliases, {
+            keepSelfJoinAliases: true,
+          })
+        : null,
     [parsed, resolveAliases],
   );
 

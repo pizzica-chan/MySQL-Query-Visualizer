@@ -1170,11 +1170,11 @@ HAVING SUM(oi.qty) > 5`,
     expectSuccess: false,
   },
   {
-    name: '括弧でまとめた JOIN は未対応と伝える（table_1 という架空のテーブルにしない）',
+    name: 'UPDATE で結合の右側を括弧でまとめた JOIN は、更新する表を取り違えないよう未対応と伝える',
     category: 'error',
-    sql: 'SELECT a.id FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.id = b.aid',
+    sql: 'UPDATE a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.id = b.aid SET b.x = 1',
     expectSuccess: false,
-    errorContains: '括弧でまとめた JOIN',
+    errorContains: 'UPDATE で、結合の右側を括弧でまとめる書き方',
   },
   {
     name: 'WITH の付いた UNION で、LIMIT のあるブランチを括弧で囲むとブランチが消えるので、未対応と伝える',
@@ -1306,11 +1306,44 @@ HAVING SUM(oi.qty) > 5`,
     },
   },
   {
-    name: 'FROM 句全体を括弧で囲んだ JOIN も未対応と伝える',
-    category: 'error',
+    name: 'FROM 句全体を括弧で囲んだ JOIN は、括弧の無い JOIN と同じに読む',
+    category: 'regression',
     sql: 'SELECT a.id FROM (a JOIN b ON b.aid = a.id)',
-    expectSuccess: false,
-    errorContains: '括弧でまとめた JOIN',
+    expectSuccess: true,
+    assert: (q) => {
+      if (tableNames(q).join() !== 'a,b' || q.joins.length !== 1) throw new Error(`${tableNames(q).join()} ${q.joins.length}`);
+    },
+  },
+  {
+    name: '結合の右側を括弧でまとめた JOIN は、まとまりを 1 つの表として持つ',
+    category: 'regression',
+    sql: 'SELECT a.id, x.k FROM a LEFT JOIN (b x JOIN c ON x.id = c.bid) ON a.id = x.aid',
+    expectSuccess: true,
+    assert: (q) => {
+      const group = q.tables[1];
+      if (q.tables.length !== 2 || group?.displayName !== '(x JOIN c)') throw new Error(`tables: ${tableNames(q).join()}`);
+      if (group.joinGroupNames?.join() !== 'x,c') throw new Error(`names: ${group.joinGroupNames?.join()}`);
+      if (group.derivedQuery?.tables.map((t) => t.table).join() !== 'b,c') throw new Error('members');
+      if (joinTypes(q).join() !== 'LEFT JOIN' || joinTypes(group.derivedQuery).join() !== 'INNER JOIN') throw new Error('types');
+    },
+  },
+  {
+    name: '括弧を書かずに ON を続けた JOIN も、同じまとまりとして読む',
+    category: 'regression',
+    sql: 'SELECT a.id FROM a LEFT JOIN b JOIN c ON b.id = c.bid ON a.id = b.aid',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.tables[1]?.displayName !== '(b JOIN c)' || q.joins[0]?.condition !== 'a.id = b.aid') throw new Error(`${q.tables[1]?.displayName} ${q.joins[0]?.condition}`);
+    },
+  },
+  {
+    name: 'まとまりの中の左端の括弧とカンマ',
+    category: 'regression',
+    sql: 'SELECT a.id FROM ((a, b) JOIN c ON c.id = a.id) LEFT JOIN d ON d.id = b.id',
+    expectSuccess: true,
+    assert: (q) => {
+      if (tableNames(q).join() !== 'a,b,c,d' || joinTypes(q).join() !== 'INNER JOIN,INNER JOIN,LEFT JOIN') throw new Error(`${tableNames(q).join()} ${joinTypes(q).join()}`);
+    },
   },
 
   // --- 式の表示に出していなかった構文 ---

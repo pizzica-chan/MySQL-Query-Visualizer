@@ -9,6 +9,7 @@ import {
 import { NO_JOIN_CONDITION, NO_JOIN_CONDITION_LABEL } from './join-condition';
 import { joinTreeSignature, type JoinCondition, type JoinKind } from './join-tree';
 import { residualTokenDiff } from './residual-token-diff';
+import { tableNamesOf } from './join-group';
 import { buildVerificationSql } from './verification-sql';
 import { isWordChar, maskNonCode, readBacktickIdentifierEnd, readQuotedStringEnd } from './sql-lex';
 import type {
@@ -496,14 +497,7 @@ function buildTableNameMap(tables: TableRef[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const t of tables) {
     const key = tableLookupKey(t, selfJoined);
-    const names = [
-      t.alias,
-      t.table,
-      t.displayName,
-      t.schema ? `${t.schema}.${t.table}` : undefined,
-    ];
-    for (const name of names) {
-      if (!name) continue;
+    for (const name of tableNamesOf(t)) {
       map.set(normalizeExpr(name), key);
     }
   }
@@ -676,8 +670,7 @@ function buildQualifierIndex(query: ParsedQuery, idMap: Map<string, string>): Ma
   const index = new Map<string, Set<string>>();
   for (const t of query.tables) {
     const key = idMap.get(t.id) ?? t.id;
-    for (const name of [t.alias, t.table, t.displayName, t.schema ? `${t.schema}.${t.table}` : undefined]) {
-      if (!name) continue;
+    for (const name of tableNamesOf(t)) {
       const normalized = normalizeExpr(name);
       const keys = index.get(normalized) ?? new Set<string>();
       keys.add(key);

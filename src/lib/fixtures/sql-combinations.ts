@@ -45,6 +45,14 @@ export const INNER_FORMS: readonly InnerForm[] = [
     hasTail: false,
     singleColumn: true,
   },
+  {
+    name: '右側を括弧でまとめた JOIN を含む SELECT',
+    sql: 'SELECT t1.a FROM t1 LEFT JOIN (t2 JOIN t3 ON t3.id = t2.id) ON t2.id = t1.id',
+    tables: ['t1', 't2', 't3'],
+    setOperation: false,
+    hasTail: false,
+    singleColumn: true,
+  },
   { name: 'UNION', sql: 'SELECT a FROM t1 UNION SELECT b FROM t2', tables: ['t1', 't2'], setOperation: true, hasTail: false, singleColumn: true },
   {
     name: 'UNION ALL の 3 本',
@@ -122,6 +130,7 @@ export const POSITIONS: readonly Position[] = [
   { name: 'FROM の派生テーブル', build: (q) => `SELECT * FROM ${q} AS d`, tables: [] },
   { name: 'FROM の派生テーブル（AS なし）と WHERE', build: (q) => `SELECT * FROM ${q} d WHERE d.a > 0`, tables: [] },
   { name: 'JOIN の派生テーブル', build: (q) => `SELECT * FROM o JOIN ${q} d ON d.a = o.a`, tables: ['o'] },
+  { name: '括弧でまとめた JOIN の中の派生テーブル', build: (q) => `SELECT * FROM o LEFT JOIN (p JOIN ${q} d ON d.a = p.a) ON p.a = o.a`, tables: ['o', 'p'] },
   { name: 'LEFT JOIN の派生テーブル', build: (q) => `SELECT * FROM o LEFT JOIN ${q} d ON d.a = o.a`, tables: ['o'] },
   { name: 'RIGHT JOIN の派生テーブル', build: (q) => `SELECT * FROM o RIGHT JOIN ${q} d ON d.a = o.a`, tables: ['o'] },
   { name: 'STRAIGHT_JOIN の派生テーブル', build: (q) => `SELECT * FROM o STRAIGHT_JOIN ${q} d ON d.a = o.a`, tables: ['o'] },

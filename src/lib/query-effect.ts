@@ -1,5 +1,6 @@
 import type { ConditionNode, JoinEdge, ParsedQuery, SelectColumn, SetClause, SourceSpan, SqlFragment, TableRef } from './types';
 import { formatJoinDisplayType } from './parser';
+import { expandJoinGroups, joinGroupQueries } from './join-group';
 import { collectSubqueriesExcludingUnionBranches, getUpdateTargetTables, hasUnion } from './query-utils';
 import {
   effectiveInnerAnalysisByJoinId,
@@ -360,6 +361,7 @@ function cteLabel(table: TableRef): string {
 function tablePrimaryName(table: TableRef): string {
   // WITH で定義した CTE も、解析結果では派生テーブル（isDerived）として持つ。ほかの欄と同じく「r（CTE）」と書き、派生テーブルと書かない
   if (table.cteName) return cteLabel(table);
+  if (table.joinGroupNames) return table.displayName;
   if (table.isDerived) {
     const base = table.alias || table.table;
     return derivedTableLabelAlreadyPresent(base) ? base : `${base}（派生テーブル）`;
@@ -418,7 +420,7 @@ function tableQualifierPrefixes(table: TableRef): string[] {
 
 function replaceTableQualifiersInExpression(expression: string, tables: TableRef[]): string {
   let result = expression;
-  const replacements = tables
+  const replacements = expandJoinGroups(tables)
     .flatMap((table) =>
       tableQualifierPrefixes(table).map((prefix) => ({
         prefix,
@@ -492,6 +494,7 @@ function describeOperationTarget(query: ParsedQuery): QueryEffectSection | null 
 
 function tableLabel(table: TableRef): string {
   if (table.cteName) return cteLabel(table);
+  if (table.joinGroupNames) return table.displayName;
   if (table.isDerived) {
     return derivedTableLabelAlreadyPresent(table.displayName)
       ? table.displayName
@@ -1204,7 +1207,9 @@ function describeLockingLines(query: ParsedQuery, mode: QueryEffectMode): Effect
     return [...own, ...nested].map(({ text, sourceSpan }) => ({ text, sourceSpan }));
   }
   const lines = own.flatMap((clause) => lockingClauseLines(clause, false));
-  if (own.length > 0 && nestedQueries.some((sub) => !sub.lockingClauses && sub.tables.some((t) => !t.isDerived))) {
+  // 結合のまとまりの中の表は外側の指定でロックする（MySQL 8.4 の data_locks で確かめた）
+  const groups = joinGroupQueries([query, ...nestedQueries]);
+  if (own.length > 0 && nestedQueries.some((sub) => !groups.has(sub) && !sub.lockingClauses && sub.tables.some((t) => !t.isDerived))) {
     lines.push({ text: 'サブクエリの中で読む表の行は、この指定ではロックしない', sourceSpan: own[0]!.sourceSpan });
   }
   return [...lines, ...nested.flatMap((clause) => lockingClauseLines(clause, true))];

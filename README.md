@@ -190,6 +190,7 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 ### SQL 構文（主要）
 
 - JOIN: INNER / LEFT / RIGHT / CROSS / **STRAIGHT_JOIN**、**NATURAL JOIN**、**JOIN USING**、暗黙 JOIN（カンマ区切り）。ON の無い結合は、すべての行の組み合わせ（直積）として説明します
+- 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`、括弧を書かずに ON を続けた `a LEFT JOIN b JOIN c ON … ON …`）。まとまりを 1 つの表 `(b JOIN c)` として図と説明に出し、中の結合は「サブクエリ」の欄に表示します
 - 日本語などの ASCII 以外の文字を使った識別子（引用符なしの `FROM 注文` も読む）
 - `FROM DUAL`（FROM の無い SELECT と同じに扱う）
 - **WITH（CTE）** — 定義した名前を読む場所（内側のサブクエリ、ほかの CTE、UPDATE と DELETE のサブクエリを含む）に印を付け、中身を「サブクエリ」の欄に表示します。どこからも読まれていない CTE は、そう書きます
@@ -205,7 +206,7 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - INSERT / REPLACE など上記以外の文種（DDL に混ざった INSERT などは、解析しない文として一覧に出します）
 - 複数文（`;` 区切りで 2 文以上）— 1 文目だけ解析して残りを黙って捨てないよう、エラーにします
 - LIMIT のある SELECT を括弧で囲み、その後ろにさらに ORDER BY や LIMIT を書く書き方（`(SELECT … LIMIT 5) LIMIT 1`）
-- 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`）— 括弧の中のテーブルを図に出せないため、エラーにします
+- UPDATE と DELETE で、結合の右側を括弧でまとめる書き方（`UPDATE a LEFT JOIN (b JOIN c ON …) ON … SET …`）
 - 外すと結果が変わる括弧のある集合演算（`(SELECT … UNION SELECT …) INTERSECT SELECT …`、式の中の `= ((SELECT … LIMIT 1) UNION (SELECT …))` など）。外しても結果の変わらない括弧は外して解析します
 - NULL 安全な等価演算子 `<=>` — SQL パーサーが読めないため、エラーにします
 - 中身が SQL として実行されるコメント `/*! … */`（`/*!80000 … */` のようにバージョンを付けた形も）— SQL パーサーが普通のコメントとして読み飛ばし、中に書いた条件が無い文として解析してしまうため、エラーにします

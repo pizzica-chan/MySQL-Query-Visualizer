@@ -27,6 +27,29 @@ const different = (name: string, a: string, b: string): ResultDiffPair => ({ nam
 const same = (name: string, a: string, b: string): ResultDiffPair => ({ name, a, b, expect: 'same' });
 
 export const RESULT_DIFF_PAIRS: ResultDiffPair[] = [
+  // --- 括弧でまとめた JOIN ---
+  different(
+    '括弧を外すと、c の無い a の行が除かれる',
+    'SELECT a.id FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.id = b.aid',
+    'SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid JOIN c ON b.id = c.bid',
+  ),
+  different(
+    'まとまりの中の結合の種類',
+    'SELECT a.id FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.id = b.aid',
+    'SELECT a.id FROM a LEFT JOIN (b LEFT JOIN c ON b.id = c.bid) ON a.id = b.aid',
+  ),
+  {
+    name: '左端の括弧は、あってもなくても同じ',
+    a: 'SELECT a.id FROM (a LEFT JOIN b ON a.id = b.aid) JOIN c ON a.id = c.bid',
+    b: 'SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid JOIN c ON a.id = c.bid',
+    expect: 'same',
+  },
+  {
+    name: 'まとまりの中の表の別名だけが違う',
+    a: 'SELECT a.id, x.k FROM a LEFT JOIN (b x JOIN c ON x.id = c.bid) ON a.id = x.aid',
+    b: 'SELECT a.id, y.k FROM a LEFT JOIN (b y JOIN c ON y.id = c.bid) ON a.id = y.aid',
+    expect: 'same',
+  },
   // --- 解析で落としていたもの ---
   different('削除する表のデータベース名', 'DELETE a.t FROM a.t JOIN b.t ON a.t.id = b.t.id', 'DELETE b.t FROM a.t JOIN b.t ON a.t.id = b.t.id'),
   different('サブクエリと並べた IN の値', 'SELECT t.id FROM t WHERE t.a IN ((SELECT MAX(u.a) FROM u), 5)', 'SELECT t.id FROM t WHERE t.a IN ((SELECT MAX(u.a) FROM u), 6)'),

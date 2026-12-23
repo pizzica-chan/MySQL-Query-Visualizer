@@ -1,3 +1,4 @@
+import { joinGroupQueries } from './join-group';
 import { collectSubqueryRefsExcludingUnionBranches, type SubqueryRef } from './query-utils';
 import type { ParsedQuery } from './types';
 
@@ -24,6 +25,7 @@ export function collectDisplayedSubqueries(root: ParsedQuery): SubqueryRef[] {
     }
   }
 
+  const groups = joinGroupQueries([root, ...(root.unionBranches ?? []).map((branch) => branch.query), ...refs.map((ref) => ref.query)]);
   const seen = new Set<string>();
   return refs
     .filter(({ query: { sourceSpan } }) => {
@@ -35,6 +37,7 @@ export function collectDisplayedSubqueries(root: ParsedQuery): SubqueryRef[] {
     })
     .map(({ query, title }) => {
       const cteName = cteNames.get(query);
+      if (groups.has(query)) return { query, title: `まとめて結合する表 ${title}` };
       return { query, title: cteName ? `${cteName}（CTE）` : title };
     });
 }

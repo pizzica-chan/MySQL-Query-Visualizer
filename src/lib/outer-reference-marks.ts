@@ -1,4 +1,5 @@
 import { buildAliasMap } from './alias-resolver';
+import { expandJoinGroups, joinGroupLabel } from './join-group';
 import { exprForText, replaceRefs, type ExprText } from './expr-text';
 import { displayIdentifier, findQualifierReferences } from './sql-lex';
 import type { ConditionNode, JoinEdge, ParsedQuery, SqlFragment, TableRef } from './types';
@@ -23,7 +24,33 @@ function physicalName(table: TableRef): string {
   return table.schema ? `${displayIdentifier(table.schema)}.${name}` : name;
 }
 
-function scopeOf(tables: TableRef[], outer: Names): { names: Names; rewrites: Names } {
+/** names は内側の問い合わせから見える名前、rewrites はこの問い合わせの式で書き換える名前 */
+interface Scope {
+  names: Names;
+  rewrites: Names;
+}
+
+type ScopeOf = (tables: TableRef[], outer: Names) => Scope;
+
+/** 結合のまとまりの中の表を指す名前。alias-resolver.ts は中の表の別名を知らないので、ここで実テーブル名にする */
+function joinGroupMemberNames(tables: TableRef[]): Map<string, string> {
+  const aliases = buildAliasMap(expandJoinGroups(tables), { keepSelfJoinAliases: true });
+  const members = expandJoinGroups(tables.filter((table) => table.joinGroupNames));
+  return new Map(
+    members.map((table) => [
+      (table.alias ?? table.table).toLowerCase(),
+      (table.alias && aliases.get(table.alias)) ?? table.alias ?? physicalName(table),
+    ]),
+  );
+}
+
+const joinGroupScopeOf: ScopeOf = (tables, outer) => {
+  const own = new Set(tables.map((table) => (table.alias ?? table.table).toLowerCase()));
+  const names = new Map([...[...outer].filter(([name]) => !own.has(name)), ...joinGroupMemberNames(tables)]);
+  return { names, rewrites: names };
+};
+
+const outerReferenceScopeOf: ScopeOf = (tables, outer) => {
   const aliases = buildAliasMap(tables, { keepSelfJoinAliases: true });
   const names = new Map<string, string>();
   const rewrites = new Map<string, string>();
@@ -41,6 +68,10 @@ function scopeOf(tables: TableRef[], outer: Names): { names: Names; rewrites: Na
     names.set(visible, resolved);
     if (!table.alias && table.schema) names.set(`${table.schema}.${table.table}`.toLowerCase(), resolved);
   }
+  for (const [name, resolved] of joinGroupMemberNames(tables)) {
+    names.set(name, resolved);
+    if (resolved.toLowerCase() !== name) rewrites.set(name, resolved);
+  }
   const used = new Set([...names.values()].map((name) => name.toLowerCase()));
   for (const [name, resolved] of outer) {
     // 内側の表が同じ名前なら、外側の表は見えない
@@ -51,7 +82,7 @@ function scopeOf(tables: TableRef[], outer: Names): { names: Names; rewrites: Na
     if (marked.endsWith(OUTER_MARK)) rewrites.set(name, marked);
   }
   return { names, rewrites };
-}
+};
 
 function rewriteExpr(text: string, expr: ExprText | undefined, rewrites: Names): ExprText {
   return replaceRefs(exprForText(text, expr, findQualifierReferences), (ref) => {
@@ -71,7 +102,7 @@ function rewriteFragment(fragment: SqlFragment, rewrites: Names): SqlFragment {
   return { ...fragment, text: text.text, exprs: { text } };
 }
 
-function rewriteCondition(node: ConditionNode, scope: { names: Names; rewrites: Names }): ConditionNode {
+function rewriteCondition(node: ConditionNode, scope: Scope, scopeOf: ScopeOf): ConditionNode {
   const label = rewriteExpr(node.label, node.exprs?.label, scope.rewrites);
   const left = node.left === undefined ? undefined : rewriteExpr(node.left, node.exprs?.left, scope.rewrites);
   const right = node.right === undefined ? undefined : rewriteExpr(node.right, node.exprs?.right, scope.rewrites);
@@ -81,12 +112,12 @@ function rewriteCondition(node: ConditionNode, scope: { names: Names; rewrites: 
     left: left?.text,
     right: right?.text,
     exprs: { label, ...(left ? { left } : {}), ...(right ? { right } : {}) },
-    children: node.children?.map((child) => rewriteCondition(child, scope)),
-    nestedQuery: node.nestedQuery && markOuterReferences(node.nestedQuery, scope.names),
+    children: node.children?.map((child) => rewriteCondition(child, scope, scopeOf)),
+    nestedQuery: node.nestedQuery && rewriteQuery(node.nestedQuery, scopeOf, scope.names),
   };
 }
 
-function rewriteJoin(join: JoinEdge, scope: { names: Names; rewrites: Names }): JoinEdge {
+function rewriteJoin(join: JoinEdge, scope: Scope, scopeOf: ScopeOf): JoinEdge {
   const condition = rewriteExpr(join.condition, join.exprs?.condition, scope.rewrites);
   const parts = join.conditionParts;
   const left = parts && rewriteExpr(parts.left, join.exprs?.left, scope.rewrites);
@@ -96,21 +127,41 @@ function rewriteJoin(join: JoinEdge, scope: { names: Names; rewrites: Names }): 
     condition: condition.text,
     exprs: { condition, ...(left ? { left } : {}), ...(right ? { right } : {}) },
     conditionParts: parts && { ...parts, left: left!.text, right: right!.text },
-    conditionRoot: join.conditionRoot && rewriteCondition(join.conditionRoot, scope),
+    conditionRoot: join.conditionRoot && rewriteCondition(join.conditionRoot, scope, scopeOf),
   };
 }
 
-export function markOuterReferences(query: ParsedQuery, outer: Names = new Map()): ParsedQuery {
+export function markOuterReferences(query: ParsedQuery): ParsedQuery {
+  return rewriteQuery(query, outerReferenceScopeOf);
+}
+
+/**
+ * 結合のまとまりの中の表の別名（`a LEFT JOIN (b x JOIN c ON …) ON a.i = x.i` の x）を、外側の式でも実テーブル名にする。
+ * 「別名を実テーブル名で表示」のときに、alias-resolver.ts の前に使う
+ */
+export function resolveJoinGroupAliases(query: ParsedQuery): ParsedQuery {
+  return rewriteQuery(query, joinGroupScopeOf);
+}
+
+/** 結合のまとまりの表示名も、中の表の別名を置き換えた名前にそろえる */
+function relabelJoinGroup(table: TableRef, names: Names): TableRef {
+  const label = joinGroupLabel(table.derivedQuery!, (member) => names.get((member.alias ?? member.table).toLowerCase()) ?? member.displayName);
+  return { ...table, table: label, displayName: label };
+}
+
+function rewriteQuery(query: ParsedQuery, scopeOf: ScopeOf, outer: Names = new Map()): ParsedQuery {
   const scope = scopeOf(query.tables, outer);
   const { names, rewrites } = scope;
   return {
     ...query,
-    tables: query.tables.map((table) =>
-      table.derivedQuery ? { ...table, derivedQuery: markOuterReferences(table.derivedQuery, names) } : table,
-    ),
-    joins: query.joins.map((join) => rewriteJoin(join, scope)),
-    where: query.where && rewriteCondition(query.where, scope),
-    having: query.having && rewriteCondition(query.having, scope),
+    tables: query.tables.map((table) => {
+      if (!table.derivedQuery) return table;
+      const inner = { ...table, derivedQuery: rewriteQuery(table.derivedQuery, scopeOf, names) };
+      return table.joinGroupNames ? relabelJoinGroup(inner, names) : inner;
+    }),
+    joins: query.joins.map((join) => rewriteJoin(join, scope, scopeOf)),
+    where: query.where && rewriteCondition(query.where, scope, scopeOf),
+    having: query.having && rewriteCondition(query.having, scope, scopeOf),
     columns: query.columns.map((column) => {
       const expression = rewriteExpr(column.expression, column.exprs?.expression, rewrites);
       return { ...column, expression: expression.text, exprs: { expression } };
@@ -125,8 +176,8 @@ export function markOuterReferences(query: ParsedQuery, outer: Names = new Map()
     // WINDOW 句は alias-resolver.ts が置き換えないので、ここで別名を実テーブル名にする
     windows: query.windows?.map((fragment) => rewriteFragment(fragment, names)),
     // UNION のブランチは内側ではなく隣にあるので、この問い合わせの名前を渡さない
-    unionBranches: query.unionBranches?.map((branch) => ({ ...branch, query: markOuterReferences(branch.query, outer) })),
-    ctes: query.ctes?.map((cte) => ({ ...cte, query: markOuterReferences(cte.query, outer) })),
-    embeddedSubqueries: query.embeddedSubqueries?.map((sub) => markOuterReferences(sub, names)),
+    unionBranches: query.unionBranches?.map((branch) => ({ ...branch, query: rewriteQuery(branch.query, scopeOf, outer) })),
+    ctes: query.ctes?.map((cte) => ({ ...cte, query: rewriteQuery(cte.query, scopeOf, outer) })),
+    embeddedSubqueries: query.embeddedSubqueries?.map((sub) => rewriteQuery(sub, scopeOf, names)),
   };
 }

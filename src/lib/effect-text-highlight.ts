@@ -1,3 +1,4 @@
+import { expandJoinGroups } from './join-group';
 import { collectAllNestedQueries, collectSubqueriesFromCondition } from './query-utils';
 import type { ParsedQuery, TableRef } from './types';
 
@@ -87,7 +88,7 @@ function collectTableTerms(query: ParsedQuery): TableTermSets {
   const terms = new Set<string>();
   const qualified = new Set<string>();
 
-  for (const table of query.tables) {
+  for (const table of expandJoinGroups(query.tables)) {
     terms.add(tableLabel(table));
     if (table.table) terms.add(table.table);
     if (table.alias) terms.add(table.alias);

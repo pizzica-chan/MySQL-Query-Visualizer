@@ -34,11 +34,25 @@ interface Modes {
 }
 
 /**
+ * FROM の中で括弧などによりまとめた結合。`a LEFT JOIN (b JOIN c ON …) ON …` の括弧のほか、ODBC の `{ OJ … }` と、
+ * 括弧を書かずに ON を続けた形（`a LEFT JOIN b JOIN c ON … ON …` の b と c）も入る
+ */
+export interface JoinGroup {
+  /** 括弧や `{ OJ`。括弧の無い形は中身の始まりの長さ 0 の範囲 */
+  open: SourceSpan;
+  close: SourceSpan;
+  /** 結合の左端か、表が 1 つだけで、括弧が無くても同じ意味になる */
+  redundant: boolean;
+  /** このまとまりのすぐ内側で、表を区切るカンマの位置 */
+  commas: number[];
+}
+
+/**
  * - valid: MySQL の構文に合う。problem は構文には合うが、表の定義によらず MySQL が必ずエラーにする所（あれば、いちばん前のもの）
  * - invalid: どの sql_mode でも構文に合わない
  * - unknown: 調べられない（字句に分けられない、SELECT・UPDATE・DELETE などで始まらない、文が複数ある）
  */
-export type QueryGrammarResult = { status: 'valid'; problem?: QueryGrammarError } | { status: 'unknown' } | { status: 'invalid'; error: QueryGrammarError };
+export type QueryGrammarResult = { status: 'valid'; problem?: QueryGrammarError; joinGroups: JoinGroup[] } | { status: 'unknown' } | { status: 'invalid'; error: QueryGrammarError };
 
 export function checkQueryGrammar(sql: string): QueryGrammarResult {
   let tokens: DdlToken[];
@@ -53,14 +67,14 @@ export function checkQueryGrammar(sql: string): QueryGrammarResult {
   while (tokens.length > 1 && tokens[tokens.length - 1]!.text === ';') tokens.pop();
   if (tokens.some((token) => token.kind === 'punct' && token.text === ';')) return { status: 'unknown' };
 
-  const valid = (problem: Problem | undefined): QueryGrammarResult => {
-    if (!problem) return { status: 'valid' };
+  const valid = ({ problem, joinGroups }: Accepted): QueryGrammarResult => {
+    if (!problem) return { status: 'valid', joinGroups };
     const span = { start: tokens[problem.start]!.start, end: tokens[Math.max(problem.start, problem.end - 1)]!.end };
-    return { status: 'valid', problem: { span, message: problem.message, ended: false } };
+    return { status: 'valid', problem: { span, message: problem.message, ended: false }, joinGroups };
   };
   const failure = check(sql, tokens, { pipesAsConcat: false, highNot: false });
   if (failure === 'too-deep') return { status: 'unknown' };
-  if ('valid' in failure) return valid(failure.problem);
+  if ('valid' in failure) return valid(failure);
   if (tokens.some((token) => token.kind === 'string' && /\\['"]/.test(token.text))) return { status: 'unknown' };
   const hasPipes = tokens.some((token) => token.text === '||');
   const hasNot = tokens.some((token) => token.upper === 'NOT');
@@ -71,7 +85,7 @@ export function checkQueryGrammar(sql: string): QueryGrammarResult {
   ];
   for (const modes of otherModes) {
     const result = check(sql, tokens, modes);
-    if (result !== 'too-deep' && 'valid' in result) return valid(result.problem);
+    if (result !== 'too-deep' && 'valid' in result) return valid(result);
   }
 
   const token = tokens[failure.pos];
@@ -195,7 +209,13 @@ function columnCount(columns: Columns): string {
   return columns.n === null ? ` ${columns.min} 列以上` : ` ${columns.n} 列`;
 }
 
-type CheckResult = Failure | 'too-deep' | { valid: true; problem?: Problem };
+interface Accepted {
+  valid: true;
+  problem?: Problem;
+  joinGroups: JoinGroup[];
+}
+
+type CheckResult = Failure | 'too-deep' | Accepted;
 
 /** 括弧を何千も重ねた SQL は、調べる途中でスタックが足りなくなるので too-deep */
 function check(sql: string, tokens: readonly DdlToken[], modes: Modes): CheckResult {
@@ -203,7 +223,7 @@ function check(sql: string, tokens: readonly DdlToken[], modes: Modes): CheckRes
   try {
     checker.statement();
     const problem = checker.firstProblem();
-    return { valid: true, ...(problem ? { problem } : {}) };
+    return { valid: true, joinGroups: checker.joinGroups, ...(problem ? { problem } : {}) };
   } catch (error) {
     if (error instanceof Mismatch) return checker.failure;
     if (error instanceof RangeError) return 'too-deep';
@@ -289,9 +309,10 @@ class Checker {
   private wrapped = false;
   private seenInto = false;
   /** 括弧付きの問い合わせの式を、その位置から読んだ結果。読めなければ null */
-  private readonly parenthesizedQueries = new Map<number, { end: number; shape: QueryShape; problems: Problem[] } | null>();
+  private readonly parenthesizedQueries = new Map<number, { end: number; shape: QueryShape; problems: Problem[]; joinGroups: JoinGroup[] } | null>();
 
   private problems: Problem[] = [];
+  joinGroups: JoinGroup[] = [];
   /** 最後に読み終えた SELECT。後ろに続く行ロックの指定は、この SELECT のもの */
   private lastBlock: Block | null = null;
   private block = newBlock(false);
@@ -433,7 +454,7 @@ class Checker {
   /** 構文の候補を試す。合わなければ、読む前の状態に戻して null を返す */
   private attempt<T>(read: () => T): { value: T } | null {
     const { pos, block, correlated, insideSubquery, materialized, owner, ctes } = this;
-    const lengths = [this.problems.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] as const;
+    const lengths = [this.problems.length, this.joinGroups.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] as const;
     const { clause, groupFunctions } = block;
     try {
       return { value: read() };
@@ -441,7 +462,7 @@ class Checker {
       if (!(error instanceof Mismatch)) throw error;
       Object.assign(this, { pos, block, correlated, insideSubquery, materialized, owner, ctes });
       Object.assign(block, { clause, groupFunctions });
-      [this.problems.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] = lengths;
+      [this.problems.length, this.joinGroups.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] = lengths;
       return null;
     }
   }
@@ -981,14 +1002,15 @@ class Checker {
    * 外部結合には条件が要り、INNER JOIN・CROSS JOIN・STRAIGHT_JOIN では省ける（15.2.13.2 JOIN Clause）
    */
   private tableReference(): number {
-    /** 条件を待っている結合。true は条件が要る外部結合 */
-    const pending: boolean[] = [];
+    /** 条件を待っている結合。outer は条件が要る外部結合、start は右側の表の始まり、joins はその結合までの数 */
+    const pending: { outer: boolean; start: number; joins: number }[] = [];
     let joins = 0;
-    this.tableOperand();
+    this.tableOperand(true);
     for (;;) {
       if (this.isWord('ON') || this.isWord('USING')) {
-        if (pending.length === 0) this.fail();
-        pending.pop();
+        const join = pending.pop() ?? this.fail();
+        // 右側の表の後ろに別の結合があって、その条件のほうを先に書いている。右側は、その結合の結果になる
+        if (joins > join.joins) this.implicitJoinGroup(join.start);
         if (this.acceptWord('ON')) {
           this.inClause('on', () => this.scalar());
         } else {
@@ -1006,34 +1028,53 @@ class Checker {
       } else if (this.acceptWord('LEFT') || this.acceptWord('RIGHT')) {
         this.acceptWord('OUTER');
         this.expectWord('JOIN');
-        pending.push(true);
+        pending.push({ outer: true, start: this.pos, joins: joins + 1 });
       } else if (this.acceptWord('JOIN') || this.acceptWord('STRAIGHT_JOIN')) {
-        pending.push(false);
+        pending.push({ outer: false, start: this.pos, joins: joins + 1 });
       } else if (this.acceptWord('INNER') || this.acceptWord('CROSS')) {
         this.expectWord('JOIN');
-        pending.push(false);
+        pending.push({ outer: false, start: this.pos, joins: joins + 1 });
       } else {
         break;
       }
       joins += 1;
-      this.tableOperand();
+      this.tableOperand(false);
     }
-    if (pending.includes(true)) this.fail('LEFT JOIN と RIGHT JOIN には、ON か USING の条件が要ります');
+    if (pending.some(({ outer }) => outer)) this.fail('LEFT JOIN と RIGHT JOIN には、ON か USING の条件が要ります');
     return joins;
   }
 
   /** 結合の片側の表。ODBC の外部結合の書き方（{ OJ a LEFT JOIN b ON … }）も書ける */
-  private tableOperand(): void {
+  private tableOperand(leftmost: boolean): void {
+    const start = this.pos;
     if (!this.acceptPunct('{')) {
-      this.tableFactor();
+      this.tableFactor(leftmost);
       return;
     }
     this.ident();
-    this.tableReference();
+    const contentStart = this.pos;
+    const joins = this.tableReference();
     this.expectPunct('}');
+    this.joinGroups.push({
+      open: { start: this.tokens[start]!.start, end: this.tokens[contentStart - 1]!.end },
+      close: this.spanOf(this.pos - 1),
+      redundant: leftmost || joins === 0,
+      commas: [],
+    });
   }
 
-  private tableFactor(): void {
+  private spanOf(token: number): SourceSpan {
+    return { start: this.tokens[token]!.start, end: this.tokens[token]!.end };
+  }
+
+  /** start から直前の字句まで（ON の条件を含む）を、括弧で囲んだのと同じまとまりにする */
+  private implicitJoinGroup(start: number): void {
+    const open = this.tokens[start]!.start;
+    const close = this.tokens[this.pos - 1]!.end;
+    this.joinGroups.push({ open: { start: open, end: open }, close: { start: close, end: close }, redundant: false, commas: [] });
+  }
+
+  private tableFactor(leftmost: boolean): void {
     if (this.isWord('LATERAL') || this.isPunct('(')) {
       const lateral = this.acceptWord('LATERAL');
       const start = this.pos;
@@ -1046,7 +1087,7 @@ class Checker {
         return;
       }
       if (lateral) this.fail();
-      this.parenthesizedTables();
+      this.parenthesizedTables(leftmost);
       return;
     }
     if (this.isWord('JSON_TABLE') && this.isPunct('(', 1)) {
@@ -1184,16 +1225,25 @@ class Checker {
   }
 
   /** 括弧で囲んだ表（t）、結合（a JOIN b …）、表の並び（a, b）。派生テーブルは、そのままでは括弧で囲めない */
-  private parenthesizedTables(): void {
+  private parenthesizedTables(leftmost: boolean): void {
+    const open = this.pos;
+    const commas: number[] = [];
     this.expectPunct('(');
     const derived = this.isPunct('(') || this.isWord('LATERAL') || this.isWord('JSON_TABLE') || this.isPunct('{');
     const nestedTables = derived && this.isPunct('(') && !this.startsParenthesizedQuery();
     let joins = 0;
     const count = this.commaSeparated(() => {
+      if (this.pos > open + 1) commas.push(this.tokens[this.pos - 1]!.start);
       joins += this.tableReference();
     });
     if (count === 1 && joins === 0 && derived && !nestedTables) this.fail();
     this.expectPunct(')');
+    this.joinGroups.push({
+      open: this.spanOf(open),
+      close: this.spanOf(this.pos - 1),
+      redundant: leftmost || (count === 1 && joins === 0),
+      commas,
+    });
   }
 
   private skipParentheses(): void {
@@ -1223,9 +1273,11 @@ class Checker {
       if (!known) return null;
       this.pos = known.end;
       this.problems.push(...known.problems);
+      this.joinGroups.push(...known.joinGroups);
       return known.shape;
     }
     const problemCount = this.problems.length;
+    const groupCount = this.joinGroups.length;
     const result = this.attempt(() => {
       this.pos += 1;
       const inner = this.attempt(() => {
@@ -1236,7 +1288,7 @@ class Checker {
       this.expectPunct(')');
       return shape;
     });
-    this.parenthesizedQueries.set(start, result && { end: this.pos, shape: result.value, problems: this.problems.slice(problemCount) });
+    this.parenthesizedQueries.set(start, result && { end: this.pos, shape: result.value, problems: this.problems.slice(problemCount), joinGroups: this.joinGroups.slice(groupCount) });
     return result && result.value;
   }
 

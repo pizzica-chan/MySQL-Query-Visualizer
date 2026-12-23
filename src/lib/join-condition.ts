@@ -1,4 +1,5 @@
 import { exprForText, joinExpr, plainExpr, x, type ExprText } from './expr-text';
+import { tableNamesOf } from './join-group';
 import { displayIdentifier, findQualifierReferences } from './sql-lex';
 import type { ConditionNode, JoinEdge, ParsedQuery, TableRef } from './types';
 
@@ -94,7 +95,7 @@ function collectTableIdsFromExpression(
   }
 
   for (const table of tables.filter((t) => !t.alias)) {
-    for (const term of [table.table, table.displayName].filter(Boolean) as string[]) {
+    for (const term of tableNamesOf(table)) {
       if (referenced(term)) ids.add(table.id);
     }
   }
