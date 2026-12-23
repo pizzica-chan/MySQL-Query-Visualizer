@@ -39,8 +39,8 @@ const DROPPED_ON_PURPOSE: readonly RegExp[] = [
   /^\(SELECT .* ORDER BY .*\) ORDER BY /i,
   // 名前が合わない削除の対象は、どの表のことか決まらない（MySQL では ERROR 1109）
   new RegExp(`^DELETE .*\\b${NAME}\\.\\w+(?:\\.\\*)?(?:,.*)? FROM `, 'i'),
-  // ODBC の `{ OJ … }` の、波括弧の後ろの語。MySQL は意味を持たせずに読み飛ばす
-  new RegExp(`\\{ ${NAME} `, 'i'),
+  // ODBC の `{ OJ … }`・`{d '…'}` の、波括弧の後ろの語。MySQL は意味を持たせずに読み飛ばす
+  new RegExp(`\\{ ?${NAME} `, 'i'),
   // 重ねて書いた COLLATE は、最後のものだけが効く
   /COLLATE \S+ COLLATE /i,
 ];
@@ -58,12 +58,15 @@ describe('SQL に書いた名前と値', () => {
   it('解析結果と作用説明のどこかに残る', { timeout: 60_000 }, () => {
     const dropped: string[] = [];
     const hidden: string[] = [];
+    const leaked = new Set<string>();
     let tried = 0;
     for (const original of sqls) {
       for (const { sql, find } of replacements(original)) {
         const result = parseMySqlQuery(sql);
         if (!result.success) continue;
         tried += 1;
+        // 式の文字列の中に構文木の JSON が入っていれば、知らない形の式をそのまま画面に出している
+        if (withoutPositions(result.query).includes('\\"type\\":')) leaked.add(original);
         if (!withoutPositions(result.query).includes(find)) {
           if (!DROPPED_ON_PURPOSE.some((pattern) => pattern.test(sql))) dropped.push(sql);
           continue;
@@ -78,6 +81,7 @@ describe('SQL に書いた名前と値', () => {
     }
     expect(dropped).toEqual([]);
     expect(hidden).toEqual([]);
+    expect([...leaked]).toEqual([]);
     expect(tried).toBeGreaterThan(2000);
   });
 });

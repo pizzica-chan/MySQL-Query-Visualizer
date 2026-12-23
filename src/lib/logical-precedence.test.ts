@@ -50,15 +50,27 @@ describe('AND と OR の優先順位（MySQL 8.4 リファレンス 14.4.1）', 
     expect(sql.slice(span.start, span.end)).toBe('t.a = 1 OR t.b = 2 AND t.c = 3');
   });
 
-  it.each(['||', 'XOR'])('括弧の無い %s は、MySQL と違う意味で解析されるのでエラーにする', (op) => {
-    const result = parseMySqlQuery(`SELECT t.a FROM t WHERE t.a = 1 ${op} t.b = 2`);
-    expect(result.success).toBe(false);
-    if (result.success) return;
-    expect(result.error.message).toContain(`${op} の前後の比較を括弧で囲んでください`);
+  // SQL パーサーは || と XOR を比較より強く結び付けるので、前後の比較を括弧で囲んでから読ませる
+  it.each([
+    ['t.a = 1 || t.b = 2', ['t.a = 1', 't.b = 2']],
+    ['t.a = 1 XOR t.b = 2', undefined],
+  ])('括弧の無い %s も、比較を先に求める', (condition, children) => {
+    const result = parseMySqlQuery(`SELECT t.a FROM t WHERE ${condition}`);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.where!.children?.map((child) => child.label)).toEqual(children);
+    if (!children) expect(result.query.where!.label).toBe('(t.a = 1) XOR (t.b = 2)');
   });
 
-  it('比較を括弧で囲んだ XOR は解析する', () => {
-    expect(parseMySqlQuery('SELECT t.a FROM t WHERE (t.a = 1) XOR (t.b = 2)').success).toBe(true);
+  // SQL パーサーは IF(x, a OR b, c) を (x, a) OR b と c の 2 つの引数として読み、構文木の中身が画面に出ていた
+  it.each([
+    'IF(t.x, t.a OR t.b, t.c)',
+    'IF(t.x AND t.y, t.a = 1 OR t.b OR t.c, t.d AND t.e)',
+    'COALESCE(t.a, t.b, t.c && t.d, t.e)',
+  ])('%s の引数を、書いたとおりに分ける', (call) => {
+    const result = parseMySqlQuery(`SELECT ${call} FROM t WHERE ${call} = 1`);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.columns[0]!.expression).toBe(call);
+    expect(result.query.where!.label).toBe(`${call} = 1`);
   });
 });
 

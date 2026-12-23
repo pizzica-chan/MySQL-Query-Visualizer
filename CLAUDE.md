@@ -45,7 +45,7 @@ src/lib/fixtures/ 全テストが共有する SQL ケース集と不変条件ア
   → sql-preprocess: node-sql-parser が扱えない MySQL 構文を書き換え、
                     取り除いた修飾子と句（FOR UPDATE などの行ロックの指定、PARTITION (…)、IGNORE など）を位置付きで記録し、
                     同時に processedToOriginal（位置対応表）を作る
-  → node-sql-parser で AST 化
+  → node-sql-parser で AST 化（読めなければ、query-grammar.ts が見つけた書き換えを入れて読み直し、expression-rewrites.ts が AST を元の演算子に戻す）
   → parser.ts で ParsedQuery へ変換（記録した行ロックの指定は書いた SELECT に、IGNORE は最上位の文に持たせる）
   → remapParsedQuerySpans で全 sourceSpan を元 SQL の座標へ戻し、trimParsedQuerySpanEnds で範囲の後ろの空白とコメントを除き、
     attachTableModifiers で、記録した PARTITION (…) をその表に持たせる
@@ -78,7 +78,11 @@ SQL 前後比較（`query-result-diff.ts`）は、構文カテゴリのシグネ
 
 ## 変更時に踏みやすい落とし穴
 
-- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、エラーにしている。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直す。比較や計算の右側の `NOT (x)` は、sql_mode に HIGH_NOT_PRECEDENCE を入れると書けるので、パーサーの読みどおり NOT を先に求める。
+- **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseMySqlQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。`||` と括弧の無い `XOR` は比較より強く結び付けられて組み直せないので、前後の比較を括弧で囲んでから読み直す（下の `expression-rewrites.ts`）。同じく、node-sql-parser は `NOT (x)` を NOT という名前の関数の呼び出しとして読み、`NOT (x) = b` を `(NOT x) = b` にする。MySQL の NOT は比較や計算より弱く結び付くので、`fixNotCallPrecedence` で `NOT ((x) = b)` に組み直す。比較や計算の右側の `NOT (x)` は、sql_mode に HIGH_NOT_PRECEDENCE を入れると書けるので、パーサーの読みどおり NOT を先に求める。
+
+- **SQL パーサーが読めない書き方は、query-grammar.ts に書き換え（`ExpressionRewrite`）を足して読む**。`a <=> b` は仮の関数 `__op_0__(a, b)` にして読ませ、`restoreRewrites`（expression-rewrites.ts）で AST を二項演算に戻す。書き換えは、そのままでは読めないときだけ使う。正規表現で SQL を書き換えると、演算子の範囲や結び付きの順を取り違えるので、`query-grammar.ts` が読んだ範囲を使う。足したら、`expression-rewrites.test.ts` に条件の木と範囲のテストを書く。
+
+- **SQL パーサーは、関数の 2 つ目からの引数の論理演算を取り違える**（`IF(x, a OR b, c)` を `(x, a) OR b` と `c` の 2 つの引数にし、左側を配列にする）。`splitMergedArguments`（logical-precedence.ts）が直している。知らない形の AST は `exprToString` が JSON のまま出すので、`nothing-dropped.test.ts` が、式の文字列に JSON が入っていないかを確かめている。
 
 - **`parser.ts` はモジュールレベルの可変状態を持つ**（`nodeCounter` / `naturalJoinStarts` / `processedSqlForNatural` / `straightJoinHint*` / `embeddedSubqueryAsts` / `renamedFunctions` / `literalPlaceholders` / `maskedProcessed` / `maskedProcessedFor`）。`parseMySqlQuery` の先頭の `resetIds()` で毎回全消しする前提なので、解析を並行化したり再入させたりすると壊れる。変数を足したら、`resetIds()` とこの一覧の両方に足す。
 

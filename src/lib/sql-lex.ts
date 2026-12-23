@@ -60,7 +60,9 @@ export function findQualifierReferences(text: string): QualifierReference[] {
     } else if (isWordChar(ch)) {
       let end = i + 1;
       while (end < text.length && isWordChar(text[end])) end += 1;
-      if (dotFollows(end)) references.push({ name: text.slice(i, end), start: i, end });
+      const name = text.slice(i, end);
+      // 数字だけの語は小数の整数部（0.5）。引用符なしの名前は数字だけにはできない（11.2 Schema Object Names）
+      if (dotFollows(end) && !/^\d+$/.test(name)) references.push({ name, start: i, end });
       i = end;
     } else i += 1;
   }

@@ -85,11 +85,11 @@ describe('構文エラーの文', () => {
     expect(errorOf('SELECT a,, b FROM t').span).toEqual({ start: 9, end: 10 });
   });
 
-  it('SQL パーサーが読めない <=> は、演算子ごと示して対応していないと書く', () => {
-    const sql = 'SELECT t.a FROM t\nWHERE t.a <=> NULL';
+  it('読める形に書き換えた所ではなく、まだ読めない所を示す', () => {
+    const sql = "SELECT t.a FROM t\nWHERE t.a <=> NULL AND t.b = 'x' 'y' AND t.c = CHAR(65 USING ascii)";
     const error = errorOf(sql);
-    expect(error.message).toBe('2 行 11 列の「<=>」（NULL どうしも等しいとみなす等価演算子）には対応していません');
-    expect(sql.slice(error.span!.start, error.span!.end)).toBe('<=>');
+    expect(error.message).toBe('2 行 48 列: CHAR(… USING 文字セット) の書き方には対応していません');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe('CHAR(65 USING');
   });
 
   it.each([

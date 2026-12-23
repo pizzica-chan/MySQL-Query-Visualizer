@@ -195,7 +195,8 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - `FROM DUAL`（FROM の無い SELECT と同じに扱う）
 - **WITH（CTE）** — 定義した名前を読む場所（内側のサブクエリ、ほかの CTE、UPDATE と DELETE のサブクエリを含む）に印を付け、中身を「サブクエリ」の欄に表示します。どこからも読まれていない CTE は、そう書きます
 - `SELECT … INTO @x` / `INTO OUTFILE` / `INTO DUMPFILE`
-- WHERE / HAVING: 比較、IN、BETWEEN、LIKE、IS NULL、EXISTS、NOT、AND / OR
+- WHERE / HAVING: 比較（`<=>`、`BINARY a = …`、`SOUNDS LIKE`、`MEMBER OF` を含む）、IN、BETWEEN、LIKE、IS NULL、EXISTS、NOT、AND / OR / XOR。`a = 1 IS TRUE` のように比較を続けた式は、MySQL が先に求める所を括弧で囲んで表示します
+- 派生テーブルの列の別名（`(SELECT …) AS d (x, y)`）、`TABLE t`、名前付きウィンドウを引き継ぐ `OVER (w ORDER BY …)`、`SUBSTRING(a FROM 2 FOR 3)`、`'a' 'b'`、`.5`、`{d '2020-01-01'}`。同じ意味の、より一般的な書き方に直して表示します（`TABLE t` は `SELECT * FROM t`）
 - GROUP BY / ORDER BY / LIMIT / OFFSET / DISTINCT
 - 集約関数の DISTINCT（`COUNT(DISTINCT x)`、`SUM(DISTINCT x)`、`AVG` / `MIN` / `MAX` も同じ）
 - 行ロックの指定（`FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE`、`OF 表`、`NOWAIT`、`SKIP LOCKED`）。サブクエリや UNION のブランチに書いたものも読み、どの表の行をロックするかを説明します
@@ -208,11 +209,9 @@ npm run check:mysql   # テストで「MySQL で書ける」とした SQL と、
 - LIMIT のある SELECT を括弧で囲み、その後ろにさらに ORDER BY や LIMIT を書く書き方（`(SELECT … LIMIT 5) LIMIT 1`）
 - UPDATE と DELETE で、結合の右側を括弧でまとめる書き方（`UPDATE a LEFT JOIN (b JOIN c ON …) ON … SET …`）
 - 外すと結果が変わる括弧のある集合演算（`(SELECT … UNION SELECT …) INTERSECT SELECT …`、式の中の `= ((SELECT … LIMIT 1) UNION (SELECT …))` など）。外しても結果の変わらない括弧は外して解析します
-- NULL 安全な等価演算子 `<=>` — SQL パーサーが読めないため、エラーにします
 - 中身が SQL として実行されるコメント `/*! … */`（`/*!80000 … */` のようにバージョンを付けた形も）— SQL パーサーが普通のコメントとして読み飛ばし、中に書いた条件が無い文として解析してしまうため、エラーにします
-- `||`（OR）と `XOR` を括弧なしで比較と並べる書き方（`a = 1 || b = 2`）— SQL パーサーが比較より先に結び付けて MySQL と違う意味になるため、エラーにします。`(a = 1) OR (b = 2)` のように括弧で囲むと解析できます
 - `sql_mode` を変えると書ける SQL はエラーにしません（`ONLY_FULL_GROUP_BY` を外したときの `SELECT DISTINCT a … ORDER BY b`、`IGNORE_SPACE` を入れたときの `COUNT (*)`、`HIGH_NOT_PRECEDENCE` を入れたときの `a = NOT (b)` など）。モードで意味が変わる書き方は、既定の `sql_mode` の意味で解析します。SQL パーサーが読めない書き方（`ANSI_QUOTES` の `"表"."列"`、`a = NOT b`、`NO_BACKSLASH_ESCAPES` の `'a\'`）は、未対応と書きます
-- SQL パーサーが読めない一部の書き方（`SUBSTRING(a FROM 2 FOR 3)`、`.5` のように 0 を省いた小数、WHERE の中の `BINARY a`、`SOUNDS LIKE` など）— 位置を示して、未対応と書きます
+- `VALUES ROW(…)`、`JSON_TABLE`、`INTERSECT ALL` と `EXCEPT ALL`、`CHAR(… USING …)`、`SELECT *` の派生テーブルに付けた列の別名など — 位置を示して、未対応と書きます
 - ウィンドウ関数の専用説明
 - オプティマイザヒントコメント（`/*+ STRAIGHT_JOIN */` 等）
 - 実行計画・実際の行数取得（解析・可視化のみ）

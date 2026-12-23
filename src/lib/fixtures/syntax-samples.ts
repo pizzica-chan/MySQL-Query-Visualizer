@@ -137,4 +137,7 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'DELETE の表の別名', sql: 'DELETE x FROM t1 AS x WHERE x.a = 1' },
   { name: 'DELETE の単一の表の別名', sql: 'DELETE FROM t1 AS x WHERE x.a = 1' },
   { name: 'DELETE の PARTITION', sql: 'DELETE FROM t1 PARTITION (p0) WHERE a = 1' },
+  { name: '関数の引数の論理演算', sql: 'SELECT IF(a = 1 AND b, b OR c, k XOR v) FROM t1 WHERE COALESCE(a, b || c, c && a) = 1' },
+  { name: '比較を並べた論理演算', sql: 'SELECT a FROM t1 WHERE a = 1 XOR b = 2 OR c = 3 || a = 4' },
+  { name: '名前に $ を含む列の別名', sql: 'SELECT a AS a$b FROM t1' },
 ];

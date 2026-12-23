@@ -73,6 +73,39 @@ function build(items: Array<AstNode | string>): AstNode {
   return items[0] as AstNode;
 }
 
+/** 値の並びの 1 項を、混ざっている前の値と分ける */
+function splitItem(item: unknown): unknown[] {
+  if (Array.isArray(item)) return item.flatMap(splitItem);
+  if (logicalOperator(item) === null) return [item];
+  const node = item as AstNode;
+  const before = splitItem(node.left);
+  const own = before.pop() as AstNode;
+  if (before.length > 0) {
+    node.left = own;
+    node.loc = joinLoc(own, node.right as AstNode);
+  }
+  return [...before, node];
+}
+
+/**
+ * 関数の 2 つ目からの引数に書いた論理演算を、正しい引数に戻す（root をその場で書き換える）。
+ * SQL パーサーは `IF(x, a OR b, c)` を `(x, a) OR b` と `c` の 2 つの引数として読み、左側を配列にする。
+ * そのままだと、構文木の中身が式として画面に出る
+ */
+export function splitMergedArguments(root: unknown): void {
+  const seen = new WeakSet<object>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (!Array.isArray(value)) {
+      const node = value as AstNode;
+      if (node.type === 'expr_list' && Array.isArray(node.value)) node.value = node.value.flatMap(splitItem);
+    }
+    Object.values(value).forEach(visit);
+  };
+  visit(root);
+}
+
 /** node の中の論理演算の並びを、MySQL の優先順位どおりに組み直す（node をその場で書き換える） */
 export function fixLogicalOperatorPrecedence(root: unknown): void {
   const seen = new WeakSet<object>();

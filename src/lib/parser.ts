@@ -18,11 +18,13 @@ import {
 import { lexDdl } from './ddl-lexer';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
 import { joinGroupLabel } from './join-group';
-import { checkQueryGrammar, type JoinGroup, type QueryGrammarError, type QueryGrammarResult } from './query-grammar';
+import { restoreRewrites, shiftRewrite } from './expression-rewrites';
+import { checkQueryGrammar, type ExpressionRewrite, type JoinGroup, type QueryGrammarError, type QueryGrammarResult } from './query-grammar';
 import { separatorLookalikeIndex, separatorLookalikeMessage } from './separator-lookalike';
 import {
   findMisboundLogicalOperator,
   fixLogicalOperatorPrecedence,
+  splitMergedArguments,
   fixNotCallPrecedence,
 } from './logical-precedence';
 import {
@@ -40,6 +42,7 @@ import {
   remapParsedQuerySpans,
   trimParsedQuerySpanEnds,
   type LockingClauseInfo,
+  type PreprocessResult,
   type SetColumnSchema,
 } from './sql-preprocess';
 import {
@@ -949,7 +952,6 @@ function parseConditionTree(node: any): ConditionNode | undefined {
     case 'binary_expr': {
       const rawOp = node.operator?.toUpperCase?.() ?? node.operator;
       // `&&` は AND、`||` は OR と同じ意味（MySQL 8.4 リファレンス 14.4.3）。比較として 1 つの条件にまとめない。
-      // 括弧の無い `||` は parseMySqlQuery がエラーにするので、ここに来るのは `(a = 1) || (b = 2)` の形だけ
       const op = rawOp === '&&' ? 'AND' : rawOp === '||' ? 'OR' : rawOp;
 
       if (op === 'AND' || op === 'OR') {
@@ -1340,6 +1342,55 @@ function rejectJoinGroups(tables: TableRef[], statement: 'UPDATE' | 'DELETE'): v
 
 const PARENTHESIZED_JOIN_MESSAGE =
   '括弧でまとめた JOIN（例: a LEFT JOIN (b JOIN c ON …) ON …）には対応していません';
+
+/** 書き換えて読んだが、元の書き方に戻せなかった */
+class UnsupportedRewrite extends Error {
+  constructor(readonly rewrite: ExpressionRewrite) {
+    super('unsupported rewrite');
+  }
+}
+
+/** 前処理した SQL を読み、書き換えたものを元に戻す */
+function readAst(sql: string, rewrites: readonly ExpressionRewrite[] = []): any {
+  const ast = parser.astify(sql, { database: 'MySQL', parseOptions: { includeLocations: true } });
+  splitMergedArguments(ast);
+  const unsupported = restoreRewrites(ast, rewrites);
+  if (unsupported) throw new UnsupportedRewrite(unsupported);
+  // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、MySQL の優先順位で組み直す
+  fixLogicalOperatorPrecedence(ast);
+  // パーサーは NOT (x) = b を (NOT x) = b と読むので、MySQL と同じ NOT ((x) = b) に組み直す
+  const masked = maskNonCode(sql);
+  fixNotCallPrecedence(ast, (notOffset) => {
+    const open = masked.indexOf('(', notOffset);
+    return open < 0 ? null : open;
+  });
+  return ast;
+}
+
+/**
+ * SQL を前処理して読む。SQL パーサーが読めないか、演算子を MySQL と違う順に結び付けるときだけ、式を書き換えて読み直す。
+ * onRead には読む前に、前処理した SQL の位置の対応表を渡す（読めなかったときに、エラーの位置を戻すのに使う）
+ */
+function preprocessAndRead(
+  sql: string,
+  joinGroups: readonly JoinGroup[],
+  rewrites: readonly ExpressionRewrite[],
+  onRead: (processedToOriginal: number[]) => void,
+): { prepared: PreprocessResult; ast: any } {
+  const read = (used: readonly ExpressionRewrite[]) => {
+    const prepared = preprocessSqlForParser(sql, joinGroups, used);
+    onRead(prepared.processedToOriginal);
+    return { prepared, ast: readAst(prepared.sql, used) };
+  };
+  if (rewrites.length === 0) return read([]);
+  try {
+    const result = read([]);
+    if (!findMisboundLogicalOperator(result.ast)) return result;
+  } catch {
+    // 書き換えて読み直す
+  }
+  return read(rewrites);
+}
 
 function shiftJoinGroup(group: JoinGroup, offset: number): JoinGroup {
   const shift = ({ start, end }: SourceSpan) => ({ start: start + offset, end: end + offset });
@@ -2416,6 +2467,11 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
   let processedToInputForError: number[] | null = null;
 
   try {
+    const joinGroups = grammar.status === 'valid' ? grammar.joinGroups.map((group) => shiftJoinGroup(group, -leadingTrim)) : [];
+    const rewrites = grammar.status === 'valid' ? grammar.rewrites.map((rewrite) => shiftRewrite(rewrite, -leadingTrim)) : [];
+    const { prepared, ast } = preprocessAndRead(trimmed, joinGroups, rewrites, (processedToOriginal) => {
+      processedToInputForError = processedToOriginal.map(toInputOffset);
+    });
     const {
       sql: preprocessed,
       naturalJoinStarts: starts,
@@ -2429,11 +2485,7 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       tableModifiers: strippedModifiers,
       dmlIgnoreSpan: strippedIgnore,
       setColumnSchemas,
-    } = preprocessSqlForParser(
-      trimmed,
-      grammar.status === 'valid' ? grammar.joinGroups.map((group) => shiftJoinGroup(group, -leadingTrim)) : [],
-    );
-    processedToInputForError = processedToOriginal.map(toInputOffset);
+    } = prepared;
     renamedFunctions = renamed;
     literalPlaceholders = placeholders;
 
@@ -2444,24 +2496,13 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       end: toInputOffset(span.end),
     }));
     processedSqlForNatural = preprocessed;
-    const ast = parser.astify(preprocessed, {
-      database: 'MySQL',
-      parseOptions: { includeLocations: true },
-    });
-    // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、MySQL の優先順位で組み直す
-    fixLogicalOperatorPrecedence(ast);
-    // パーサーは NOT (x) = b を (NOT x) = b と読むので、MySQL と同じ NOT ((x) = b) に組み直す
-    const maskedForNot = maskNonCode(preprocessed);
-    fixNotCallPrecedence(ast, (notOffset) => {
-      const open = maskedForNot.indexOf('(', notOffset);
-      return open < 0 ? null : open;
-    });
     mergeTrailingOrderAndLimit(ast);
-    const misplaced = misplacedFunctionError(ast, sql, processedToInputForError);
+    const processedToInput = leadingTrim > 0 ? processedToOriginal.map(toInputOffset) : processedToOriginal;
+    const misplaced = misplacedFunctionError(ast, sql, processedToInput);
     if (misplaced) return misplaced;
     const notMySql = mayBeInvalid ? notMySqlSyntaxError(sql) : null;
     if (notMySql) return notMySql;
-    const notMySqlExpression = mayBeInvalid ? notMySqlExpressionError(ast, sql, processedToInputForError) : null;
+    const notMySqlExpression = mayBeInvalid ? notMySqlExpressionError(ast, sql, processedToInput) : null;
     if (notMySqlExpression) return notMySqlExpression;
     const misbound = findMisboundLogicalOperator(ast);
     if (misbound) {
@@ -2493,7 +2534,6 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       };
     }
 
-    const processedToInput = leadingTrim > 0 ? processedToOriginal.map(toInputOffset) : processedToOriginal;
     // 表の後ろの PARTITION (…) は、範囲を入力 sql の座標にずらしてから、直前の表に持たせる
     const tableModifiers = strippedModifiers.map((m) => ({
       ...m,
@@ -2577,6 +2617,18 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       },
     };
   } catch (err) {
+    if (err instanceof UnsupportedRewrite && err.rewrite.kind === 'columns') {
+      const span = { start: toInputOffset(err.rewrite.list.start), end: toInputOffset(err.rewrite.list.end) };
+      const at = lineColumnAt(sql, span.start);
+      return {
+        success: false,
+        error: {
+          message: `${at.line} 行 ${at.column} 列: 「*」のある派生テーブルに付けた列の別名（(SELECT * …) AS ${err.rewrite.alias} (列, …)）には対応していません。「*」の列の数が SQL だけでは決まらないためです。「*」の代わりに列を書くと解析できます`,
+          position: span.start,
+          span,
+        },
+      };
+    }
     const message = err instanceof Error ? err.message : 'SQLの解析に失敗しました';
     const rawSpan = processedToInputForError
       ? syntaxErrorSpan(err, processedToInputForError, sql)
@@ -2599,21 +2651,6 @@ function parseWithSqlParser(sql: string, grammar: QueryGrammarResult): ParseResu
       return { success: false, error: { message: cause.message, detail: message, position: cause.span.start, span: cause.span } };
     }
     if (grammar.status === 'invalid') return grammarErrorResult(sql, grammar.error, message);
-    // SQL パーサーは NULL 安全な等価演算子 <=> を読めず、`<=` のあとの `>` でエラーにする。
-    // 「「>」で構文を解釈できません」では原因が分からないので、演算子ごと示して対応していないと書く
-    if (rawSpan.start >= 2 && sql.slice(rawSpan.start - 2, rawSpan.start + 1) === '<=>') {
-      const nullSafe = { start: rawSpan.start - 2, end: rawSpan.start + 1 };
-      const at = lineColumnAt(sql, nullSafe.start);
-      return {
-        success: false,
-        error: {
-          message: `${at.line} 行 ${at.column} 列の「<=>」（NULL どうしも等しいとみなす等価演算子）には対応していません`,
-          detail: message,
-          position: nullSafe.start,
-          span: nullSafe,
-        },
-      };
-    }
     // SQL パーサーは INTERSECT ALL と EXCEPT ALL（重複を残す集合演算）を読めず、ALL の位置でエラーにする。
     // 「「ALL」で構文を解釈できません」では原因が分からないので、演算子ごと示して対応していないと書く
     const setAll = /\b(INTERSECT|EXCEPT)\s+$/i.exec(maskNonCode(sql).slice(0, rawSpan.start));
@@ -2980,45 +3017,10 @@ const NESTED_SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|EXCEPT)\b/i;
  * npm run check:mysql が、構文の見本（fixtures/syntax-samples.ts）を本物の MySQL とこのツールの両方に通して見つけたもの
  */
 const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hint?: string }> = [
-  // 15.2.15.8 Derived Tables: (subquery) [AS] tbl_name (col_list)。別名の位置の語が句の語なら、派生テーブルではない
-  {
-    pattern:
-      /\)\s*(?:AS\s+)?(?!(?:OVER|AND|OR|XOR|NOT|ON|IN|USING|WHERE|HAVING|JOIN|SELECT|UNION|INTERSECT|EXCEPT|VALUES|ROW|BY|WHEN|THEN|ELSE|LIKE|IS|EXISTS|ANY|SOME|ALL|LATERAL|SET|FROM)\b)[\p{L}\p{N}_$]+\s*\(/giu,
-    label: '派生テーブルの列の別名（(SELECT …) AS x (列, …)）',
-  },
-  // 15.2.16 TABLE Statement。TABLE t は SELECT * FROM t と同じ結果を返す
-  { pattern: /\bTABLE\s+[\p{L}\p{N}_$.]+/giu, label: 'TABLE 文（TABLE 表）', hint: 'SELECT * FROM 表 と書くと解析できます' },
   // 15.2.19 VALUES Statement
   { pattern: /\bVALUES\s+ROW\b/giu, label: 'VALUES 文（VALUES ROW(…)）' },
-  // 14.8 String Functions: expr1 SOUNDS LIKE expr2 は SOUNDEX(expr1) = SOUNDEX(expr2) と同じ
-  { pattern: /\bSOUNDS\s+LIKE\b/giu, label: '「SOUNDS LIKE」', hint: 'SOUNDEX(式1) = SOUNDEX(式2) と書くと解析できます' },
-  // 14.10 Cast Functions and Operators: BINARY expr は CAST(expr AS BINARY) と同じ
-  // SELECT の列では、パーサーは BINARY の後ろの比較演算子か AS でエラーにする
-  {
-    pattern: /\bBINARY\s+[\p{L}\p{N}_$]+(?:\s+AS\b|\s*(?:<=>|<>|!=|<=|>=|=|<|>))?/giu,
-    label: '「BINARY」演算子',
-    hint: 'CAST(式 AS BINARY) と書くと解析できます',
-  },
-  // 14.8 String Functions: SUBSTRING(str FROM pos FOR len) は SUBSTRING(str, pos, len) と同じ
-  {
-    pattern: /\b(?:SUBSTRING|SUBSTR|MID)\s*\([^()]*?\bFROM\b/giu,
-    label: 'SUBSTRING(… FROM … FOR …) の書き方',
-    hint: 'SUBSTRING(文字列, 位置, 長さ) と書くと解析できます',
-  },
-  // 14.17.3 Functions That Search JSON Values: value MEMBER OF(json_array)
-  { pattern: /\bMEMBER\s+OF\b/giu, label: '「MEMBER OF」' },
   // 14.17.6 JSON Table Functions
   { pattern: /\bJSON_TABLE\s*\(/giu, label: '「JSON_TABLE」' },
-  // 14.20.4 Named Windows: OVER (w ORDER BY …) で名前付きウィンドウを引き継ぐ
-  {
-    pattern: /\bOVER\s*\(\s*[\p{L}_$][\p{L}\p{N}_$]*\s+(?:ORDER\s+BY|PARTITION\s+BY|ROWS|RANGE)\b/giu,
-    label: '名前付きウィンドウを引き継ぐ書き方（OVER (w ORDER BY …)）',
-  },
-  // 14.4.1 Logical Operators: AND・OR・XOR は式のどこにでも書ける（ORDER BY・GROUP BY・IN の中・SET の値など）が、
-  // SQL パーサーは WHERE・ON・HAVING の条件の中でしか読めない
-  { pattern: /\b(?:AND|OR|XOR)\b/giu, label: 'この位置の論理演算子（AND・OR・XOR）', hint: 'CASE WHEN … THEN 1 ELSE 0 END で書くと解析できます' },
-  // 14.4.1 Logical Operators: AND と && は同じ。式のどこにでも書けるが、SQL パーサーは WHERE・ON・HAVING の条件の中でしか読めない
-  { pattern: /&&/gu, label: 'この位置の「&&」', hint: 'AND と書くと解析できます' },
   // 14.4.1 Operator Precedence: 比較や計算の右側の NOT（a = NOT b）は、既定の MySQL では構文エラーだが、sql_mode に
   // HIGH_NOT_PRECEDENCE を入れると書ける（NOT が ! と同じく強く結び付く。MySQL 8.4 で確かめた）。SQL パーサーは括弧の無い NOT を読めない
   {
@@ -3028,20 +3030,8 @@ const UNSUPPORTED_CONSTRUCTS: ReadonlyArray<{ pattern: RegExp; label: string; hi
   },
   // OR と || は同じ（PIPES_AS_CONCAT が無いとき）。書ける位置は && と同じ
   { pattern: /\|\|/gu, label: 'この位置の「||」', hint: 'OR と書くと解析できます（文字列を連結するなら CONCAT() で書きます）' },
-  // 15.2.15.1 Subqueries: (SELECT (col) FROM …) の列は括弧で囲める。WHERE の中のサブクエリで、SQL パーサーが読めない
-  {
-    pattern: /\(\s*SELECT\s+(?:DISTINCT\s+|ALL\s+)?\((?:[^()]|\([^()]*\))*\)[^()]*?\bFROM\b/giu,
-    label: '括弧で囲んだ式から始まるサブクエリ（(SELECT (式) FROM …)）',
-    hint: '(SELECT 式 FROM …) と式の括弧を外すと解析できます',
-  },
-  // 11.1.1 Numeric Literals: 整数部を省いた小数（.5）。直前が名前や数字なら、表の列の参照（t.5a）か小数の途中（1.5）なので除く
-  { pattern: /(?<![\p{L}\p{N}_$`.])\.\d/gu, label: '整数部を省いた小数（.5）', hint: '0.5 と書くと解析できます' },
   // 14.8 String Functions: CHAR(N, … [USING charset_name])
   { pattern: /\bCHAR\s*\([^()]*?\bUSING\b/giu, label: 'CHAR(… USING 文字セット) の書き方' },
-  // 11.1.3 / 11.2.2 ODBC のエスケープ: {d '2020-01-01'}・{t …}・{ts …}
-  { pattern: /\{\s*(?:d|t|ts)\b/giu, label: 'ODBC の日付・時刻のリテラル（{d \'…\'}）', hint: "DATE '2020-01-01' と書くと解析できます" },
-  // 11.4 User-Defined Variables: @var := expr
-  { pattern: /@[\p{L}\p{N}_$.]+\s*:=/giu, label: 'ユーザー変数への代入（@var := 式）' },
 ];
 
 /**
@@ -3066,17 +3056,6 @@ function doubleQuotedNameBefore(sql: string, masked: string, pos: number): Sourc
 /** pos でエラーになったとき、pos を含む UNSUPPORTED_CONSTRUCTS の書き方 */
 function unsupportedConstructAt(sql: string, pos: number): { label: string; hint?: string; span: SourceSpan } | null {
   const masked = maskNonCode(sql);
-  // 隣り合う文字列リテラル（'a' 'b'）は、MySQL では 1 つの文字列になる（11.1.1 String Literals）。
-  // 文字列は masked で空白にされるので、パターンでは探せず、元の SQL の引用符で決める
-  if (/['"]/.test(sql[pos] ?? '') && masked[pos] === ' ') {
-    let before = pos - 1;
-    while (before >= 0 && /\s/.test(sql[before]!)) before -= 1;
-    if (before >= 0 && /['"]/.test(sql[before]!) && masked[before] === ' ') {
-      return { label: '隣り合う文字列リテラル（\'a\' \'b\'）', hint: "CONCAT('a', 'b') と書くと解析できます", span: { start: pos, end: pos + 1 } };
-    }
-  }
-  const chained = chainedPredicateAt(sql, masked, pos);
-  if (chained) return chained;
   const quotedName = doubleQuotedNameBefore(sql, masked, pos);
   if (quotedName) {
     return {
@@ -3092,90 +3071,6 @@ function unsupportedConstructAt(sql: string, pos: number): { label: string; hint
     }
   }
   return null;
-}
-
-/** 比較や IS・LIKE・IN・BETWEEN などの述語を始める語（pos にあれば、その前の述語の結果を、さらに調べる形） */
-const PREDICATE_START_RE = /^(?:<=>|<>|!=|<=|>=|=|<|>|(?:IS|LIKE|REGEXP|RLIKE|BETWEEN|IN|MEMBER|SOUNDS|NOT\s+(?:LIKE|REGEXP|RLIKE|BETWEEN|IN))\b)/i;
-/** 述語の演算子 */
-const PREDICATE_OPERATOR_RE = /<=>|<>|!=|<=|>=|=|<|>|\b(?:IS|LIKE|REGEXP|RLIKE|BETWEEN|IN|MEMBER\s+OF|SOUNDS\s+LIKE)\b/i;
-/** 式の区切り。これより前は、pos の述語の左辺にならない */
-const PREDICATE_BOUNDARY_WORDS = new Set(['OR', 'XOR', 'AND', 'NOT', 'WHERE', 'ON', 'HAVING', 'SELECT', 'SET', 'WHEN', 'THEN', 'ELSE', 'BY', 'CASE']);
-/** 項の終わりにならない語（`a = IS NULL` の左辺は終わっていない） */
-const NOT_OPERAND_END_WORDS = new Set([...PREDICATE_BOUNDARY_WORDS, 'IS', 'LIKE', 'REGEXP', 'RLIKE', 'BETWEEN', 'IN', 'ESCAPE', 'OF', 'DISTINCT', 'ALL', 'ANY', 'SOME']);
-
-/**
- * `a = 1 IS TRUE`・`a IN (1) IS NULL`・`a LIKE 'x' = 1`・`a BETWEEN 1 AND 2 IN (1)` のように、述語の結果をさらに
- * 比較や IS・LIKE・IN・BETWEEN で調べる書き方。MySQL では書ける（MySQL 8.4 リファレンス 11.5 Expressions の構文:
- * boolean_primary IS [NOT] NULL、boolean_primary comparison_operator predicate など）が、SQL パーサーは 2 つ目の述語の語で
- * エラーにする。pos がその語で、同じ括弧の中の、区切りまでの左側に述語があり、その述語の右辺が終わっていれば、この書き方とみなす
- */
-function chainedPredicateAt(sql: string, masked: string, errorPos: number): { label: string; hint: string; span: SourceSpan } | null {
-  let pos = errorPos;
-  let head = PREDICATE_START_RE.exec(masked.slice(pos));
-  if (!head) {
-    // SELECT の列では、パーサーが述語の語（IS）の後ろの空白でエラーにする。直前の語に戻して確かめる
-    let back = pos;
-    while (back > 0 && /\s/.test(masked[back - 1]!) && /\s/.test(masked[back] ?? ' ')) back -= 1;
-    while (back > 0 && /[\p{L}\p{N}_$]/u.test(masked[back - 1]!)) back -= 1;
-    head = PREDICATE_START_RE.exec(masked.slice(back));
-    if (!head || back + head[0].length < pos - 1) return null;
-    pos = back;
-  }
-  // IS と比較演算子は、どの述語の後ろにも書ける（boolean_primary IS NULL、boolean_primary comparison_operator predicate）。
-  // LIKE・IN・BETWEEN などは、左辺が値（bit_expr）のときだけ書ける。`a = 1 LIKE 'x'`（a = (1 LIKE 'x')）や
-  // `a BETWEEN 1 AND 2 LIKE 'x'`（BETWEEN の上限は述語）は書けるが、`a IN (1) LIKE 'x'` は MySQL でも構文エラー
-  const needsValueOperand = !/^(?:IS\b|[<>=!])/i.test(head[0]);
-  // 直前の字句が項の終わり（名前・数・閉じ括弧・文字列）か
-  let last = pos - 1;
-  while (last >= 0 && /\s/.test(sql[last]!)) last -= 1;
-  if (last < 0) return null;
-  if (masked[last] !== ' ' || !/['"`]/.test(sql[last]!)) {
-    if (!/[\p{L}\p{N}_$)`]/u.test(masked[last]!)) return null;
-    const word = /[\p{L}\p{N}_$]+$/u.exec(masked.slice(0, last + 1))?.[0];
-    if (word && NOT_OPERAND_END_WORDS.has(word.toUpperCase())) return null;
-  }
-  // 同じ括弧の中で、区切りの語・カンマ・開き括弧まで戻る。BETWEEN … AND の AND は区切りにしない
-  let depth = 0;
-  let start = 0;
-  let pendingBetween = 0;
-  for (let i = pos - 1; i >= 0; i -= 1) {
-    const ch = masked[i]!;
-    if (ch === ')') depth += 1;
-    else if (ch === '(') {
-      if (depth === 0) {
-        start = i + 1;
-        break;
-      }
-      depth -= 1;
-    } else if (depth === 0 && ch === ',') {
-      start = i + 1;
-      break;
-    } else if (depth === 0 && /[\p{L}_]/u.test(ch) && !/[\p{L}\p{N}_$]/u.test(masked[i - 1] ?? '')) {
-      const word = /^[\p{L}\p{N}_$]+/u.exec(masked.slice(i))![0].toUpperCase();
-      if (word === 'BETWEEN' && pendingBetween > 0) pendingBetween -= 1;
-      else if (word === 'AND' && /\bBETWEEN\b/i.test(masked.slice(0, i).replace(/\([^()]*\)/g, ' ').split(/\b(?:AND|OR|XOR|WHERE|ON|HAVING|SELECT|SET|WHEN|THEN)\b|,/i).pop() ?? '')) {
-        pendingBetween += 1;
-      } else if (word === 'NOT' && (/\bIS\s*$/i.test(masked.slice(0, i)) || /^NOT\s+(?:LIKE|REGEXP|RLIKE|BETWEEN|IN)\b/i.test(masked.slice(i)))) {
-        // IS NOT NULL・NOT LIKE などの NOT は、述語の一部
-      } else if (PREDICATE_BOUNDARY_WORDS.has(word)) {
-        start = i + word.length;
-        break;
-      }
-    }
-  }
-  const operators = [...masked.slice(start, pos).matchAll(new RegExp(PREDICATE_OPERATOR_RE.source, 'giu'))];
-  const lastOperator = operators[operators.length - 1]?.[0];
-  if (!lastOperator) return null;
-  if (needsValueOperand && !/^(?:<=>|<>|!=|<=|>=|=|<|>|BETWEEN)$/i.test(lastOperator)) return null;
-  // IS TRUE・IS FALSE・IS UNKNOWN は式の全体に付くので、後ろに述語を続けられない（`a IS TRUE = 1` は MySQL でも構文エラー）
-  if (/\bIS\s+(?:NOT\s+)?(?:TRUE|FALSE|UNKNOWN)\s*$/i.test(masked.slice(start, pos))) return null;
-  let spanStart = start;
-  while (spanStart < pos && /\s/.test(masked[spanStart]!)) spanStart += 1;
-  return {
-    label: '比較・IS・LIKE・IN・BETWEEN の結果を、括弧で囲まずにさらに比較などで調べる書き方',
-    hint: '先に調べる部分を括弧で囲むと解析できます（例: (a = 1) IS TRUE）',
-    span: { start: spanStart, end: pos + head[0].length },
-  };
 }
 
 const SET_OPERAND_PREFIX_RE = /(?:^|\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?)\s*$/i;

@@ -12,7 +12,8 @@ import {
   readQuotedStringEnd,
   type CodeRegion,
 } from './sql-lex';
-import type { JoinGroup } from './query-grammar';
+import { rewriteEdits, type SqlEdit } from './expression-rewrites';
+import type { ExpressionRewrite, JoinGroup } from './query-grammar';
 import type { ConditionNode, ParsedQuery, SourceSpan, SqlFragment } from './types';
 
 export type { CodeRegion };
@@ -125,7 +126,7 @@ function originalOffsetsForInsertion(
 }
 
 /**
- * 引用符なしの識別子のうち、ASCII 以外の文字を含むもの（テーブル、ユーザー2 など）。
+ * 引用符なしの識別子のうち、ASCII 以外の文字か `$` を含むもの（テーブル、ユーザー2、a$b など）。
  * MySQL は U+0080〜U+FFFF を識別子に認めるが（MySQL 8.4 リファレンス 11.2）、node-sql-parser は
  * 漢字と一部のラテン文字しか認めず、カタカナやひらがなのテーブル名で構文エラーになる。
  * 文字・数字・結合文字だけの並びに限る。全角の空白や記号を含む並びは書き換えず、パーサーのエラーで位置を示す
@@ -142,7 +143,7 @@ function quoteNonAsciiIdentifiers(state: ProcessState, recorded: RecordedStarts)
   for (const match of masked.matchAll(NON_ASCII_IDENTIFIER_RE)) {
     const text = match[0];
     const start = match.index;
-    if (!/[^\x00-\x7f]/.test(text)) continue;
+    if (!/[^\x00-\x7f]|\$/.test(text)) continue;
     // U+10000 以降（サロゲートペア）は MySQL の識別子に使えないので、パーサーのエラーに任せる
     if (/[\ud800-\udfff]/.test(text)) continue;
     if (masked[start - 1] === '@') continue;
@@ -1118,8 +1119,8 @@ export const JOIN_GROUP_ALIAS_RE = /^__join_group_\d+__$/;
  * 読み替える。SQL パーサーは、括弧の中がさらに括弧で始まる形や、カンマや NATURAL JOIN と組み合わせた形を読めない。
  * まとまりの結合を先に求めるので、結合の相手としては派生テーブルと同じ。無くても意味の変わらない括弧は空白にする
  */
-function rewriteJoinGroups(state: ProcessState, groups: readonly JoinGroup[]): void {
-  const edits = groups.flatMap(({ open, close, redundant, commas }, index) =>
+function joinGroupEdits(groups: readonly JoinGroup[]): SqlEdit[] {
+  return groups.flatMap(({ open, close, redundant, commas }, index) =>
     redundant
       ? [
           { ...open, text: ' '.repeat(open.end - open.start) },
@@ -1132,14 +1133,23 @@ function rewriteJoinGroups(state: ProcessState, groups: readonly JoinGroup[]): v
           { ...close, text: `) AS __join_group_${index}__ ` },
         ],
   );
-  // 後ろから書き換える。同じ位置に差し込むときは、中身の長い書き換えを先にして、差し込む文字列を前に置く
-  edits.sort((a, b) => b.start - a.start || b.end - a.end);
-  for (const { start, end, text } of edits) spliceProcessed(state, start, end, text);
 }
 
-export function preprocessSqlForParser(sql: string, joinGroups: readonly JoinGroup[] = []): PreprocessResult {
+/** 後ろから書き換える。同じ位置では、差し込む文字列を、置き換える所の前に並び順のまま置く */
+function applyEdits(state: ProcessState, edits: readonly SqlEdit[]): void {
+  const ordered = edits.map((edit, index) => ({ ...edit, index }));
+  ordered.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
+  for (const { start, end, text } of ordered) spliceProcessed(state, start, end, text);
+}
+
+export function preprocessSqlForParser(
+  sql: string,
+  joinGroups: readonly JoinGroup[] = [],
+  rewrites: readonly ExpressionRewrite[] = [],
+): PreprocessResult {
   const state = initState(sql);
-  rewriteJoinGroups(state, joinGroups);
+  // まとまりの終わりの ON の条件も書き換えることがあるので、式の書き換えを先に並べる
+  applyEdits(state, [...rewriteEdits(rewrites), ...joinGroupEdits(joinGroups)]);
   // 位置を記録するより前、ほかの書き換えより前に取り除く（前処理に渡した SQL の座標のまま記録できる）
   const intoClause = stripIntoClause(state);
   const lockingClauses = stripLockingClauses(state);

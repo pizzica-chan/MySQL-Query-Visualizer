@@ -48,11 +48,27 @@ export interface JoinGroup {
 }
 
 /**
+ * MySQL では書けるが SQL パーサーが読めない書き方を、読める形にする書き換え。
+ * 中の式の書き換えほど先に並ぶ（開始位置が同じなら、後ろのものほど外側）
+ */
+export type ExpressionRewrite =
+  /** 括弧で囲む。`a = 1 IS TRUE` の `a = 1` など、結び付きの順を変えずに書ける所だけ */
+  | { kind: 'group'; start: number; end: number }
+  /** SQL パーサーが、サブクエリの最初の列に書いた括弧（(SELECT (a) FROM …)）を読めないので、仮の関数の引数にする */
+  | { kind: 'opaque'; start: number; end: number }
+  /** 演算子を仮の関数の呼び出しにする。at は演算子の位置で、start と同じなら前に置く演算子（BINARY） */
+  | { kind: 'operator'; start: number; end: number; at: SourceSpan; operator: string }
+  /** 同じ意味の別の書き方に置き換える */
+  | { kind: 'text'; start: number; end: number; text: string }
+  /** 派生テーブルの列の別名（`(SELECT …) AS d (x, y)`）。start・end は表の別名 */
+  | { kind: 'columns'; start: number; end: number; alias: string; list: SourceSpan; names: string[] };
+
+/**
  * - valid: MySQL の構文に合う。problem は構文には合うが、表の定義によらず MySQL が必ずエラーにする所（あれば、いちばん前のもの）
  * - invalid: どの sql_mode でも構文に合わない
  * - unknown: 調べられない（字句に分けられない、SELECT・UPDATE・DELETE などで始まらない、文が複数ある）
  */
-export type QueryGrammarResult = { status: 'valid'; problem?: QueryGrammarError; joinGroups: JoinGroup[] } | { status: 'unknown' } | { status: 'invalid'; error: QueryGrammarError };
+export type QueryGrammarResult = { status: 'valid'; problem?: QueryGrammarError; joinGroups: JoinGroup[]; rewrites: ExpressionRewrite[] } | { status: 'unknown' } | { status: 'invalid'; error: QueryGrammarError };
 
 export function checkQueryGrammar(sql: string): QueryGrammarResult {
   let tokens: DdlToken[];
@@ -67,10 +83,10 @@ export function checkQueryGrammar(sql: string): QueryGrammarResult {
   while (tokens.length > 1 && tokens[tokens.length - 1]!.text === ';') tokens.pop();
   if (tokens.some((token) => token.kind === 'punct' && token.text === ';')) return { status: 'unknown' };
 
-  const valid = ({ problem, joinGroups }: Accepted): QueryGrammarResult => {
-    if (!problem) return { status: 'valid', joinGroups };
+  const valid = ({ problem, joinGroups, rewrites }: Accepted): QueryGrammarResult => {
+    if (!problem) return { status: 'valid', joinGroups, rewrites };
     const span = { start: tokens[problem.start]!.start, end: tokens[Math.max(problem.start, problem.end - 1)]!.end };
-    return { status: 'valid', problem: { span, message: problem.message, ended: false }, joinGroups };
+    return { status: 'valid', problem: { span, message: problem.message, ended: false }, joinGroups, rewrites };
   };
   const failure = check(sql, tokens, { pipesAsConcat: false, highNot: false });
   if (failure === 'too-deep') return { status: 'unknown' };
@@ -173,6 +189,13 @@ interface Cte {
 type Clause = 'select' | 'from' | 'on' | 'where' | 'group' | 'having' | 'order' | 'set' | 'dml-order' | 'window';
 
 /** 1 つの SELECT（か UPDATE・DELETE）の中で見つけたもの */
+/** ウィンドウの指定の括弧の中（引き継ぐウィンドウの名前の後ろ）の字句の範囲 */
+interface WindowSpec {
+  inherits: string | null;
+  start: number;
+  end: number;
+}
+
 interface Block {
   clause: Clause;
   /** 式の中のサブクエリか。その集約関数は、引数によっては外側の問い合わせで集約する */
@@ -180,8 +203,9 @@ interface Block {
   tables: TableUse[];
   /** SELECT の列。* は null */
   items: (null | { aggregated: boolean })[];
-  windows: Set<string>;
-  windowUses: { name: string; start: number; end: number }[];
+  windows: Map<string, WindowSpec>;
+  /** inherited は OVER (w ORDER BY …) のように、括弧の中で名前付きウィンドウを引き継ぐ書き方 */
+  windowUses: { name: string; start: number; end: number; inherited: boolean }[];
   /** いま引数を読んでいる集約関数ごとの、その中の集約関数の位置 */
   aggregates: { start: number; end: number }[][];
   /** 集約関数とウィンドウ関数の数 */
@@ -191,7 +215,7 @@ interface Block {
 }
 
 function newBlock(correlated: boolean): Block {
-  return { clause: 'select', correlated, tables: [], items: [], windows: new Set(), windowUses: [], aggregates: [], groupFunctions: 0 };
+  return { clause: 'select', correlated, tables: [], items: [], windows: new Map(), windowUses: [], aggregates: [], groupFunctions: 0 };
 }
 
 /** 表の名前の大文字小文字は、区別しない環境（Windows と macOS）に合わせて比べる */
@@ -213,6 +237,7 @@ interface Accepted {
   valid: true;
   problem?: Problem;
   joinGroups: JoinGroup[];
+  rewrites: ExpressionRewrite[];
 }
 
 type CheckResult = Failure | 'too-deep' | Accepted;
@@ -223,7 +248,7 @@ function check(sql: string, tokens: readonly DdlToken[], modes: Modes): CheckRes
   try {
     checker.statement();
     const problem = checker.firstProblem();
-    return { valid: true, joinGroups: checker.joinGroups, ...(problem ? { problem } : {}) };
+    return { valid: true, joinGroups: checker.joinGroups, rewrites: checker.rewrites, ...(problem ? { problem } : {}) };
   } catch (error) {
     if (error instanceof Mismatch) return checker.failure;
     if (error instanceof RangeError) return 'too-deep';
@@ -297,6 +322,9 @@ const OPTIONAL_PAREN_FUNCTIONS = new Set(['CURRENT_DATE', 'CURRENT_USER', 'UTC_D
 
 const GEOMETRY_CAST_TYPES = new Set(['POINT', 'LINESTRING', 'POLYGON', 'MULTIPOINT', 'MULTILINESTRING', 'MULTIPOLYGON', 'GEOMETRYCOLLECTION']);
 
+/** ODBC の日付・時刻のリテラルの、波括弧の後ろの語 */
+const ODBC_LITERALS = new Map([['d', 'DATE '], ['t', 'TIME '], ['ts', 'TIMESTAMP ']]);
+
 /** 調べる文の始まりの語。ほかの文（INSERT など）は、このツールの対象ではない */
 const STATEMENT_START = new Set(['SELECT', 'WITH', 'VALUES', 'TABLE', 'UPDATE', 'DELETE']);
 const SUBQUERY_START = new Set(['SELECT', 'WITH', 'VALUES', 'TABLE']);
@@ -309,10 +337,17 @@ class Checker {
   private wrapped = false;
   private seenInto = false;
   /** 括弧付きの問い合わせの式を、その位置から読んだ結果。読めなければ null */
-  private readonly parenthesizedQueries = new Map<number, { end: number; shape: QueryShape; problems: Problem[]; joinGroups: JoinGroup[] } | null>();
+  private readonly parenthesizedQueries = new Map<number, { end: number; shape: QueryShape; problems: Problem[]; joinGroups: JoinGroup[]; rewrites: ExpressionRewrite[] } | null>();
 
   private problems: Problem[] = [];
   joinGroups: JoinGroup[] = [];
+  rewrites: ExpressionRewrite[] = [];
+  /** 直前に読んだ expression()・predicate()・bitExpression() が、演算子を持っていたか（括弧の中は数えない） */
+  private hasLogical = false;
+  private hasPredicate = false;
+  private hasArithmetic = false;
+  /** SELECT の最初の列の始まり。ここにある括弧を、仮の関数の引数にする */
+  private firstItem = -1;
   /** 最後に読み終えた SELECT。後ろに続く行ロックの指定は、この SELECT のもの */
   private lastBlock: Block | null = null;
   private block = newBlock(false);
@@ -454,7 +489,7 @@ class Checker {
   /** 構文の候補を試す。合わなければ、読む前の状態に戻して null を返す */
   private attempt<T>(read: () => T): { value: T } | null {
     const { pos, block, correlated, insideSubquery, materialized, owner, ctes } = this;
-    const lengths = [this.problems.length, this.joinGroups.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] as const;
+    const lengths = [this.problems.length, this.joinGroups.length, this.rewrites.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] as const;
     const { clause, groupFunctions } = block;
     try {
       return { value: read() };
@@ -462,7 +497,7 @@ class Checker {
       if (!(error instanceof Mismatch)) throw error;
       Object.assign(this, { pos, block, correlated, insideSubquery, materialized, owner, ctes });
       Object.assign(block, { clause, groupFunctions });
-      [this.problems.length, this.joinGroups.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] = lengths;
+      [this.problems.length, this.joinGroups.length, this.rewrites.length, block.tables.length, block.items.length, block.windowUses.length, block.aggregates.length] = lengths;
       return null;
     }
   }
@@ -474,6 +509,47 @@ class Checker {
     const value = read();
     block.clause = before;
     return value;
+  }
+
+  // ---- SQL パーサーが読める形への書き換え ----
+
+  /** start から直前までの字句を括弧で囲む。1 語か、もう括弧で囲んであれば何もしない */
+  private group(start: number, end = this.pos): void {
+    if (end - start <= 1 || this.isWrapped(start, end)) return;
+    this.rewrites.push({ kind: 'group', start: this.tokens[start]!.start, end: this.tokens[end - 1]!.end });
+  }
+
+  private isWrapped(start: number, end: number): boolean {
+    let depth = 0;
+    for (let i = start; i < end; i += 1) {
+      const token = this.tokens[i]!;
+      if (token.kind === 'punct' && token.text === '(') depth += 1;
+      else if (token.kind === 'punct' && token.text === ')') depth -= 1;
+      if (depth === 0) return i === end - 1;
+    }
+    return false;
+  }
+
+  /** start から直前までの、演算子（operatorStart から operatorEnd の手前まで）で結んだ式を、仮の関数の呼び出しにする */
+  private rewriteOperator(start: number, operatorStart: number, operatorEnd: number, operator: string): void {
+    this.rewrites.push({
+      kind: 'operator',
+      start: this.tokens[start]!.start,
+      end: this.tokens[this.pos - 1]!.end,
+      at: { start: this.tokens[operatorStart]!.start, end: this.tokens[operatorEnd - 1]!.end },
+      operator,
+    });
+  }
+
+  private rewriteText(start: number, end: number, text: string): void {
+    this.rewrites.push({ kind: 'text', start: this.tokens[start]!.start, end: this.tokens[end - 1]!.end, text });
+  }
+
+  /** 論理演算を括弧で囲む。SQL パーサーは、ORDER BY・GROUP BY・IN の中・SET の値で、括弧の無い論理演算を読めない */
+  private groupedScalar(): void {
+    const start = this.pos;
+    this.scalar();
+    if (this.hasLogical) this.group(start);
   }
 
   /** 値を 1 つだけ書ける位置の式 */
@@ -537,9 +613,24 @@ class Checker {
 
   private checkWindows(block: Block): void {
     for (const use of block.windowUses) {
-      if (block.windows.has(use.name.toLowerCase())) continue;
+      const definition = this.windowText(block, use.name);
+      if (definition !== null) {
+        // 14.20.4: 引き継ぐウィンドウの PARTITION BY と ORDER BY を、その場に書いたのと同じ
+        if (use.inherited) this.rewriteText(use.start, use.end, definition);
+        continue;
+      }
       this.problem(use.start, `ウィンドウ「${use.name}」がこの SELECT の WINDOW 句にありません。MySQL はエラーにします（ERROR 3579）`, use.end);
     }
+  }
+
+  /** 名前付きウィンドウの括弧の中身。引き継ぐウィンドウがあれば、その中身も入れる。無ければ null */
+  private windowText(block: Block, name: string, depth = 0): string | null {
+    const spec = block.windows.get(name.toLowerCase());
+    if (!spec) return null;
+    const own = spec.end > spec.start ? this.sql.slice(this.tokens[spec.start]!.start, this.tokens[spec.end - 1]!.end) : '';
+    // 互いに引き継ぐ誤った書き方では終わらないので、ウィンドウの数で打ち切る
+    if (spec.inherits === null || depth > block.windows.size) return own;
+    return `${this.windowText(block, spec.inherits, depth + 1) ?? ''} ${own}`;
   }
 
   /** 派生テーブルと WITH の列の名前と数。columns は名前の後ろの括弧に書いた列の名前 */
@@ -751,6 +842,8 @@ class Checker {
       return { n: n!, min: n!, names: [], limited: false };
     }
     if (this.acceptWord('TABLE')) {
+      // 15.2.16 TABLE Statement: TABLE t は SELECT * FROM t と同じ行を返す
+      this.rewriteText(this.pos - 1, this.pos, 'SELECT * FROM');
       this.tableUse(newBlock(false));
       return { n: null, min: 1, names: [], limited: false };
     }
@@ -795,9 +888,8 @@ class Checker {
         this.ident();
         const name = this.peek(-1)!.value;
         if (block.windows.has(name.toLowerCase())) this.problem(start, `WINDOW 句に「${name}」を 2 回書いています。MySQL はエラーにします（ERROR 3591）`);
-        block.windows.add(name.toLowerCase());
         this.expectWord('AS');
-        this.windowSpec();
+        block.windows.set(name.toLowerCase(), this.windowSpec());
       });
     }
     return { ...columns, names, limited: false };
@@ -806,7 +898,7 @@ class Checker {
   private groupBy(columns: Columns): void {
     const item = () => {
       const start = this.pos;
-      this.scalar();
+      this.groupedScalar();
       const ordinal = this.checkOrdinal(start, 'GROUP BY', columns);
       const items = ordinal === undefined ? [] : this.block.items.slice(0, ordinal);
       if (ordinal !== undefined && !items.includes(null) && items[ordinal - 1]?.aggregated) {
@@ -926,6 +1018,7 @@ class Checker {
       }
     }
     const groupFunctions = block.groupFunctions;
+    if (block.items.length === 0) this.firstItem = this.pos;
     this.scalar();
     const end = this.pos;
     this.optionalSelectAlias();
@@ -954,7 +1047,7 @@ class Checker {
   private orderList(checkItem?: (start: number) => void): void {
     this.commaSeparated(() => {
       const start = this.pos;
-      this.scalar();
+      this.groupedScalar();
       checkItem?.(start);
       if (!this.acceptWord('ASC')) this.acceptWord('DESC');
     });
@@ -1083,6 +1176,7 @@ class Checker {
         this.derivedTableAlias('派生テーブル（FROM の括弧の中の問い合わせ）には別名が要ります。例: (SELECT …) AS d', start);
         const columnsStart = this.pos;
         const columns = this.optionalColumnList();
+        if (columns) this.rewriteColumnList(columnsStart, columns.map(({ name }) => name));
         this.checkDerivedColumns(shape, columns, columnsStart);
         return;
       }
@@ -1098,6 +1192,13 @@ class Checker {
       return;
     }
     this.singleTable();
+  }
+
+  /** 派生テーブルの別名の後ろの、列の別名の並び */
+  private rewriteColumnList(start: number, names: string[]): void {
+    const alias = this.tokens[start - 1]!;
+    const list = { start: this.tokens[start]!.start, end: this.tokens[this.pos - 1]!.end };
+    this.rewrites.push({ kind: 'columns', start: alias.start, end: alias.end, alias: alias.value, list, names });
   }
 
   /** 14.17.6 JSON Table Functions: JSON_TABLE(式, 'パス' COLUMNS (…)) */
@@ -1274,10 +1375,12 @@ class Checker {
       this.pos = known.end;
       this.problems.push(...known.problems);
       this.joinGroups.push(...known.joinGroups);
+      this.rewrites.push(...known.rewrites);
       return known.shape;
     }
     const problemCount = this.problems.length;
     const groupCount = this.joinGroups.length;
+    const rewriteCount = this.rewrites.length;
     const result = this.attempt(() => {
       this.pos += 1;
       const inner = this.attempt(() => {
@@ -1288,7 +1391,16 @@ class Checker {
       this.expectPunct(')');
       return shape;
     });
-    this.parenthesizedQueries.set(start, result && { end: this.pos, shape: result.value, problems: this.problems.slice(problemCount), joinGroups: this.joinGroups.slice(groupCount) });
+    this.parenthesizedQueries.set(
+      start,
+      result && {
+        end: this.pos,
+        shape: result.value,
+        problems: this.problems.slice(problemCount),
+        joinGroups: this.joinGroups.slice(groupCount),
+        rewrites: this.rewrites.slice(rewriteCount),
+      },
+    );
     return result && result.value;
   }
 
@@ -1305,20 +1417,32 @@ class Checker {
 
   private expressionOrDefault(): void {
     if (this.isWord('DEFAULT') && !this.isPunct('(', 1)) this.pos += 1;
-    else this.scalar();
+    else this.groupedScalar();
   }
 
   private expression(): Columns {
     let result: Columns | null = null;
+    const operands: Array<{ start: number; end: number }> = [];
+    let binding = false;
     for (;;) {
       const start = this.pos;
       const operand = this.notExpression();
       const continues =
         this.acceptWord('AND') || this.acceptWord('OR') || this.acceptWord('XOR') || this.acceptPunct('&&') || (!this.modes.pipesAsConcat && this.acceptPunct('||'));
-      if (!continues && !result) return operand;
+      if (!continues && !result) {
+        this.hasLogical = false;
+        return operand;
+      }
       if (continues) this.pos -= 1;
       this.requireScalar(operand, start);
-      if (!continues) return ONE_COLUMN;
+      operands.push({ start, end: this.pos });
+      if (!continues) {
+        // SQL パーサーは XOR と || を比較より強く結び付ける。前後の式を囲めば、MySQL と同じ順になる
+        if (binding) operands.forEach((operandRange) => this.group(operandRange.start, operandRange.end));
+        this.hasLogical = true;
+        return ONE_COLUMN;
+      }
+      binding ||= this.isWord('XOR') || this.isPunct('||');
       this.pos += 1;
       result = ONE_COLUMN;
     }
@@ -1335,19 +1459,33 @@ class Checker {
   private booleanPrimary(): Columns {
     const start = this.pos;
     let left = this.predicate();
+    // SQL パーサーは、述語や比較の結果を、括弧で囲まずに続けて比べる書き方（a = 1 IS TRUE）を読めない
+    let compound = this.hasPredicate;
+    const groupLeft = () => {
+      if (compound) this.group(start);
+      compound = true;
+    };
     for (;;) {
       if (this.isWord('IS')) {
         this.requireScalar(left, start);
+        groupLeft();
         this.pos += 1;
         this.acceptWord('NOT');
         left = ONE_COLUMN;
         if (this.acceptWord('NULL')) continue;
         // IS TRUE などは式の全体に付くので、後ろに比較を続けられない
-        if (this.acceptWord('TRUE') || this.acceptWord('FALSE') || this.acceptWord('UNKNOWN')) return ONE_COLUMN;
+        if (this.acceptWord('TRUE') || this.acceptWord('FALSE')) return ONE_COLUMN;
+        if (this.acceptWord('UNKNOWN')) {
+          // 14.4.2: UNKNOWN は NULL の真偽値
+          this.rewriteText(this.pos - 1, this.pos, 'NULL');
+          return ONE_COLUMN;
+        }
         this.fail('IS の後ろに書けるのは NULL・TRUE・FALSE・UNKNOWN（と、その前の NOT）だけです。値を比べるなら = で書いてください');
       }
       const operator = this.peek();
       if (operator?.kind !== 'punct' || !COMPARISONS.has(operator.text)) return left;
+      groupLeft();
+      const operatorStart = this.pos;
       this.pos += 1;
       if (this.isWord('ALL') || ((this.isWord('ANY') || this.isWord('SOME')) && this.isPunct('(', 1))) {
         const quantifier = this.peek()!.upper;
@@ -1363,7 +1501,11 @@ class Checker {
         }
         this.checkQuantifiedSubquery(right, subqueryStart, quantifier);
       } else {
-        this.requireSameColumns(left, this.predicate(), start);
+        const rightStart = this.pos;
+        const right = this.predicate();
+        if (this.hasPredicate) this.group(rightStart);
+        this.requireSameColumns(left, right, start);
+        if (operator.text === '<=>') this.rewriteOperator(start, operatorStart, operatorStart + 1, '<=>');
       }
       left = ONE_COLUMN;
     }
@@ -1382,33 +1524,47 @@ class Checker {
       if (subquery) {
         this.requireSameColumns(left, subquery, start);
         this.checkQuantifiedSubquery(subquery, listStart, 'IN');
+        this.hasPredicate = true;
         return ONE_COLUMN;
       }
       this.pos += 1;
-      this.commaSeparated(() => this.requireSameColumns(left, this.expression(), start));
+      this.commaSeparated(() => {
+        const itemStart = this.pos;
+        this.requireSameColumns(left, this.expression(), start);
+        if (this.hasLogical) this.group(itemStart);
+      });
       this.expectPunct(')');
+      this.hasPredicate = true;
       return ONE_COLUMN;
     }
     if (this.acceptWord('BETWEEN')) {
       this.scalarOf(() => this.bitExpression());
       this.expectWord('AND', 'BETWEEN の範囲は「BETWEEN 下限 AND 上限」と書きます');
+      const upper = this.pos;
       this.scalarOf(() => this.predicate());
+      if (this.hasPredicate) this.group(upper);
     } else if (this.acceptWord('LIKE')) {
       this.scalarOf(() => this.simpleExpression());
       if (this.acceptWord('ESCAPE')) this.scalarOf(() => this.simpleExpression());
     } else if (this.acceptWord('REGEXP') || this.acceptWord('RLIKE')) {
+      const pattern = this.pos;
       this.scalarOf(() => this.bitExpression());
+      if (this.hasArithmetic) this.group(pattern);
     } else if (this.isWord('MEMBER') && (this.isWord('OF', 1) || this.isPunct('(', 1))) {
       this.pos += 1;
       this.acceptWord('OF');
       this.expectPunct('(');
       this.scalarOf(() => this.simpleExpression());
       this.expectPunct(')');
+      this.rewriteOperator(start, end, this.isWord('OF', end + 1 - this.pos) ? end + 2 : end + 1, 'MEMBER OF');
     } else if (this.acceptWord('SOUNDS', 'LIKE')) {
       this.scalarOf(() => this.bitExpression());
+      this.rewriteOperator(start, end, end + 2, 'SOUNDS LIKE');
     } else {
+      this.hasPredicate = false;
       return left;
     }
+    this.hasPredicate = true;
     this.requireScalar(left, start, end);
     return ONE_COLUMN;
   }
@@ -1433,6 +1589,7 @@ class Checker {
       if ((operator === '+' || operator === '-') && this.isWord('INTERVAL') && this.tryIntervalOperand()) continue;
       this.scalarOf(() => this.simpleExpression());
     }
+    this.hasArithmetic = combined;
     return combined ? ONE_COLUMN : first;
   }
 
@@ -1469,11 +1626,16 @@ class Checker {
     if (!token) return this.fail();
     switch (token.kind) {
       case 'number':
+        // 11.1.2: 整数部は省ける（.5）
+        if (token.text.startsWith('.')) this.rewriteText(this.pos, this.pos + 1, `0${token.text}`);
+        this.pos += 1;
+        return ONE_COLUMN;
       case 'hex':
       case 'bit':
         this.pos += 1;
         return ONE_COLUMN;
-      case 'string':
+      case 'string': {
+        const start = this.pos;
         // ANSI_QUOTES では "表"."列" と書ける
         if (token.doubleQuoted && this.isPunct('.', 1)) {
           this.columnReference();
@@ -1481,11 +1643,18 @@ class Checker {
         }
         // 隣り合う文字列は 1 つの文字列になる（11.1.1 String Literals）
         while (this.peek()?.kind === 'string') this.pos += 1;
+        if (this.pos - start > 1) this.joinStrings(start);
         return ONE_COLUMN;
-      case 'variable':
+      }
+      case 'variable': {
+        const start = this.pos;
         this.pos += 1;
-        if (!token.text.startsWith('@@') && this.acceptPunct(':=')) this.scalar();
+        if (!token.text.startsWith('@@') && this.acceptPunct(':=')) {
+          this.scalar();
+          this.rewriteOperator(start, start + 1, start + 2, ':=');
+        }
         return ONE_COLUMN;
+      }
       case 'quoted':
         if (this.isPunct('(', 1)) {
           this.pos += 1;
@@ -1501,6 +1670,20 @@ class Checker {
     }
   }
 
+  /** start から直前までの、隣り合う文字列（'a' "b"）を 1 つの文字列にする */
+  private joinStrings(start: number): void {
+    const strings = this.tokens.slice(start, this.pos);
+    const quote = strings[0]!.text.slice(-1);
+    const text = strings.map(({ text: written }, i) => {
+      if (i === 0) return written.slice(0, -1);
+      const own = written[0]!;
+      const content = written.slice(1, -1);
+      // 引用符の種類が違うときは、中身の引用符の重ね方も最初の文字列に合わせる
+      return own === quote ? content : content.replaceAll(own + own, own).replace(/\\[^]|['"]/g, (part) => (part === quote ? quote + quote : part));
+    });
+    this.rewriteText(start, this.pos, text.join('') + quote);
+  }
+
   private punctuationPrimary(text: string): Columns {
     if (this.parameter()) return ONE_COLUMN;
     if (text === '+' || text === '-' || text === '~' || text === '!') {
@@ -1509,17 +1692,25 @@ class Checker {
       return ONE_COLUMN;
     }
     if (text === '(') {
+      const start = this.pos;
+      const isFirstItem = start === this.firstItem;
       const subquery = this.trySubquery();
-      if (subquery) return subquery;
-      this.pos += 1;
-      return this.rowValue();
+      if (!subquery) this.pos += 1;
+      const columns = subquery ?? this.rowValue();
+      if (isFirstItem) this.rewrites.push({ kind: 'opaque', start: this.tokens[start]!.start, end: this.tokens[this.pos - 1]!.end });
+      return columns;
     }
     if (text === '{') {
       // ODBC の書き方（{d '2020-01-01'}、{fn …}）
+      const open = this.pos;
       this.pos += 1;
       this.ident();
+      const literal = ODBC_LITERALS.get(this.peek(-1)!.value.toLowerCase());
+      // 11.1.3: {d '…'} は DATE '…' と同じ。ほかの語は意味を持たない（11.5 の {identifier expr}）
+      this.rewriteText(open, this.pos, (literal && this.peek()?.kind === 'string' && literal) || ' ');
       this.scalar();
       this.expectPunct('}');
+      this.rewriteText(this.pos - 1, this.pos, ' ');
       return ONE_COLUMN;
     }
     if (text === '*') this.fail('式の中に「*」は書けません。「*」を書けるのは、SELECT の列、COUNT(*)、表名.* だけです');
@@ -1608,10 +1799,13 @@ class Checker {
         this.pos += 1;
         this.scalarOf(() => this.simpleExpression());
         return ONE_COLUMN;
-      case 'BINARY':
+      case 'BINARY': {
+        const start = this.pos;
         this.pos += 1;
         this.scalarOf(() => this.simpleExpression());
+        this.rewriteOperator(start, start, start + 1, 'BINARY');
         return ONE_COLUMN;
+      }
       case 'EXISTS':
         this.pos += 1;
         if (!this.trySubquery()) this.fail('EXISTS の括弧の中にはサブクエリを書きます。例: EXISTS (SELECT 1 FROM …)');
@@ -1628,6 +1822,7 @@ class Checker {
     if (OPTIONAL_PAREN_FUNCTIONS.has(word)) {
       this.pos += 1;
       if (this.acceptPunct('(')) this.expectPunct(')');
+      else this.rewriteText(this.pos - 1, this.pos, `${word}()`);
       return ONE_COLUMN;
     }
     const parenthesesOptional = PRECISION_FUNCTIONS.get(word);
@@ -1636,6 +1831,8 @@ class Checker {
       if (this.acceptPunct('(')) {
         this.integer();
         this.expectPunct(')');
+      } else {
+        this.rewriteText(this.pos - 1, this.pos, `${word}()`);
       }
       return ONE_COLUMN;
     }
@@ -1692,12 +1889,14 @@ class Checker {
   }
 
   private matchArguments(): void {
+    const start = this.pos;
     const parenthesized = this.acceptPunct('(');
     this.commaSeparated(() => {
       this.ident();
       for (let i = 0; i < 2 && this.acceptPunct('.'); i += 1) this.identAfterDot();
     });
     if (parenthesized) this.expectPunct(')');
+    else this.rewrites.push({ kind: 'group', start: this.tokens[start]!.start, end: this.tokens[this.pos - 1]!.end });
     this.expectWord('AGAINST');
     this.expectPunct('(');
     this.bitExpression();
@@ -1837,8 +2036,13 @@ class Checker {
         this.expectPunct('(');
         this.scalar();
         if (this.acceptWord('FROM')) {
+          // 14.8: SUBSTRING(文字列 FROM 位置 FOR 長さ) は SUBSTRING(文字列, 位置, 長さ) と同じ
+          this.rewriteText(this.pos - 1, this.pos, ',');
           this.scalar();
-          if (this.acceptWord('FOR')) this.scalar();
+          if (this.acceptWord('FOR')) {
+            this.rewriteText(this.pos - 1, this.pos, ',');
+            this.scalar();
+          }
         } else {
           this.expectPunct(',', `${name} には、文字列と位置が要ります`);
           this.scalar();
@@ -2034,6 +2238,7 @@ class Checker {
         break;
       case 'CHAR':
       case 'CHARACTER':
+        if (type === 'CHARACTER') this.rewriteText(this.pos - 1, this.pos, 'CHAR');
         length(1);
         this.castCharset();
         break;
@@ -2046,7 +2251,7 @@ class Checker {
         break;
       case 'SIGNED':
       case 'UNSIGNED':
-        if (!this.acceptWord('INTEGER')) this.acceptWord('INT');
+        if (this.acceptWord('INTEGER') || this.acceptWord('INT')) this.rewriteText(this.pos - 1, this.pos, ' ');
         break;
       case 'DATE':
       case 'YEAR':
@@ -2054,7 +2259,7 @@ class Checker {
       case 'REAL':
         break;
       case 'DOUBLE':
-        this.acceptWord('PRECISION');
+        if (this.acceptWord('PRECISION')) this.rewriteText(this.pos - 1, this.pos, ' ');
         break;
       case 'TIME':
       case 'DATETIME':
@@ -2063,6 +2268,7 @@ class Checker {
         break;
       case 'DECIMAL':
       case 'DEC':
+        if (type === 'DEC') this.rewriteText(this.pos - 1, this.pos, 'DECIMAL');
         length(2);
         break;
       default:
@@ -2100,6 +2306,8 @@ class Checker {
     if (!this.acceptWord('RESPECT') && !this.acceptWord('IGNORE')) return;
     this.expectWord('NULLS');
     if (ignore) this.unsupported('IGNORE NULLS', start);
+    // RESPECT NULLS は書かないときと同じ（14.20.1）
+    else this.rewriteText(start, this.pos, ' ');
   }
 
   /** 構文にはあるが、MySQL 8.4 がまだ実行できない書き方（14.20.6 Window Function Restrictions など） */
@@ -2119,19 +2327,21 @@ class Checker {
     else this.windowName();
   }
 
-  private windowName(): void {
+  private windowName(inherited = false): void {
     this.ident();
-    this.block.windowUses.push({ name: this.peek(-1)!.value, start: this.pos - 1, end: this.pos });
+    this.block.windowUses.push({ name: this.peek(-1)!.value, start: this.pos - 1, end: this.pos, inherited });
   }
 
-  private windowSpec(): void {
+  private windowSpec(): WindowSpec {
     // PARTITION BY 1 の 1 は、SELECT の列の番号とも定数とも読めるので、MySQL は受け付けない
     const rejectOrdinal = (start: number) => {
       if (this.ordinal(start) === undefined) return;
       this.problem(start, 'OVER と WINDOW の ORDER BY と PARTITION BY には、列の番号を書けません。MySQL はエラーにします（ERROR 3592）');
     };
     this.expectPunct('(');
-    if (this.isIdent()) this.windowName();
+    const inherits = this.isIdent() ? this.peek()!.value : null;
+    if (inherits !== null) this.windowName(true);
+    const bodyStart = this.pos;
     if (this.acceptWord('PARTITION')) {
       this.expectWord('BY');
       this.commaSeparated(() => {
@@ -2164,6 +2374,7 @@ class Checker {
       }
     }
     this.expectPunct(')');
+    return { inherits, start: bodyStart, end: this.pos - 1 };
   }
 
   /** ウィンドウ枠の端。BETWEEN の無い形では FOLLOWING を書けない（14.20.3 Window Function Frame Specification） */
@@ -2211,7 +2422,10 @@ class Checker {
         const target = this.setTarget(tables, start);
         if (target) targets.add(target);
       }
-      if (!this.acceptPunct('=')) this.expectPunct(':=');
+      if (!this.acceptPunct('=')) {
+        this.expectPunct(':=');
+        this.rewriteText(this.pos - 1, this.pos, '=');
+      }
       this.expressionOrDefault();
     });
     this.dmlTail();
